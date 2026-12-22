@@ -1,0 +1,11 @@
+[package]
+name = "zero-sim"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+util = { path = "../../.krebs/crates/util" }
+pathfinder = { path = "../../.krebs/crates/pathfinder" }
+engine = { path = "../../.krebs/crates/engine" }
+runtime = { path = "../../.krebs/crates/runtime" }

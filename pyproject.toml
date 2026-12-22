@@ -1,0 +1,17 @@
+[project]
+name = "screeps-zero"
+version = "0.1.0"
+description = "Headless bridge, legal action masks, and baseline evaluation for screeps-zero"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
