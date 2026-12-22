@@ -15,6 +15,7 @@ import {
   PROJECT_ROOT,
   randomWeights,
   rankTwoStageCandidates,
+  selectGen1Typical,
   V1_NET,
   WEIGHT_COUNT,
 } from '../config.mjs';
@@ -453,5 +454,45 @@ describe('v2 adversarial boundary invariants', () => {
     } finally {
       rmSync(dir, {recursive: true, force: true});
     }
+  });
+
+  it('selectGen1Typical picks a full-horizon stage-2 candidate and falls back cleanly when no stage-2 exists', () => {
+    const candidates = Array.from({length: 24}, (_, i) => {
+      const isStage2 = i < 8;
+      return {
+        idx: i,
+        stage: isStage2 ? 2 : 1,
+        ticksEvaluated: isStage2 ? 15000 : 3000,
+        meanScore: isStage2 ? 100000 - i * 1000 : 15000 - i * 100,
+        meanCumProgress: isStage2 ? 50000 - i * 500 : 8000 - i * 50,
+        runs: [{seed: 3, score: isStage2 ? 100000 - i * 1000 : 15000 - i * 100}],
+        weights: [i],
+      };
+    });
+
+    // Previous buggy heuristic picked index floor(24 * 0.6) = 14 (stage 1, 3000 ticks)
+    const oldBuggyPick = candidates[Math.floor(candidates.length * 0.6)];
+    assert.equal(oldBuggyPick.stage, 1);
+    assert.equal(oldBuggyPick.ticksEvaluated, 3000);
+
+    // Fixed selector must pick from stage-2 pool: index floor(8 * 0.6) = 4 -> rank 5
+    const picked = selectGen1Typical(candidates);
+    assert.equal(picked.gen, 1);
+    assert.equal(picked.stage, 2);
+    assert.equal(picked.ticksEvaluated, 15000);
+    assert.equal(picked.rank, 5);
+    assert.deepEqual(picked.weights, [4]);
+    assert.equal(picked.meanScore, candidates[4].meanScore);
+
+    // Fallback when no stage-2 candidates exist
+    const stage1Only = candidates.slice(8);
+    const fallback = selectGen1Typical(stage1Only);
+    const expectedIdx = Math.floor(stage1Only.length * 0.6); // 9
+    assert.equal(fallback.stage, 1);
+    assert.equal(fallback.ticksEvaluated, 3000);
+    assert.equal(fallback.rank, expectedIdx + 1);
+    assert.deepEqual(fallback.weights, stage1Only[expectedIdx].weights);
+
+    assert.equal(selectGen1Typical([]), null);
   });
 });

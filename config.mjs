@@ -92,6 +92,30 @@ export function rankTwoStageCandidates(candidates) {
   });
 }
 
+/**
+ * Select the representative gen-1 individual for full-horizon comparison.
+ * Under two-stage elimination, prefer the median of the stage-2 pool (evaluated
+ * to maxTicks) so report tables never mix 3,000-tick and 15,000-tick metrics.
+ * Falls back to the full ranked list only when no stage-2 candidates exist.
+ */
+export function selectGen1Typical(ranked) {
+  if (!Array.isArray(ranked) || ranked.length === 0) return null;
+  const stage2Pool = ranked.filter(x => x.stage === 2);
+  const pool = stage2Pool.length > 0 ? stage2Pool : ranked;
+  const med = pool[Math.floor(pool.length * 0.6)];
+  const rank = ranked.indexOf(med) + 1;
+  return {
+    gen: 1,
+    rank,
+    meanScore: med.meanScore,
+    meanCumProgress: med.meanCumProgress,
+    stage: med.stage,
+    ticksEvaluated: med.ticksEvaluated,
+    runs: med.runs,
+    weights: med.weights,
+  };
+}
+
 // Legacy v1 MLP topology (kept for lossless warm-start widening)
 export const V1_NET = {
   inSize: 13,

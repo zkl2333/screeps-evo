@@ -24815,23 +24815,23 @@
   "gen1Typical": {
     "gen": 1,
     "rank": 15,
-    "meanScore": 13283.5,
-    "meanCumProgress": 8317.5,
+    "meanScore": 66394.5,
+    "meanCumProgress": 37428.5,
     "stage": 1,
-    "ticksEvaluated": 3000,
+    "ticksEvaluated": 15000,
     "runs": [
       {
         "seed": 3,
-        "tick": 3000,
+        "tick": 15000,
         "rcl": 2,
-        "progress": 7484,
+        "progress": 34671,
         "progressTotal": 45000,
-        "cumProgress": 7684,
-        "rcl2Bonus": 4914,
+        "cumProgress": 34871,
+        "rcl2Bonus": 28914,
         "rcl3Bonus": 0,
         "rcl4Bonus": 0,
         "rcl5Bonus": 0,
-        "score": 12598,
+        "score": 63785,
         "rcl2Tick": 543,
         "rcl3Tick": null,
         "rcl4Tick": null,
@@ -24849,11 +24849,11 @@
         "remoteEnergyDelivered": 0,
         "damagedRatio": 0,
         "sites": 0,
-        "creeps": 8,
+        "creeps": 7,
         "roleCounts": {
           "harvester": 0,
           "hauler": 0,
-          "upgrader": 8,
+          "upgrader": 7,
           "builder": 0,
           "remoteHarvester": 0,
           "remoteHauler": 0,
@@ -24863,7 +24863,7 @@
           0,
           3,
           0,
-          23,
+          83,
           0,
           0,
           0,
@@ -24880,7 +24880,7 @@
           8,
           3,
           0,
-          2946,
+          14946,
           0,
           0,
           43,
@@ -24893,22 +24893,22 @@
           0,
           0
         ],
-        "totalSpawned": 26,
+        "totalSpawned": 86,
         "errors": 0,
-        "wallSec": 4.49
+        "wallSec": 4.62
       },
       {
         "seed": 2,
-        "tick": 3000,
+        "tick": 15000,
         "rcl": 2,
-        "progress": 8751,
+        "progress": 39786,
         "progressTotal": 45000,
-        "cumProgress": 8951,
-        "rcl2Bonus": 5018,
+        "cumProgress": 39986,
+        "rcl2Bonus": 29018,
         "rcl3Bonus": 0,
         "rcl4Bonus": 0,
         "rcl5Bonus": 0,
-        "score": 13969,
+        "score": 69004,
         "rcl2Tick": 491,
         "rcl3Tick": null,
         "rcl4Tick": null,
@@ -24940,7 +24940,7 @@
           0,
           2,
           0,
-          23,
+          83,
           0,
           0,
           0,
@@ -24957,7 +24957,7 @@
           27,
           2,
           0,
-          2932,
+          14932,
           0,
           0,
           39,
@@ -24970,9 +24970,9 @@
           0,
           0
         ],
-        "totalSpawned": 25,
+        "totalSpawned": 85,
         "errors": 0,
-        "wallSec": 3.88
+        "wallSec": 4.45
       }
     ],
     "weights": [
@@ -26055,7 +26055,8 @@
       0,
       0,
       0
-    ]
+    ],
+    "backfilledToMaxTicks": true
   },
   "best": {
     "gen": 19,

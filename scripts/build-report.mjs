@@ -598,16 +598,25 @@ function buildHtml(data) {
   function buildCompareTable() {
     const tSeeds = meta.seeds.train;
     const bSeed = meta.seeds.blind;
-    const g1Runs = gen1Typical.runs;
+    const g1Runs = gen1Typical?.runs;
+    const hasGen1Comparable = Boolean(
+      gen1Typical &&
+      Array.isArray(g1Runs) &&
+      g1Runs.length >= 2 &&
+      (gen1Typical.ticksEvaluated === undefined || gen1Typical.ticksEvaluated === null || gen1Typical.ticksEvaluated === meta.maxTicks)
+    );
+    const g1RoleLabel = gen1Typical?.backfilledToMaxTicks
+      ? \`第 1 代典型个体（#\${gen1Typical.rank} 补测满 \${fmt(meta.maxTicks)}t）\`
+      : '第 1 代典型个体';
     const aiRuns = best.trainRuns;
     const baseRuns = hasBaseline ? baseline.runs : [];
     const rows = [
       {map: tSeeds[0].shortLabel, role: 'AI 最强代 (G' + best.gen + ')', cls: 'ai', r: aiRuns[0], hl: true},
       ...(hasBaseline ? [{map: tSeeds[0].shortLabel, role: baseLabel, cls: 'base', r: baseRuns[0]}] : []),
-      {map: tSeeds[0].shortLabel, role: '第 1 代典型个体', cls: 'g1', r: g1Runs[0]},
+      ...(hasGen1Comparable ? [{map: tSeeds[0].shortLabel, role: g1RoleLabel, cls: 'g1', r: g1Runs[0]}] : []),
       {map: tSeeds[1].shortLabel, role: 'AI 最强代 (G' + best.gen + ')', cls: 'ai', r: aiRuns[1], hl: true},
       ...(hasBaseline ? [{map: tSeeds[1].shortLabel, role: baseLabel, cls: 'base', r: baseRuns[1]}] : []),
-      {map: tSeeds[1].shortLabel, role: '第 1 代典型个体', cls: 'g1', r: g1Runs[1]},
+      ...(hasGen1Comparable ? [{map: tSeeds[1].shortLabel, role: g1RoleLabel, cls: 'g1', r: g1Runs[1]}] : []),
       {map: bSeed.shortLabel + '（未训练）', role: 'AI 最强代 (G' + best.gen + ')', cls: 'ai', r: best.blindRun, hl: true},
       ...(hasBaseline ? [{map: bSeed.shortLabel + '（未训练）', role: baseLabel, cls: 'base', r: baseRuns[2]}] : []),
     ];
@@ -642,11 +651,20 @@ function buildHtml(data) {
     document.getElementById('compareTable').innerHTML = head + '<tbody>' + body + '</tbody>';
 
     const anyUnlogged = hasBaseline && baseRuns.some(r => r.rcl2TickSource === 'unlogged' || r.rcl3TickSource === 'unlogged');
-    document.getElementById('baselineNote').innerHTML = !hasBaseline
-      ? '说明：当前未包含外部对照基准数据，可通过 <code>node scripts/run-baseline.mjs --bot &lt;path&gt;</code> 生成可选的 <code>data/baseline.json</code>。'
-      : anyUnlogged
-        ? \`说明：\${baseLabel} 为匿名外部黑盒参考数值，若其控制台未打印精确 RCL 升级 tick，则表格标注「已达（未打印）」，其「总分」列仅计入精确终态累计控制器进度（因此建议重点对比「累计控制器总进度」列及上方切换的纯进度曲线，口径完全一致）。\`
-        : \`说明：AI 与\${baseLabel} 均在相同 3 张地图种子上以 3,000 tick 口径实跑，且外部参考 Bot 严格串行单跑避免触发 CPU 桶自节流。\`;
+    const notes = [];
+    if (!hasBaseline) {
+      notes.push('当前未包含外部对照基准数据（或与当前 ' + fmt(meta.maxTicks) + ' tick 口径不一致），可通过 <code>node scripts/run-baseline.mjs --bot &lt;path&gt; --ticks ' + meta.maxTicks + '</code> 生成同口径 <code>data/baseline.json</code>。');
+    } else if (anyUnlogged) {
+      notes.push(\`\${baseLabel} 为匿名外部黑盒参考数值，若其控制台未打印精确 RCL 升级 tick，则表格标注「已达（未打印）」，其「总分」列仅计入精确终态累计控制器进度。\`);
+    } else {
+      notes.push(\`AI 与\${baseLabel} 均在相同 3 张地图种子上以 \${fmt(meta.maxTicks)} tick 口径实跑，且外部参考 Bot 严格串行单跑。\`);
+    }
+    if (!hasGen1Comparable && gen1Typical) {
+      notes.push(\`第 1 代典型个体评估时长（\${fmt(gen1Typical.ticksEvaluated)} tick）与主实验时长（\${fmt(meta.maxTicks)} tick）不一致，已从同表对比中跳过以免失真。\`);
+    } else if (gen1Typical?.backfilledToMaxTicks) {
+      notes.push(\`第 1 代典型个体保留原始淘汰名次 #\${gen1Typical.rank}（stage \${gen1Typical.stage}），已按同一组权重在真实 krebs 沙盒补测满 \${fmt(meta.maxTicks)} tick 以对齐对比口径。\`);
+    }
+    document.getElementById('baselineNote').innerHTML = '说明：' + notes.join(' ');
   }
   buildCompareTable();
 
@@ -1150,6 +1168,9 @@ function main() {
   const compactGen1 = {
     gen: evo.gen1Typical.gen,
     rank: evo.gen1Typical.rank,
+    stage: evo.gen1Typical.stage ?? null,
+    ticksEvaluated: evo.gen1Typical.ticksEvaluated ?? evo.meta?.maxTicks ?? null,
+    backfilledToMaxTicks: Boolean(evo.gen1Typical.backfilledToMaxTicks),
     meanScore: evo.gen1Typical.meanScore,
     meanCumProgress: evo.gen1Typical.meanCumProgress,
     runs: evo.gen1Typical.runs,

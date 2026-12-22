@@ -19,6 +19,7 @@ import {
   randomWeights,
   rankTwoStageCandidates,
   SEEDS,
+  selectGen1Typical,
 } from '../config.mjs';
 import {
   extractChampion,
@@ -426,18 +427,7 @@ async function main() {
     }
 
     if (gen === 1 && !gen1Typical) {
-      const medIdx = Math.floor(ranked.length * 0.6);
-      const med = ranked[medIdx];
-      gen1Typical = {
-        gen: 1,
-        rank: medIdx + 1,
-        meanScore: med.meanScore,
-        meanCumProgress: med.meanCumProgress,
-        stage: med.stage,
-        ticksEvaluated: med.ticksEvaluated,
-        runs: med.runs,
-        weights: med.weights,
-      };
+      gen1Typical = selectGen1Typical(ranked);
     }
 
     const best = ranked[0];
