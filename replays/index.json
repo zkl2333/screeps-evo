@@ -1,0 +1,34 @@
+{
+  "createdAt": "2026-12-22T13:12:54.680Z",
+  "midGen": 6,
+  "replays": [
+    {
+      "id": "gen1_typical",
+      "file": "replays/gen1_typical.json",
+      "bytes": 179596,
+      "frames": 301,
+      "events": 62
+    },
+    {
+      "id": "mid_gen_best",
+      "file": "replays/mid_gen_best.json",
+      "bytes": 151598,
+      "frames": 301,
+      "events": 43
+    },
+    {
+      "id": "final_best_train1",
+      "file": "replays/final_best_train1.json",
+      "bytes": 141891,
+      "frames": 301,
+      "events": 40
+    },
+    {
+      "id": "final_best_blind",
+      "file": "replays/final_best_blind.json",
+      "bytes": 110793,
+      "frames": 301,
+      "events": 30
+    }
+  ]
+}

@@ -1,0 +1,1149 @@
+import {existsSync, readFileSync, writeFileSync} from 'node:fs';
+import {resolve} from 'node:path';
+import {ACTION_LABELS, ACTION_SHORT, PROJECT_ROOT} from '../config.mjs';
+
+function escapeJsonForScript(obj) {
+  return JSON.stringify(obj).replace(/<\//g, '<\\/');
+}
+
+function loadJson(rel) {
+  return JSON.parse(readFileSync(resolve(PROJECT_ROOT, rel), 'utf8'));
+}
+
+function loadOptionalJson(rel) {
+  const fullPath = resolve(PROJECT_ROOT, rel);
+  if (!existsSync(fullPath)) return null;
+  return JSON.parse(readFileSync(fullPath, 'utf8'));
+}
+
+function buildHtml(data) {
+  const payloadStr = escapeJsonForScript(data);
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Screeps 宏观总指挥流（固定 4 兵种）· 第一版进化实验画布</title>
+<style>
+  :root {
+    --bg: #070b14;
+    --bg-elev: #0e1525;
+    --bg-card: #111a2e;
+    --border: #20304f;
+    --border-hi: #334e7d;
+    --text: #e6eefc;
+    --muted: #8ea4c9;
+    --dim: #5f759a;
+    --emerald: #34d399;
+    --cyan: #22d3ee;
+    --amber: #fbbf24;
+    --orange: #f59e0b;
+    --violet: #c084fc;
+    --rose: #fb7185;
+    --sky: #38bdf8;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.5; }
+  body { background-image: radial-gradient(circle at 12% 0%, rgba(34,211,238,0.08), transparent 42%), radial-gradient(circle at 88% 8%, rgba(52,211,153,0.07), transparent 40%); }
+  .wrap { max-width: 1360px; margin: 0 auto; padding: 24px 20px 64px; }
+
+  /* Header */
+  .hero { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 16px; padding-bottom: 20px; border-bottom: 1px solid var(--border); margin-bottom: 20px; }
+  .hero h1 { margin: 0 0 8px; font-size: 26px; font-weight: 700; letter-spacing: -0.02em; background: linear-gradient(90deg, #f8fafc, #7dd3fc 55%, #6ee7b7); -webkit-background-clip: text; color: transparent; }
+  .hero-sub { color: var(--muted); font-size: 13px; margin: 0; }
+  .badges { display: flex; flex-wrap: wrap; gap: 8px; }
+  .badge { font-size: 11px; font-weight: 600; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border-hi); background: rgba(17,26,46,0.9); color: #b9d1f7; letter-spacing: 0.02em; }
+  .badge.live { border-color: rgba(52,211,153,0.45); color: var(--emerald); background: rgba(52,211,153,0.08); }
+
+  /* KPI Grid */
+  .kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin-bottom: 20px; }
+  @media (max-width: 1100px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .kpi { background: linear-gradient(180deg, rgba(20,30,52,0.96), rgba(13,20,36,0.96)); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; position: relative; overflow: hidden; }
+  .kpi::after { content: ""; position: absolute; inset: 0 0 auto 0; height: 2px; background: var(--accent, var(--cyan)); opacity: 0.85; }
+  .kpi-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .kpi-val { font-size: 24px; font-weight: 700; font-family: var(--mono); color: #f8fafc; line-height: 1.15; }
+  .kpi-note { font-size: 11.5px; color: var(--dim); margin-top: 6px; }
+  .kpi-note b { color: var(--muted); font-weight: 600; }
+  .up { color: var(--emerald) !important; }
+  .warn { color: var(--amber) !important; }
+
+  /* Cards / Sections */
+  .section { background: var(--bg-card); border: 1px solid var(--border); border-radius: 14px; padding: 18px 20px; margin-bottom: 20px; }
+  .sec-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; }
+  .sec-title { margin: 0; font-size: 16px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .sec-num { display: inline-flex; width: 22px; height: 22px; align-items: center; justify-content: center; border-radius: 6px; background: rgba(56,189,248,0.16); color: var(--sky); font-family: var(--mono); font-size: 12px; font-weight: 700; }
+  .sec-desc { font-size: 12px; color: var(--muted); margin: 2px 0 0; }
+
+  /* Toggle / Tabs */
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+  .tab { cursor: pointer; font-family: inherit; font-size: 12px; font-weight: 600; color: var(--muted); background: #0a101f; border: 1px solid var(--border); padding: 6px 12px; border-radius: 8px; transition: all 0.15s ease; display: inline-flex; align-items: center; gap: 6px; }
+  .tab:hover { border-color: var(--border-hi); color: var(--text); }
+  .tab.active { background: rgba(34,211,238,0.14); border-color: rgba(34,211,238,0.65); color: #e0f9ff; }
+  .tab .pill { font-family: var(--mono); font-size: 10.5px; padding: 1px 6px; border-radius: 999px; background: rgba(255,255,255,0.08); color: var(--muted); }
+  .tab.active .pill { background: rgba(34,211,238,0.22); color: var(--cyan); }
+
+  /* Charts */
+  .chart-box { position: relative; background: #090e1a; border: 1px solid var(--border); border-radius: 10px; padding: 10px 10px 6px; }
+  .chart-box svg { display: block; width: 100%; height: auto; }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 11.5px; color: var(--muted); margin: 8px 4px 2px; }
+  .leg-item { display: inline-flex; align-items: center; gap: 6px; }
+  .swatch { width: 14px; height: 3px; border-radius: 2px; display: inline-block; }
+  .swatch.dash { height: 0; border-top: 2px dashed; background: none !important; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+  .tooltip { position: absolute; pointer-events: none; background: rgba(7,11,20,0.96); border: 1px solid var(--border-hi); border-radius: 8px; padding: 9px 11px; font-size: 11.5px; color: var(--text); box-shadow: 0 10px 26px rgba(0,0,0,0.5); z-index: 20; min-width: 195px; display: none; }
+  .tooltip .tt-title { font-weight: 700; color: var(--sky); margin-bottom: 4px; font-family: var(--mono); }
+  .tooltip .tt-row { display: flex; justify-content: space-between; gap: 14px; margin: 2px 0; }
+  .tooltip .tt-val { font-family: var(--mono); font-weight: 600; }
+
+  /* Tables */
+  .table-wrap { overflow-x: auto; margin-top: 14px; border: 1px solid var(--border); border-radius: 10px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { padding: 9px 12px; text-align: left; border-bottom: 1px solid rgba(32,48,79,0.7); white-space: nowrap; }
+  th { background: #0b1222; color: var(--muted); font-weight: 600; font-size: 11.5px; }
+  tr:last-child td { border-bottom: none; }
+  td.num { font-family: var(--mono); text-align: right; }
+  th.num { text-align: right; }
+  tr.hl { background: rgba(52,211,153,0.06); }
+  .tag { display: inline-block; font-size: 10.5px; font-weight: 600; padding: 1px 7px; border-radius: 999px; border: 1px solid; }
+  .tag.ai { color: var(--emerald); border-color: rgba(52,211,153,0.45); background: rgba(52,211,153,0.1); }
+  .tag.base { color: var(--amber); border-color: rgba(251,191,36,0.45); background: rgba(251,191,36,0.1); }
+  .tag.g1 { color: var(--rose); border-color: rgba(251,113,133,0.45); background: rgba(251,113,133,0.1); }
+
+  /* Replay Section */
+  .replay-grid { display: grid; grid-template-columns: minmax(0, 620px) minmax(0, 1fr); gap: 16px; align-items: start; }
+  @media (max-width: 1040px) { .replay-grid { grid-template-columns: 1fr; } }
+  .canvas-card { background: #080d18; border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
+  .canvas-wrap { position: relative; width: 100%; aspect-ratio: 1 / 1; background: #0b1020; border-radius: 8px; overflow: hidden; border: 1px solid #1b2842; }
+  canvas#roomCanvas { width: 100%; height: 100%; display: block; image-rendering: pixelated; }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+  .btn { cursor: pointer; font-family: inherit; font-size: 12px; font-weight: 600; color: var(--text); background: #141f36; border: 1px solid var(--border-hi); border-radius: 7px; padding: 6px 11px; transition: background 0.12s; }
+  .btn:hover { background: #1d2d4e; }
+  .btn.primary { background: rgba(52,211,153,0.16); border-color: rgba(52,211,153,0.6); color: var(--emerald); }
+  .btn.speed.active { background: rgba(34,211,238,0.18); border-color: rgba(34,211,238,0.7); color: var(--cyan); }
+  .timeline-wrap { margin-top: 10px; position: relative; padding-bottom: 10px; }
+  input[type=range].scrubber { width: 100%; accent-color: var(--cyan); cursor: pointer; margin: 0; }
+  .scrubber-marks { position: relative; height: 10px; margin-top: 2px; }
+  .s-mark { position: absolute; top: 0; width: 3px; height: 8px; border-radius: 2px; transform: translateX(-50%); }
+  .map-legend { display: flex; flex-wrap: wrap; gap: 10px 14px; font-size: 11px; color: var(--muted); margin-top: 8px; }
+
+  /* HUD panel */
+  .hud { display: flex; flex-direction: column; gap: 12px; }
+  .hud-card { background: #0a101f; border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  .hud-title { font-size: 11.5px; color: var(--muted); font-weight: 600; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
+  .hud-tick { font-family: var(--mono); font-size: 20px; font-weight: 700; color: #f8fafc; }
+  .hud-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .mini-stat { background: #0f172a; border: 1px solid #1b2a47; border-radius: 8px; padding: 8px 10px; }
+  .mini-stat .k { font-size: 11px; color: var(--dim); }
+  .mini-stat .v { font-family: var(--mono); font-size: 15px; font-weight: 700; margin-top: 2px; }
+  .prog-track { height: 9px; background: #141f36; border-radius: 999px; overflow: hidden; margin-top: 6px; border: 1px solid #1e2f4f; }
+  .prog-fill { height: 100%; background: linear-gradient(90deg, var(--sky), var(--emerald)); transition: width 0.12s linear; }
+  .role-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+  .role-box { display: flex; justify-content: space-between; align-items: center; padding: 6px 9px; background: #0f172a; border: 1px solid #1b2a47; border-radius: 7px; font-size: 12px; }
+  .role-box .rn { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+  .role-box .rc { font-family: var(--mono); font-weight: 700; font-size: 14px; }
+  .evt-feed { max-height: 220px; overflow-y: auto; font-size: 11.5px; font-family: var(--mono); }
+  .evt-row { display: flex; gap: 8px; padding: 4px 6px; border-radius: 5px; border-bottom: 1px solid rgba(32,48,79,0.45); align-items: center; }
+  .evt-row.current { background: rgba(34,211,238,0.14); color: #e0f9ff; }
+  .evt-row.future { opacity: 0.35; }
+  .evt-t { color: var(--sky); min-width: 54px; }
+  .evt-k { font-size: 10px; padding: 1px 5px; border-radius: 4px; font-weight: 700; }
+  .evt-k.rcl { background: rgba(52,211,153,0.2); color: var(--emerald); }
+  .evt-k.ext { background: rgba(251,191,36,0.2); color: var(--amber); }
+  .evt-k.spawn { background: rgba(56,189,248,0.18); color: var(--sky); }
+
+  /* Strategy Section */
+  .dual-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px; }
+  @media (max-width: 980px) { .dual-charts { grid-template-columns: 1fr; } }
+  .bar-list { display: flex; flex-direction: column; gap: 7px; }
+  .bar-row { display: grid; grid-template-columns: 150px 1fr 56px; gap: 10px; align-items: center; font-size: 12px; }
+  .bar-track { height: 14px; background: #0f172a; border-radius: 4px; overflow: hidden; border: 1px solid #1b2a47; }
+  .bar-fill { height: 100%; border-radius: 3px; }
+  .timeline-scroll { max-height: 290px; overflow-y: auto; border: 1px solid var(--border); border-radius: 10px; margin-top: 10px; }
+
+  /* Methodology */
+  .notes-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 960px) { .notes-grid { grid-template-columns: 1fr; } }
+  .note-card { background: #0a101f; border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; font-size: 12px; color: var(--muted); }
+  .note-card h4 { margin: 0 0 6px; font-size: 12.5px; color: var(--text); }
+  .note-card ul { margin: 0; padding-left: 16px; }
+  .note-card li { margin: 3px 0; }
+  code { font-family: var(--mono); font-size: 11.5px; color: #bae6fd; background: rgba(56,189,248,0.1); padding: 1px 4px; border-radius: 4px; }
+  .foot { text-align: center; color: var(--dim); font-size: 11.5px; margin-top: 24px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="hero">
+    <div>
+      <h1>Screeps 宏观总指挥流（固定 4 兵种）· 第一版进化实验画布</h1>
+      <p class="hero-sub">白板全随机神经网络（13 → 16 tanh → 8）仅凭纯结果冲级打分，在真实 <code>krebs</code> Rust 沙盒中自主摸索发育策略</p>
+    </div>
+    <div class="badges">
+      <span class="badge live">● 100% 真实 krebs 沙盒</span>
+      <span class="badge" id="bMeta1">25 代 × 24 个体</span>
+      <span class="badge">单局 3,000 tick</span>
+      <span class="badge">零外部 CDN · 离线单文件</span>
+    </div>
+  </header>
+
+  <section class="kpis" id="kpiGrid"></section>
+
+  <!-- Section 1: Evolution Curve & Comparison Table -->
+  <section class="section">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title"><span class="sec-num">1</span>进化曲线与参考基准对照</h2>
+        <p class="sec-desc">展示第 1 代 → 第 25 代在 2 张训练图上的均分演进，悬浮可查看每代明细；基准虚线（如已提供 <code>data/baseline.json</code>）为规则型长跑参考 Bot 同图严格串行实跑结果。</p>
+      </div>
+      <div class="tabs" id="evoMetricTabs">
+        <button class="tab active" data-mode="score">总分口径（含竞速加分）</button>
+        <button class="tab" data-mode="cum">纯累计控制器进度口径</button>
+      </div>
+    </div>
+    <div class="chart-box" id="evoChartBox">
+      <svg id="evoSvg" viewBox="0 0 1000 320" preserveAspectRatio="xMidYMid meet"></svg>
+      <div class="tooltip" id="evoTooltip"></div>
+      <div class="legend" id="evoLegend"></div>
+    </div>
+    <div class="table-wrap">
+      <table id="compareTable"></table>
+    </div>
+    <p class="sec-desc" style="margin-top:8px" id="baselineNote"></p>
+  </section>
+
+  <!-- Section 2: 50x50 2D Replay Player -->
+  <section class="section">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title"><span class="sec-num">2</span>50×50 真实房间 2D 动画回放器</h2>
+        <p class="sec-desc">一键切换 4 场真实录制的 <code>krebs</code> 房间回放（每 10 tick 采样一帧），支持拖拽时间轴、倍速播放与单步检视。</p>
+      </div>
+      <div class="tabs" id="replayTabs"></div>
+    </div>
+    <div class="replay-grid">
+      <div class="canvas-card">
+        <div class="canvas-wrap">
+          <canvas id="roomCanvas" width="600" height="600"></canvas>
+        </div>
+        <div class="controls">
+          <button class="btn primary" id="btnPlay">▶ 播放</button>
+          <button class="btn" id="btnPrev" title="上一帧">◀ 上步</button>
+          <button class="btn" id="btnNext" title="下一帧">下步 ▶</button>
+          <button class="btn" id="btnReset">↺ 回到开头</button>
+          <span style="flex:1"></span>
+          <span style="font-size:11.5px;color:var(--dim)">倍速</span>
+          <button class="btn speed" data-speed="1">1×</button>
+          <button class="btn speed active" data-speed="2">2×</button>
+          <button class="btn speed" data-speed="5">5×</button>
+          <button class="btn speed" data-speed="10">10×</button>
+        </div>
+        <div class="timeline-wrap">
+          <input type="range" class="scrubber" id="scrubber" min="0" max="100" value="0" />
+          <div class="scrubber-marks" id="scrubberMarks"></div>
+        </div>
+        <div class="map-legend">
+          <span class="leg-item"><span class="dot" style="background:#f59e0b;border-radius:2px"></span>能量源</span>
+          <span class="leg-item"><span class="dot" style="background:#38bdf8;transform:rotate(45deg);border-radius:1px"></span>控制器</span>
+          <span class="leg-item"><span class="dot" style="background:#f8fafc"></span>母巢</span>
+          <span class="leg-item"><span class="dot" style="background:#fbbf24;border:1px solid #fff"></span>扩展 / 工地</span>
+          <span class="leg-item"><span class="dot" style="background:#fde047"></span>掉落能量</span>
+          <span class="leg-item"><span class="dot" style="background:#f59e0b"></span>采矿兵</span>
+          <span class="leg-item"><span class="dot" style="background:#22d3ee"></span>搬运兵</span>
+          <span class="leg-item"><span class="dot" style="background:#34d399"></span>升级兵</span>
+          <span class="leg-item"><span class="dot" style="background:#c084fc"></span>建造兵</span>
+        </div>
+      </div>
+
+      <div class="hud">
+        <div class="hud-card">
+          <div class="hud-title">
+            <span id="hudReplayTitle">当前回放</span>
+            <span id="hudSeedBadge" style="font-family:var(--mono);color:var(--sky)"></span>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:4px">
+            <div class="hud-tick" id="hudTick">tick 1 / 3,000</div>
+            <div style="font-family:var(--mono);font-size:14px;color:var(--emerald);font-weight:700" id="hudRcl">RCL 1</div>
+          </div>
+          <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted)">
+            <span id="hudProgText">0 / 200</span>
+            <span id="hudCumText">累计进度 0</span>
+          </div>
+          <div class="prog-track"><div class="prog-fill" id="hudProgBar" style="width:0%"></div></div>
+        </div>
+
+        <div class="hud-card">
+          <div class="hud-title"><span>房间实时指标</span><span id="hudSpawnState" style="color:var(--amber)"></span></div>
+          <div class="hud-stats">
+            <div class="mini-stat"><div class="k">可用能量 / 上限</div><div class="v" id="hudEnergy">300 / 300</div></div>
+            <div class="mini-stat"><div class="k">扩展 / 工地</div><div class="v" id="hudExt">0 / 0</div></div>
+            <div class="mini-stat"><div class="k">在场 creep 总数</div><div class="v" id="hudCreeps">0</div></div>
+            <div class="mini-stat"><div class="k">地上掉落能量</div><div class="v" id="hudDrops">0</div></div>
+          </div>
+        </div>
+
+        <div class="hud-card">
+          <div class="hud-title"><span>固定 4 兵种实时人数</span><span>含孵化中</span></div>
+          <div class="role-grid">
+            <div class="role-box"><span class="rn"><span class="dot" style="background:#f59e0b"></span>采矿兵 harvester</span><span class="rc" id="rc0" style="color:#f59e0b">0</span></div>
+            <div class="role-box"><span class="rn"><span class="dot" style="background:#22d3ee"></span>搬运兵 hauler</span><span class="rc" id="rc1" style="color:#22d3ee">0</span></div>
+            <div class="role-box"><span class="rn"><span class="dot" style="background:#34d399"></span>升级兵 upgrader</span><span class="rc" id="rc2" style="color:#34d399">0</span></div>
+            <div class="role-box"><span class="rn"><span class="dot" style="background:#c084fc"></span>建造兵 builder</span><span class="rc" id="rc3" style="color:#c084fc">0</span></div>
+          </div>
+        </div>
+
+        <div class="hud-card" style="flex:1">
+          <div class="hud-title"><span>关键事件流（孵化 / 放扩展 / 升 RCL）</span><span id="hudEvtCount">0 条</span></div>
+          <div class="evt-feed" id="hudEvtFeed"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 3: Strategy Timeline & Role Evolution -->
+  <section class="section">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title"><span class="sec-num">3</span>AI 悟出的发育时间轴与兵种演变</h2>
+        <p class="sec-desc">无需任何人工提示分，观察最强个体在 3,000 tick 内如何自主排布孵化顺序、兵种配比与扩展时机。</p>
+      </div>
+      <div class="tabs" id="stratTabs"></div>
+    </div>
+
+    <div class="dual-charts">
+      <div class="chart-box">
+        <div style="font-size:12px;color:var(--muted);font-weight:600;margin:2px 6px 6px">4 类兵种人数随 tick 变化曲线</div>
+        <svg id="roleSvg" viewBox="0 0 600 220" preserveAspectRatio="xMidYMid meet"></svg>
+        <div class="legend">
+          <span class="leg-item"><span class="swatch" style="background:#f59e0b"></span>采矿兵</span>
+          <span class="leg-item"><span class="swatch" style="background:#22d3ee"></span>搬运兵</span>
+          <span class="leg-item"><span class="swatch" style="background:#34d399"></span>升级兵</span>
+          <span class="leg-item"><span class="swatch" style="background:#c084fc"></span>建造兵</span>
+          <span class="leg-item"><span class="swatch dash" style="border-color:#94a3b8"></span>RCL 升级节点</span>
+        </div>
+      </div>
+      <div class="chart-box">
+        <div style="font-size:12px;color:var(--muted);font-weight:600;margin:2px 6px 6px">4 场回放累计控制器总进度对比</div>
+        <svg id="progCompareSvg" viewBox="0 0 600 220" preserveAspectRatio="xMidYMid meet"></svg>
+        <div class="legend" id="progCompareLegend"></div>
+      </div>
+    </div>
+
+    <div class="hud-card" style="margin-bottom:14px">
+      <div class="hud-title"><span id="actionDistTitle">实际执行动作分布</span><span>仅统计成功孵化或放工地次数</span></div>
+      <div class="bar-list" id="actionBars"></div>
+    </div>
+
+    <div class="sec-head" style="margin-bottom:6px">
+      <div style="font-size:13px;font-weight:600;color:var(--text)">完整发育事件时间轴</div>
+      <div class="tabs" id="evtFilterTabs">
+        <button class="tab active" data-filter="all">全部</button>
+        <button class="tab" data-filter="rcl">RCL 突破</button>
+        <button class="tab" data-filter="ext">放置扩展</button>
+        <button class="tab" data-filter="spawn">孵化 creep</button>
+      </div>
+    </div>
+    <div class="timeline-scroll">
+      <table id="stratEvtTable"></table>
+    </div>
+  </section>
+
+  <!-- Section 4: Methodology -->
+  <section class="section">
+    <div class="sec-head">
+      <div>
+        <h2 class="sec-title"><span class="sec-num">4</span>实验设计与口径说明</h2>
+        <p class="sec-desc">全部数据均由本机 <code>krebs</code> Rust 沙盒真实跑出，无 Mock、无人工暗示分。</p>
+      </div>
+    </div>
+    <div class="notes-grid" id="notesGrid"></div>
+  </section>
+
+  <footer class="foot">
+    Screeps 宏观总指挥流第一版进化实验 · 数据来源：本机 krebs Rust 沙盒实跑（<span id="footMeta"></span>）
+  </footer>
+</div>
+
+<script id="evo-data" type="application/json">${payloadStr}</script>
+<script>
+(() => {
+  const DATA = JSON.parse(document.getElementById('evo-data').textContent);
+  const {meta, history, gen1Typical, best, baseline, replays, actionLabels, actionShort} = DATA;
+  const ROLE_NAMES = ['harvester', 'hauler', 'upgrader', 'builder'];
+  const ROLE_CN = ['采矿兵', '搬运兵', '升级兵', '建造兵'];
+  const ROLE_COLORS = ['#f59e0b', '#22d3ee', '#34d399', '#c084fc'];
+  const REPLAY_COLORS = ['#fb7185', '#fbbf24', '#34d399', '#38bdf8'];
+
+  const fmt = (n) => (n === null || n === undefined || Number.isNaN(n)) ? '—' : Math.round(n).toLocaleString('en-US');
+  const fmtTick = (t) => (t === null || t === undefined) ? '未达成' : (t.toLocaleString('en-US') + ' tick');
+  const pct = (a, b) => b ? (((a - b) / b) * 100).toFixed(1) + '%' : '—';
+
+  // Header & Footer metadata
+  document.getElementById('bMeta1').textContent = \`\${meta.config.generations} 代 × \${meta.config.population} 个体 · \${meta.totalRuns} 局\`;
+  document.getElementById('footMeta').textContent = \`总对局 \${meta.totalRuns} 局 · 耗时 \${meta.totalWallSec}s · 错误 \${meta.totalErrors}\`;
+
+  // KPI strip
+  const g1Best = history[0].bestScore;
+  const gainRatio = g1Best > 0 ? (best.meanScore / g1Best).toFixed(2) + '×' : '—';
+  const hasBaseline = Boolean(baseline && baseline.summary && Array.isArray(baseline.runs) && baseline.runs.length >= 3);
+  const baseLabel = hasBaseline ? (baseline.meta?.botLabel || '规则型长跑参考 Bot') : '';
+  const baseTrainCum = hasBaseline ? baseline.summary.trainMeanCumProgress : null;
+  const aiTrainCum = best.meanCumProgress;
+  const blind = best.blindRun;
+  const baseBlind = hasBaseline ? baseline.runs[2] : null;
+
+  const kpis = [
+    {
+      label: '最终最强平均总分（训练图）',
+      val: fmt(best.meanScore),
+      note: \`第 1 代最高 \${fmt(g1Best)} → <b class="up">提升 \${gainRatio}</b>（第 \${best.gen} 代达成）\`,
+      accent: '#34d399',
+    },
+    {
+      label: '训练图平均累计控制器进度',
+      val: fmt(aiTrainCum),
+      note: hasBaseline
+        ? \`\${baseLabel} <b>\${fmt(baseTrainCum)}</b>（差值 <b class="\${aiTrainCum >= baseTrainCum ? 'up' : 'warn'}">\${aiTrainCum >= baseTrainCum ? '+' : ''}\${fmt(aiTrainCum - baseTrainCum)}</b>）\`
+        : '未加载外部对照基准（可选提供 <code>data/baseline.json</code>）',
+      accent: '#22d3ee',
+    },
+    {
+      label: '盲测图泛化累计进度（Seed ' + meta.seeds.blind.seed + '）',
+      val: fmt(blind.cumProgress),
+      note: hasBaseline
+        ? \`RCL \${blind.rcl} · 总分 <b>\${fmt(blind.score)}</b> · \${baseLabel} <b>\${fmt(baseBlind.cumProgress)}</b>\`
+        : \`RCL \${blind.rcl} · 总分 <b>\${fmt(blind.score)}</b> · 未参与训练\`,
+      accent: '#38bdf8',
+    },
+    {
+      label: '最快 RCL 2 / RCL 3 里程碑',
+      val: best.meanRcl2Tick ? fmt(best.meanRcl2Tick) + ' t' : '未达',
+      note: \`RCL 3 均值：<b>\${best.meanRcl3Tick ? fmtTick(best.meanRcl3Tick) : '未在 3,000 tick 内达成'}</b>\`,
+      accent: '#fbbf24',
+    },
+    {
+      label: '真实沙盒对局与耗时',
+      val: meta.totalRuns.toLocaleString('en-US') + ' 局',
+      note: \`进化 \${meta.totalWallSec}s · 错误 <b class="\${meta.totalErrors === 0 ? 'up' : 'warn'}">\${meta.totalErrors}</b> · 8 并发\`,
+      accent: '#c084fc',
+    },
+  ];
+  document.getElementById('kpiGrid').innerHTML = kpis.map(k => \`
+    <div class="kpi" style="--accent:\${k.accent}">
+      <div class="kpi-label">\${k.label}</div>
+      <div class="kpi-val">\${k.val}</div>
+      <div class="kpi-note">\${k.note}</div>
+    </div>
+  \`).join('');
+
+  // ===================== SECTION 1: Evolution Chart =====================
+  let evoMode = 'score';
+  const evoSvg = document.getElementById('evoSvg');
+  const evoTip = document.getElementById('evoTooltip');
+  const evoLegend = document.getElementById('evoLegend');
+
+  function svgEl(tag, attrs = {}, text) {
+    const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    if (text !== undefined) el.textContent = text;
+    return el;
+  }
+
+  function renderEvoChart() {
+    evoSvg.innerHTML = '';
+    const W = 1000, H = 320;
+    const pad = {l: 70, r: 28, t: 22, b: 38};
+    const pw = W - pad.l - pad.r;
+    const ph = H - pad.t - pad.b;
+
+    const isScore = evoMode === 'score';
+    const baseRef = hasBaseline
+      ? (isScore ? baseline.summary.trainMeanScore : baseline.summary.trainMeanCumProgress)
+      : null;
+    const series = isScore ? [
+      {name: '最高分（Top 1）', color: '#34d399', vals: history.map(h => h.bestScore), width: 2.8},
+      {name: '精英均分（Top 4）', color: '#38bdf8', vals: history.map(h => h.eliteAvg), width: 2.2},
+      {name: '群体均分（24 个体）', color: '#a78bfa', vals: history.map(h => h.popAvg), width: 1.9},
+    ] : [
+      {name: '最强累计进度（Top 1）', color: '#34d399', vals: history.map(h => h.bestCumProgress), width: 2.8},
+      {name: '群体累计进度均值', color: '#a78bfa', vals: history.map(h => h.popCumAvg), width: 2.0},
+    ];
+
+    const maxVal = Math.max(
+      1000,
+      baseRef ?? 0,
+      ...series.flatMap(s => s.vals)
+    ) * 1.12;
+
+    const xOf = (idx) => pad.l + (history.length <= 1 ? pw / 2 : (idx / (history.length - 1)) * pw);
+    const yOf = (val) => pad.t + ph - (val / maxVal) * ph;
+
+    // Gridlines
+    for (let i = 0; i <= 5; i++) {
+      const v = (maxVal * i) / 5;
+      const y = yOf(v);
+      evoSvg.appendChild(svgEl('line', {x1: pad.l, y1: y, x2: W - pad.r, y2: y, stroke: '#1c2a44', 'stroke-width': 1}));
+      evoSvg.appendChild(svgEl('text', {x: pad.l - 10, y: y + 4, fill: '#7f95b9', 'font-size': 11, 'text-anchor': 'end', 'font-family': 'var(--mono)'}, fmt(v)));
+    }
+    history.forEach((h, idx) => {
+      if (idx === 0 || idx === history.length - 1 || (h.gen % 5 === 0)) {
+        const x = xOf(idx);
+        evoSvg.appendChild(svgEl('text', {x, y: H - 14, fill: '#7f95b9', 'font-size': 11, 'text-anchor': 'middle', 'font-family': 'var(--mono)'}, 'G' + h.gen));
+      }
+    });
+
+    // Baseline reference dashed line (optional)
+    if (baseRef !== null) {
+      const by = yOf(baseRef);
+      evoSvg.appendChild(svgEl('line', {x1: pad.l, y1: by, x2: W - pad.r, y2: by, stroke: '#fbbf24', 'stroke-width': 2, 'stroke-dasharray': '7 5'}));
+      evoSvg.appendChild(svgEl('text', {
+        x: W - pad.r - 6,
+        y: Math.max(pad.t + 12, by - 7),
+        fill: '#fbbf24',
+        'font-size': 11,
+        'text-anchor': 'end',
+        'font-family': 'var(--mono)',
+        'font-weight': 700,
+      }, \`\${baseLabel} 基准: \${fmt(baseRef)}\`));
+    }
+
+    // Area under top curve
+    const topVals = series[0].vals;
+    let areaD = \`M \${xOf(0)} \${yOf(0)}\`;
+    topVals.forEach((v, i) => { areaD += \` L \${xOf(i)} \${yOf(v)}\`; });
+    areaD += \` L \${xOf(topVals.length - 1)} \${yOf(0)} Z\`;
+    const defs = svgEl('defs');
+    const lg = svgEl('linearGradient', {id: 'evoAreaGrad', x1: 0, y1: 0, x2: 0, y2: 1});
+    lg.appendChild(svgEl('stop', {offset: '0%', 'stop-color': '#34d399', 'stop-opacity': 0.24}));
+    lg.appendChild(svgEl('stop', {offset: '100%', 'stop-color': '#34d399', 'stop-opacity': 0.01}));
+    defs.appendChild(lg);
+    evoSvg.appendChild(defs);
+    evoSvg.appendChild(svgEl('path', {d: areaD, fill: 'url(#evoAreaGrad)'}));
+
+    // Lines & points
+    for (const s of series) {
+      const pts = s.vals.map((v, i) => \`\${xOf(i)},\${yOf(v)}\`).join(' ');
+      evoSvg.appendChild(svgEl('polyline', {points: pts, fill: 'none', stroke: s.color, 'stroke-width': s.width, 'stroke-linejoin': 'round'}));
+      s.vals.forEach((v, i) => {
+        evoSvg.appendChild(svgEl('circle', {cx: xOf(i), cy: yOf(v), r: i === s.vals.length - 1 ? 4.2 : 2.5, fill: s.color}));
+      });
+    }
+
+    // Hover crosshair & overlay
+    const cross = svgEl('line', {x1: 0, y1: pad.t, x2: 0, y2: pad.t + ph, stroke: '#94a3b8', 'stroke-width': 1, 'stroke-dasharray': '3 3', visibility: 'hidden'});
+    evoSvg.appendChild(cross);
+    const overlay = svgEl('rect', {x: pad.l, y: pad.t, width: pw, height: ph, fill: 'transparent', style: 'cursor:crosshair'});
+    evoSvg.appendChild(overlay);
+
+    overlay.addEventListener('mousemove', (ev) => {
+      const rect = evoSvg.getBoundingClientRect();
+      const mx = ((ev.clientX - rect.left) / rect.width) * W;
+      const ratio = Math.max(0, Math.min(1, (mx - pad.l) / pw));
+      const idx = Math.round(ratio * (history.length - 1));
+      const h = history[idx];
+      const cx = xOf(idx);
+      cross.setAttribute('x1', cx);
+      cross.setAttribute('x2', cx);
+      cross.setAttribute('visibility', 'visible');
+
+      evoTip.style.display = 'block';
+      evoTip.innerHTML = \`
+        <div class="tt-title">第 \${h.gen} 代（RCL \${h.maxRcl}）</div>
+        <div class="tt-row"><span>最高分</span><span class="tt-val" style="color:#34d399">\${fmt(h.bestScore)}</span></div>
+        <div class="tt-row"><span>Top 4 均分</span><span class="tt-val" style="color:#38bdf8">\${fmt(h.eliteAvg)}</span></div>
+        <div class="tt-row"><span>群体均分</span><span class="tt-val" style="color:#a78bfa">\${fmt(h.popAvg)}</span></div>
+        <div class="tt-row"><span>最强累计进度</span><span class="tt-val">\${fmt(h.bestCumProgress)}</span></div>
+        <div class="tt-row"><span>RCL 2 / 3 均值</span><span class="tt-val">\${h.bestRcl2Tick ? h.bestRcl2Tick + 't' : '—'} / \${h.bestRcl3Tick ? h.bestRcl3Tick + 't' : '—'}</span></div>
+        <div class="tt-row"><span>变异率 / σ</span><span class="tt-val">\${h.mutationRate} / \${h.mutationSigma}</span></div>
+      \`;
+      const leftPx = (cx / W) * rect.width;
+      evoTip.style.left = (leftPx > rect.width * 0.65 ? leftPx - 215 : leftPx + 18) + 'px';
+      evoTip.style.top = '18px';
+    });
+    overlay.addEventListener('mouseleave', () => {
+      cross.setAttribute('visibility', 'hidden');
+      evoTip.style.display = 'none';
+    });
+
+    evoLegend.innerHTML = series.map(s => \`<span class="leg-item"><span class="swatch" style="background:\${s.color}"></span>\${s.name}</span>\`).join('') +
+      (hasBaseline ? \`<span class="leg-item"><span class="swatch dash" style="border-color:#fbbf24"></span>\${baseLabel}（严格串行）</span>\` : '');
+  }
+
+  document.getElementById('evoMetricTabs').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-mode]');
+    if (!btn) return;
+    evoMode = btn.dataset.mode;
+    document.querySelectorAll('#evoMetricTabs .tab').forEach(b => b.classList.toggle('active', b === btn));
+    renderEvoChart();
+  });
+  renderEvoChart();
+
+  // Comparison Table
+  function buildCompareTable() {
+    const tSeeds = meta.seeds.train;
+    const bSeed = meta.seeds.blind;
+    const g1Runs = gen1Typical.runs;
+    const aiRuns = best.trainRuns;
+    const baseRuns = hasBaseline ? baseline.runs : [];
+    const rows = [
+      {map: tSeeds[0].shortLabel, role: 'AI 最强代 (G' + best.gen + ')', cls: 'ai', r: aiRuns[0], hl: true},
+      ...(hasBaseline ? [{map: tSeeds[0].shortLabel, role: baseLabel, cls: 'base', r: baseRuns[0]}] : []),
+      {map: tSeeds[0].shortLabel, role: '第 1 代典型个体', cls: 'g1', r: g1Runs[0]},
+      {map: tSeeds[1].shortLabel, role: 'AI 最强代 (G' + best.gen + ')', cls: 'ai', r: aiRuns[1], hl: true},
+      ...(hasBaseline ? [{map: tSeeds[1].shortLabel, role: baseLabel, cls: 'base', r: baseRuns[1]}] : []),
+      {map: tSeeds[1].shortLabel, role: '第 1 代典型个体', cls: 'g1', r: g1Runs[1]},
+      {map: bSeed.shortLabel + '（未训练）', role: 'AI 最强代 (G' + best.gen + ')', cls: 'ai', r: best.blindRun, hl: true},
+      ...(hasBaseline ? [{map: bSeed.shortLabel + '（未训练）', role: baseLabel, cls: 'base', r: baseRuns[2]}] : []),
+    ];
+    const head = \`<thead><tr>
+      <th>地图种子</th><th>选手</th><th class="num">终态 RCL</th><th class="num">累计控制器总进度</th>
+      <th class="num">RCL 2 到达</th><th class="num">RCL 3 到达</th><th class="num">扩展数</th>
+      <th class="num">终态 creep</th><th class="num">总分（含竞速）</th>
+    </tr></thead>\`;
+    const body = rows.map(row => {
+      const r = row.r;
+      const ext = r.ext ?? r.extensions ?? 0;
+      const r2 = r.rcl2Tick !== null && r.rcl2Tick !== undefined ? fmtTick(r.rcl2Tick) : (r.rcl2TickSource === 'unlogged' ? '已达（未打印）' : '未达成');
+      const r3 = r.rcl3Tick !== null && r.rcl3Tick !== undefined ? fmtTick(r.rcl3Tick) : (r.rcl3TickSource === 'unlogged' ? '已达（未打印）' : '未达成');
+      return \`<tr class="\${row.hl ? 'hl' : ''}">
+        <td>\${row.map}</td>
+        <td><span class="tag \${row.cls}">\${row.role}</span></td>
+        <td class="num">RCL \${r.rcl}</td>
+        <td class="num" style="font-weight:700">\${fmt(r.cumProgress)}</td>
+        <td class="num">\${r2}</td>
+        <td class="num">\${r3}</td>
+        <td class="num">\${ext}</td>
+        <td class="num">\${r.creeps}</td>
+        <td class="num" style="font-weight:700;color:\${row.cls === 'ai' ? 'var(--emerald)' : (row.cls === 'base' ? 'var(--amber)' : 'var(--rose)')}">\${fmt(r.score)}</td>
+      </tr>\`;
+    }).join('');
+    document.getElementById('compareTable').innerHTML = head + '<tbody>' + body + '</tbody>';
+
+    const anyUnlogged = hasBaseline && baseRuns.some(r => r.rcl2TickSource === 'unlogged' || r.rcl3TickSource === 'unlogged');
+    document.getElementById('baselineNote').innerHTML = !hasBaseline
+      ? '说明：当前未包含外部对照基准数据，可通过 <code>node scripts/run-baseline.mjs --bot &lt;path&gt;</code> 生成可选的 <code>data/baseline.json</code>。'
+      : anyUnlogged
+        ? \`说明：\${baseLabel} 为匿名外部黑盒参考数值，若其控制台未打印精确 RCL 升级 tick，则表格标注「已达（未打印）」，其「总分」列仅计入精确终态累计控制器进度（因此建议重点对比「累计控制器总进度」列及上方切换的纯进度曲线，口径完全一致）。\`
+        : \`说明：AI 与\${baseLabel} 均在相同 3 张地图种子上以 3,000 tick 口径实跑，且外部参考 Bot 严格串行单跑避免触发 CPU 桶自节流。\`;
+  }
+  buildCompareTable();
+
+  // ===================== SECTION 2: 2D Canvas Replay Player =====================
+  function decodeTerrainRle(rle) {
+    const out = new Uint8Array(2500);
+    let idx = 0, i = 0;
+    while (i < rle.length && idx < 2500) {
+      let num = '';
+      while (i < rle.length && rle[i] >= '0' && rle[i] <= '9') num += rle[i++];
+      const ch = rle[i++] || '0';
+      const val = ch === '1' ? 1 : (ch === '2' ? 2 : 0);
+      const count = num ? parseInt(num, 10) : 1;
+      for (let k = 0; k < count && idx < 2500; k++) out[idx++] = val;
+    }
+    return out;
+  }
+
+  const terrainCache = new Map();
+  function getStaticCanvas(replay) {
+    if (terrainCache.has(replay.id)) return terrainCache.get(replay.id);
+    const tile = 12;
+    const c = document.createElement('canvas');
+    c.width = 50 * tile;
+    c.height = 50 * tile;
+    const g = c.getContext('2d');
+    const terr = decodeTerrainRle(replay.staticRoom.terrainRle);
+    for (let y = 0; y < 50; y++) {
+      for (let x = 0; x < 50; x++) {
+        const v = terr[y * 50 + x];
+        if (v === 1) {
+          g.fillStyle = '#1b263b';
+          g.fillRect(x * tile, y * tile, tile, tile);
+          g.fillStyle = '#25344f';
+          g.fillRect(x * tile + 1, y * tile + 1, tile - 2, tile - 2);
+        } else if (v === 2) {
+          g.fillStyle = '#1d2b1e';
+          g.fillRect(x * tile, y * tile, tile, tile);
+          g.fillStyle = '#243825';
+          g.fillRect(x * tile + 2, y * tile + 2, tile - 4, tile - 4);
+        } else {
+          g.fillStyle = ((x + y) & 1) === 0 ? '#0b1120' : '#0d1425';
+          g.fillRect(x * tile, y * tile, tile, tile);
+        }
+      }
+    }
+    // Subtle grid border around exit edges
+    g.strokeStyle = 'rgba(56,189,248,0.12)';
+    g.lineWidth = 1;
+    g.strokeRect(0.5, 0.5, 50 * tile - 1, 50 * tile - 1);
+    terrainCache.set(replay.id, c);
+    return c;
+  }
+
+  let activeReplayIdx = 2; // default to final best train 1
+  let frameIdx = 0;
+  let playing = false;
+  let speed = 2;
+  let lastAnim = 0;
+  let accMs = 0;
+
+  const canvas = document.getElementById('roomCanvas');
+  const ctx = canvas.getContext('2d');
+  const scrubber = document.getElementById('scrubber');
+  const marksEl = document.getElementById('scrubberMarks');
+
+  const replayTabsEl = document.getElementById('replayTabs');
+  replayTabsEl.innerHTML = replays.map((r, i) => \`
+    <button class="tab \${i === activeReplayIdx ? 'active' : ''}" data-ridx="\${i}">
+      \${r.title.replace(/^第 \\d+ 代 · /, m => m)}
+      <span class="pill">RCL \${r.summary?.rcl ?? 0} · \${fmt(r.summary?.cumProgress ?? 0)}</span>
+    </button>
+  \`).join('');
+
+  function eventLabel(ev) {
+    if (ev.k === 'rcl') return \`突破至 RCL \${ev.l}（能量 \${ev.e}/\${ev.c}）\`;
+    if (ev.k === 'ext') return \`放置扩展工地 (\${ev.x},\${ev.y}) · 第 \${ev.n} 个\`;
+    if (ev.k === 'spawn') return \`\${actionShort[ev.a] || ev.r}（\${ev.b} 部件 / \${ev.cost} 能量）\`;
+    return '';
+  }
+
+  function renderFrame() {
+    const rep = replays[activeReplayIdx];
+    const f = rep.frames[frameIdx];
+    if (!f) return;
+    const tile = 12;
+    ctx.drawImage(getStaticCanvas(rep), 0, 0);
+
+    const sr = rep.staticRoom;
+    // Sources
+    for (const [sx, sy] of sr.sources) {
+      const cx = (sx + 0.5) * tile, cy = (sy + 0.5) * tile;
+      ctx.fillStyle = 'rgba(245,158,11,0.22)';
+      ctx.beginPath(); ctx.arc(cx, cy, tile * 0.9, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#f59e0b';
+      ctx.beginPath(); ctx.roundRect(sx * tile + 1.5, sy * tile + 1.5, tile - 3, tile - 3, 2.5); ctx.fill();
+      ctx.fillStyle = '#fef08a';
+      ctx.beginPath(); ctx.arc(cx, cy, 2.4, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // Controller
+    {
+      const [cx0, cy0] = sr.ctrl;
+      const cx = (cx0 + 0.5) * tile, cy = (cy0 + 0.5) * tile;
+      const pctP = f.pt > 0 ? Math.min(1, f.p / f.pt) : 0;
+      ctx.strokeStyle = 'rgba(56,189,248,0.25)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(cx, cy, tile * 1.15, 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath(); ctx.arc(cx, cy, tile * 1.15, -Math.PI / 2, -Math.PI / 2 + pctP * Math.PI * 2); ctx.stroke();
+      ctx.fillStyle = '#0c4a6e';
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - tile * 0.62); ctx.lineTo(cx + tile * 0.62, cy);
+      ctx.lineTo(cx, cy + tile * 0.62); ctx.lineTo(cx - tile * 0.62, cy);
+      ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = '#7dd3fc'; ctx.lineWidth = 1.2; ctx.stroke();
+      ctx.fillStyle = '#f8fafc'; ctx.font = 'bold 8px monospace';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(String(f.l), cx, cy + 0.5);
+    }
+
+    // Dropped energy
+    for (const [dx, dy, amt] of f.dr) {
+      const cx = (dx + 0.5) * tile, cy = (dy + 0.5) * tile;
+      const r = Math.max(2, Math.min(4.8, 1.8 + Math.sqrt(amt) * 0.14));
+      ctx.fillStyle = 'rgba(253,224,71,0.32)';
+      ctx.beginPath(); ctx.arc(cx, cy, r + 2, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#fde047';
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // Construction sites
+    for (const [sx, sy, sp, spt] of f.st) {
+      ctx.strokeStyle = '#fbbf24';
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([2, 2]);
+      ctx.strokeRect(sx * tile + 1.5, sy * tile + 1.5, tile - 3, tile - 3);
+      ctx.setLineDash([]);
+      const frac = spt > 0 ? sp / spt : 0;
+      if (frac > 0) {
+        ctx.fillStyle = 'rgba(251,191,36,0.45)';
+        ctx.fillRect(sx * tile + 2, sy * tile + tile - 2 - (tile - 4) * frac, tile - 4, (tile - 4) * frac);
+      }
+    }
+
+    // Extensions
+    for (const [ex, ey, ee] of f.ext) {
+      const cx = (ex + 0.5) * tile, cy = (ey + 0.5) * tile;
+      ctx.fillStyle = '#1e293b';
+      ctx.beginPath(); ctx.arc(cx, cy, tile * 0.42, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = '#fbbf24'; ctx.lineWidth = 1.2; ctx.stroke();
+      if (ee > 0) {
+        const fillR = (tile * 0.34) * Math.min(1, ee / 50);
+        ctx.fillStyle = '#fde047';
+        ctx.beginPath(); ctx.arc(cx, cy, fillR, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+
+    // Spawn
+    {
+      const [spx, spy] = sr.spawn;
+      const cx = (spx + 0.5) * tile, cy = (spy + 0.5) * tile;
+      ctx.fillStyle = '#0f172a';
+      ctx.beginPath(); ctx.arc(cx, cy, tile * 0.78, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = f.sp ? '#34d399' : '#f8fafc';
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+      ctx.fillStyle = '#f8fafc';
+      ctx.beginPath(); ctx.arc(cx, cy, tile * 0.36, 0, Math.PI * 2); ctx.fill();
+      if (f.sp) {
+        ctx.fillStyle = '#34d399';
+        ctx.beginPath(); ctx.arc(cx, cy, tile * 0.2, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+
+    // Creeps
+    for (const [x, y, rIdx, ce, ccap, bLen, spawning] of f.cr) {
+      if (spawning) continue;
+      const cx = (x + 0.5) * tile, cy = (y + 0.5) * tile;
+      const col = ROLE_COLORS[rIdx] || '#e2e8f0';
+      const radius = Math.max(3.6, Math.min(5.7, 3.2 + bLen * 0.24));
+      ctx.fillStyle = 'rgba(0,0,0,0.45)';
+      ctx.beginPath(); ctx.arc(cx, cy + 0.7, radius + 0.6, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = col;
+      ctx.beginPath(); ctx.arc(cx, cy, radius, 0, Math.PI * 2); ctx.fill();
+      if (ce > 0 && ccap > 0) {
+        ctx.fillStyle = '#fef9c3';
+        ctx.beginPath(); ctx.arc(cx, cy, radius * Math.max(0.28, Math.min(0.62, ce / ccap * 0.62)), 0, Math.PI * 2); ctx.fill();
+      }
+    }
+
+    // Corner tick watermark
+    ctx.fillStyle = 'rgba(7,11,20,0.72)';
+    ctx.fillRect(6, 6, 128, 22);
+    ctx.fillStyle = '#e6eefc';
+    ctx.font = 'bold 11px monospace';
+    ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    ctx.fillText(\`tick \${f.t}  RCL \${f.l}\`, 13, 17);
+
+    // Update HUD
+    document.getElementById('hudReplayTitle').textContent = rep.title;
+    document.getElementById('hudSeedBadge').textContent = \`Seed \${rep.seed}\`;
+    document.getElementById('hudTick').textContent = \`tick \${f.t.toLocaleString()} / \${rep.maxTicks.toLocaleString()}\`;
+    document.getElementById('hudRcl').textContent = \`RCL \${f.l}\`;
+    const pctP = f.pt > 0 ? Math.min(100, (f.p / f.pt) * 100) : 0;
+    document.getElementById('hudProgText').textContent = \`\${fmt(f.p)} / \${fmt(f.pt)} (\${pctP.toFixed(1)}%)\`;
+    document.getElementById('hudCumText').textContent = \`累计进度 \${fmt(f.cp)}\`;
+    document.getElementById('hudProgBar').style.width = pctP.toFixed(1) + '%';
+    document.getElementById('hudEnergy').textContent = \`\${f.e} / \${f.c}\`;
+    document.getElementById('hudExt').textContent = \`\${f.ext.length} / \${f.st.length}\`;
+    document.getElementById('hudCreeps').textContent = String(f.cr.length);
+    const dropSum = f.dr.reduce((a, d) => a + d[2], 0);
+    document.getElementById('hudDrops').textContent = fmt(dropSum);
+    document.getElementById('hudSpawnState').textContent = f.sp ? '● 孵化中' : '○ 空闲';
+    for (let i = 0; i < 4; i++) document.getElementById('rc' + i).textContent = String(f.rc[i] || 0);
+    scrubber.value = String(frameIdx);
+
+    // Event feed centered around current tick
+    const evs = rep.events;
+    document.getElementById('hudEvtCount').textContent = evs.length + ' 条';
+    let lastPastIdx = -1;
+    for (let i = 0; i < evs.length; i++) if (evs[i].t <= f.t) lastPastIdx = i;
+    const winStart = Math.max(0, lastPastIdx - 6);
+    const winEnd = Math.min(evs.length, winStart + 14);
+    const feedEl = document.getElementById('hudEvtFeed');
+    feedEl.innerHTML = evs.slice(winStart, winEnd).map((ev, k) => {
+      const idx = winStart + k;
+      const cls = idx === lastPastIdx ? 'current' : (ev.t > f.t ? 'future' : '');
+      const kLabel = ev.k === 'rcl' ? 'RCL' : (ev.k === 'ext' ? '扩展' : '孵化');
+      return \`<div class="evt-row \${cls}"><span class="evt-t">@\${ev.t}</span><span class="evt-k \${ev.k}">\${kLabel}</span><span>\${eventLabel(ev)}</span></div>\`;
+    }).join('') || '<div style="color:var(--dim);padding:6px">暂无事件</div>';
+  }
+
+  function loadReplay(idx) {
+    activeReplayIdx = idx;
+    frameIdx = 0;
+    const rep = replays[idx];
+    scrubber.max = String(Math.max(0, rep.frames.length - 1));
+    scrubber.value = '0';
+    marksEl.innerHTML = rep.events
+      .filter(e => e.k === 'rcl' || e.k === 'ext')
+      .map(e => {
+        const left = (e.t / rep.maxTicks) * 100;
+        const col = e.k === 'rcl' ? '#34d399' : '#fbbf24';
+        return \`<span class="s-mark" title="tick \${e.t}: \${eventLabel(e)}" style="left:\${left}%;background:\${col}"></span>\`;
+      }).join('');
+    document.querySelectorAll('#replayTabs .tab').forEach((b, i) => b.classList.toggle('active', i === idx));
+    renderFrame();
+  }
+
+  replayTabsEl.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-ridx]');
+    if (!btn) return;
+    loadReplay(Number(btn.dataset.ridx));
+  });
+  document.getElementById('btnPlay').addEventListener('click', () => {
+    playing = !playing;
+    document.getElementById('btnPlay').textContent = playing ? '⏸ 暂停' : '▶ 播放';
+    if (playing && frameIdx >= replays[activeReplayIdx].frames.length - 1) frameIdx = 0;
+    lastAnim = performance.now();
+  });
+  document.getElementById('btnPrev').addEventListener('click', () => {
+    playing = false; document.getElementById('btnPlay').textContent = '▶ 播放';
+    frameIdx = Math.max(0, frameIdx - 1); renderFrame();
+  });
+  document.getElementById('btnNext').addEventListener('click', () => {
+    playing = false; document.getElementById('btnPlay').textContent = '▶ 播放';
+    frameIdx = Math.min(replays[activeReplayIdx].frames.length - 1, frameIdx + 1); renderFrame();
+  });
+  document.getElementById('btnReset').addEventListener('click', () => {
+    playing = false; document.getElementById('btnPlay').textContent = '▶ 播放';
+    frameIdx = 0; renderFrame();
+  });
+  scrubber.addEventListener('input', () => {
+    frameIdx = Number(scrubber.value);
+    renderFrame();
+  });
+  document.querySelectorAll('.btn.speed').forEach(b => {
+    b.addEventListener('click', () => {
+      speed = Number(b.dataset.speed);
+      document.querySelectorAll('.btn.speed').forEach(x => x.classList.toggle('active', x === b));
+    });
+  });
+
+  function tickAnim(now) {
+    if (playing) {
+      const dt = now - lastAnim;
+      lastAnim = now;
+      accMs += dt * speed;
+      const stepMs = 110; // ~9 frames/sec at 1x
+      if (accMs >= stepMs) {
+        const steps = Math.floor(accMs / stepMs);
+        accMs -= steps * stepMs;
+        frameIdx += steps;
+        const maxF = replays[activeReplayIdx].frames.length - 1;
+        if (frameIdx >= maxF) {
+          frameIdx = maxF;
+          playing = false;
+          document.getElementById('btnPlay').textContent = '▶ 播放';
+        }
+        renderFrame();
+      }
+    } else {
+      lastAnim = now;
+    }
+    requestAnimationFrame(tickAnim);
+  }
+  loadReplay(activeReplayIdx);
+  requestAnimationFrame(tickAnim);
+
+  // ===================== SECTION 3: Strategy Timeline & Role Charts =====================
+  let stratIdx = 2; // Final best train 1
+  let evtFilter = 'all';
+
+  const stratTabsEl = document.getElementById('stratTabs');
+  stratTabsEl.innerHTML = replays.map((r, i) => \`
+    <button class="tab \${i === stratIdx ? 'active' : ''}" data-sidx="\${i}">\${r.title}</button>
+  \`).join('');
+
+  function renderRoleChart(rep) {
+    const svg = document.getElementById('roleSvg');
+    svg.innerHTML = '';
+    const W = 600, H = 220, pad = {l: 38, r: 16, t: 16, b: 30};
+    const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
+    const maxC = Math.max(4, ...rep.frames.flatMap(f => f.rc)) + 1;
+    const xOf = (t) => pad.l + (t / rep.maxTicks) * pw;
+    const yOf = (v) => pad.t + ph - (v / maxC) * ph;
+
+    const ySteps = Math.min(6, maxC);
+    for (let i = 0; i <= ySteps; i++) {
+      const v = Math.round((maxC * i) / ySteps);
+      const y = yOf(v);
+      svg.appendChild(svgEl('line', {x1: pad.l, y1: y, x2: W - pad.r, y2: y, stroke: '#1c2a44', 'stroke-width': 1}));
+      svg.appendChild(svgEl('text', {x: pad.l - 6, y: y + 4, fill: '#7f95b9', 'font-size': 10, 'text-anchor': 'end', 'font-family': 'var(--mono)'}, String(v)));
+    }
+    for (let t = 0; t <= rep.maxTicks; t += 500) {
+      svg.appendChild(svgEl('text', {x: xOf(t), y: H - 10, fill: '#7f95b9', 'font-size': 10, 'text-anchor': 'middle', 'font-family': 'var(--mono)'}, String(t)));
+    }
+
+    // RCL milestone lines
+    for (const ev of rep.events.filter(e => e.k === 'rcl')) {
+      const x = xOf(ev.t);
+      svg.appendChild(svgEl('line', {x1: x, y1: pad.t, x2: x, y2: pad.t + ph, stroke: '#94a3b8', 'stroke-dasharray': '4 3', 'stroke-width': 1}));
+      svg.appendChild(svgEl('text', {x: x + 3, y: pad.t + 10, fill: '#cbd5e1', 'font-size': 9.5, 'font-family': 'var(--mono)'}, \`RCL\${ev.l}@\${ev.t}\`));
+    }
+
+    for (let r = 0; r < 4; r++) {
+      const pts = rep.frames.map(f => \`\${xOf(f.t)},\${yOf(f.rc[r] || 0)}\`).join(' ');
+      svg.appendChild(svgEl('polyline', {points: pts, fill: 'none', stroke: ROLE_COLORS[r], 'stroke-width': 2}));
+    }
+  }
+
+  function renderProgCompareChart() {
+    const svg = document.getElementById('progCompareSvg');
+    svg.innerHTML = '';
+    const W = 600, H = 220, pad = {l: 52, r: 16, t: 16, b: 30};
+    const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
+    const maxP = Math.max(1000, ...replays.flatMap(r => r.frames.map(f => f.cp))) * 1.1;
+    const maxT = replays[0].maxTicks;
+    const xOf = (t) => pad.l + (t / maxT) * pw;
+    const yOf = (v) => pad.t + ph - (v / maxP) * ph;
+
+    for (let i = 0; i <= 4; i++) {
+      const v = (maxP * i) / 4;
+      const y = yOf(v);
+      svg.appendChild(svgEl('line', {x1: pad.l, y1: y, x2: W - pad.r, y2: y, stroke: '#1c2a44', 'stroke-width': 1}));
+      svg.appendChild(svgEl('text', {x: pad.l - 6, y: y + 4, fill: '#7f95b9', 'font-size': 10, 'text-anchor': 'end', 'font-family': 'var(--mono)'}, fmt(v)));
+    }
+    for (let t = 0; t <= maxT; t += 500) {
+      svg.appendChild(svgEl('text', {x: xOf(t), y: H - 10, fill: '#7f95b9', 'font-size': 10, 'text-anchor': 'middle', 'font-family': 'var(--mono)'}, String(t)));
+    }
+
+    replays.forEach((rep, i) => {
+      const pts = rep.frames.map(f => \`\${xOf(f.t)},\${yOf(f.cp)}\`).join(' ');
+      svg.appendChild(svgEl('polyline', {
+        points: pts,
+        fill: 'none',
+        stroke: REPLAY_COLORS[i],
+        'stroke-width': i === stratIdx ? 2.8 : 1.7,
+        opacity: i === stratIdx ? 1 : 0.72,
+      }));
+    });
+
+    document.getElementById('progCompareLegend').innerHTML = replays.map((r, i) => \`
+      <span class="leg-item"><span class="swatch" style="background:\${REPLAY_COLORS[i]}"></span>\${r.title.replace(/（.*?）/, '')}</span>
+    \`).join('');
+  }
+
+  function renderStrategy() {
+    const rep = replays[stratIdx];
+    renderRoleChart(rep);
+    renderProgCompareChart();
+
+    // Action bars
+    const counts = (rep.summary && rep.summary.spawnsByAction) ? rep.summary.spawnsByAction : [0,0,0,0,0,0,0,0];
+    const maxAct = Math.max(1, ...counts.slice(1));
+    const barColors = ['#64748b', '#f59e0b', '#22d3ee', '#34d399', '#c084fc', '#ea580c', '#10b981', '#fbbf24'];
+    document.getElementById('actionDistTitle').textContent = \`实际执行动作分布 · \${rep.title}\`;
+    document.getElementById('actionBars').innerHTML = [1,2,3,4,5,6,7].map(a => \`
+      <div class="bar-row">
+        <span style="color:var(--muted)">\${a}. \${actionShort[a]}</span>
+        <div class="bar-track"><div class="bar-fill" style="width:\${(counts[a]/maxAct*100).toFixed(1)}%;background:\${barColors[a]}"></div></div>
+        <span style="font-family:var(--mono);text-align:right;font-weight:600">\${counts[a]} 次</span>
+      </div>
+    \`).join('');
+
+    // Timeline table
+    const filtered = rep.events.filter(e => evtFilter === 'all' ? true : e.k === evtFilter);
+    const thead = '<thead><tr><th class="num">tick</th><th>类型</th><th>动作详情</th><th class="num">当时 RCL</th><th class="num">能量 / 上限</th></tr></thead>';
+    const tbody = filtered.map(ev => {
+      const kLabel = ev.k === 'rcl' ? 'RCL 突破' : (ev.k === 'ext' ? '放置扩展' : '孵化 creep');
+      const kCls = ev.k === 'rcl' ? 'ai' : (ev.k === 'ext' ? 'base' : '');
+      return \`<tr>
+        <td class="num" style="color:var(--sky);font-weight:600">\${ev.t}</td>
+        <td><span class="tag \${kCls}" style="\${kCls ? '' : 'color:#bae6fd;border-color:rgba(56,189,248,0.4);background:rgba(56,189,248,0.1)'}">\${kLabel}</span></td>
+        <td>\${eventLabel(ev)}</td>
+        <td class="num">RCL \${ev.l}</td>
+        <td class="num">\${ev.e} / \${ev.c}</td>
+      </tr>\`;
+    }).join('') || '<tr><td colspan="5" style="text-align:center;color:var(--dim);padding:14px">该筛选条件下无事件</td></tr>';
+    document.getElementById('stratEvtTable').innerHTML = thead + '<tbody>' + tbody + '</tbody>';
+  }
+
+  stratTabsEl.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-sidx]');
+    if (!btn) return;
+    stratIdx = Number(btn.dataset.sidx);
+    document.querySelectorAll('#stratTabs .tab').forEach((b, i) => b.classList.toggle('active', i === stratIdx));
+    renderStrategy();
+  });
+  document.getElementById('evtFilterTabs').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-filter]');
+    if (!btn) return;
+    evtFilter = btn.dataset.filter;
+    document.querySelectorAll('#evtFilterTabs .tab').forEach(b => b.classList.toggle('active', b === btn));
+    renderStrategy();
+  });
+  renderStrategy();
+
+  // ===================== SECTION 4: Methodology Cards =====================
+  document.getElementById('notesGrid').innerHTML = \`
+    <div class="note-card">
+      <h4>地图种子与验证边界</h4>
+      <ul>
+        <li>训练图 1：<code>Seed 3</code>（开阔平原，天然墙壁 475 / 沼泽 90）</li>
+        <li>训练图 2：<code>Seed 2</code>（沼泽泥泞，天然墙壁 721 / 沼泽 421）</li>
+        <li>盲测图：<code>Seed 11</code>（重墙迷宫，天然墙壁 1330 / 沼泽 48，从未参与训练）</li>
+        <li>3 张地图均经 <code>PathFinder</code> 验证双能量源、母巢、控制器 100% 连通</li>
+      </ul>
+    </div>
+    <div class="note-card">
+      <h4>神经网络与纯结果打分</h4>
+      <ul>
+        <li>13 维归一化输入 → 16 隐藏节点 (<code>tanh</code>) → 8 动作 <code>argmax</code></li>
+        <li>权重总数 360 个，全随机白板初始化（无人工引导）</li>
+        <li>仅按客观结果计分：累计控制器总进度（RCL 1→2=200，2→3=45,000）+ 突破 RCL 2/3 竞速加分</li>
+        <li>底层 4 兵种仅执行体力活，零孵化规则、零人数上限</li>
+      </ul>
+    </div>
+    <div class="note-card">
+      <h4>进化机制与串行对照纪律</h4>
+      <ul>
+        <li>25 代 × 24 个体 = 1,200 局训练 + 1 局盲测，8 进程隔离临时目录并发跑完即清</li>
+        <li>Elite Top 4 保留 + 锦标赛选择 + 均匀交叉 + 自适应高斯变异 + 2 名随机新血</li>
+        <li>规则型长跑参考 Bot 严格串行单跑，仅保留匿名公开数值对照</li>
+      </ul>
+    </div>
+  \`;
+})();
+</script>
+</body>
+</html>`;
+}
+
+function main() {
+  const evo = loadJson('data/evolution.json');
+  const baseline = loadOptionalJson('data/baseline.json');
+  const replayIndex = loadJson('replays/index.json');
+  const replays = replayIndex.replays.map(r => loadJson(r.file || `replays/${r.id}.json`));
+
+  // Strip weight vectors from embedded HTML payload to keep file compact
+  const compactHistory = evo.history.map(({bestWeights, bestRuns, ...rest}) => rest);
+  const compactGen1 = {
+    gen: evo.gen1Typical.gen,
+    rank: evo.gen1Typical.rank,
+    meanScore: evo.gen1Typical.meanScore,
+    meanCumProgress: evo.gen1Typical.meanCumProgress,
+    runs: evo.gen1Typical.runs,
+  };
+  const compactBest = {
+    gen: evo.best.gen,
+    meanScore: evo.best.meanScore,
+    meanCumProgress: evo.best.meanCumProgress,
+    maxRcl: evo.best.maxRcl,
+    meanRcl2Tick: evo.best.meanRcl2Tick,
+    meanRcl3Tick: evo.best.meanRcl3Tick,
+    trainRuns: evo.best.trainRuns,
+    blindRun: evo.best.blindRun,
+  };
+
+  const payload = {
+    meta: evo.meta,
+    history: compactHistory,
+    gen1Typical: compactGen1,
+    best: compactBest,
+    baseline,
+    replays,
+    actionLabels: ACTION_LABELS,
+    actionShort: ACTION_SHORT,
+  };
+
+  const html = buildHtml(payload);
+  const outPath = resolve(PROJECT_ROOT, 'report.html');
+  writeFileSync(outPath, html, 'utf8');
+  const bytes = Buffer.byteLength(html, 'utf8');
+  console.log(`已生成单文件成果画布: ${outPath}`);
+  console.log(`文件大小: ${(bytes / 1024).toFixed(1)} KB (${(bytes / (1024 * 1024)).toFixed(3)} MB) | 预算上限 1.500 MB`);
+}
+
+main();

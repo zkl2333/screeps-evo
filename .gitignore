@@ -1,0 +1,19 @@
+# Dependencies & build output
+node_modules/
+dist/
+tmp/
+
+# Local runtime checkpoints & logs
+data/checkpoint-*.json
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Environment & local overrides
+.env
+.env.*
+*.local.*

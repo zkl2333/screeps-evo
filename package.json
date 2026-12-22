@@ -1,0 +1,25 @@
+{
+  "name": "screeps-evo",
+  "version": "1.0.0",
+  "description": "Neuroevolution workbench for a Screeps macro commander neural network running on the krebs sandbox.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "evolve": "node scripts/evolve.mjs",
+    "baseline": "node scripts/run-baseline.mjs",
+    "replay": "node scripts/record-replays.mjs",
+    "report": "node scripts/build-report.mjs",
+    "export-bot": "node scripts/export-bot.mjs",
+    "test": "node --test test/evo.test.mjs"
+  },
+  "keywords": [
+    "screeps",
+    "neuroevolution",
+    "krebs",
+    "genetic-algorithm",
+    "game-ai"
+  ]
+}
