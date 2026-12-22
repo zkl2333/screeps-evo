@@ -181,8 +181,7 @@ def encode_observation(
         if en > 0:
             spatial[24, y, x] = max(spatial[24, y, x], _log1p_norm(en))
         if s.get("user") == user_id or st in ("road", "container", "constructedWall"):
-            if s.get("user") == user_id:
-                struct_counts[st] = struct_counts.get(st, 0) + 1
+            struct_counts[st] = struct_counts.get(st, 0) + 1
 
     for cs in snapshot.get("constructionSites", []):
         st = cs.get("structureType", "")

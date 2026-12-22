@@ -17,6 +17,7 @@ __pycache__/
 data/traces/
 data/runs/
 checkpoints/*.pt
+!checkpoints/m1_bc_best.pt
 
 # OS / TSpace scratch
 .DS_Store

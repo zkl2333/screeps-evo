@@ -156,3 +156,28 @@ def test_obs_shapes_and_stacked_layers():
     assert obs.entity_mask.sum() == len(obs.entity_ids)
     assert "sp1" in obs.entity_id_to_idx
     assert "cr1" in obs.entity_id_to_idx
+
+
+def test_obs_counts_neutral_public_structures_in_globals():
+    """回归测试：user=None 的道路、容器、建筑墙壁须计入剩余可建配额统计，与 mask_room 一致。"""
+    snap = _minimal_snapshot()
+    snap["structures"].append(
+        {
+            "id": "cw1",
+            "type": "constructedWall",
+            "user": None,
+            "x": 28,
+            "y": 25,
+            "hits": 300000000,
+            "hitsMax": 300000000,
+            "energy": 0,
+            "energyCapacity": 0,
+        }
+    )
+    obs = encode_observation(snap, _plain_terrain())
+    # globals 布局：tick(1) + rcl_onehot(8) + ctrl_prog(1) + energy(3) + counts(2) = 15，随后是 16 种建筑剩余配额比例。
+    off_g = 15
+    # RCL 2 配额：road=2500（已有 1），container=5（已有 1），constructedWall=2500（已有 1）。
+    assert abs(obs.globals[off_g + 2] - (2499.0 / 2500.0)) < 1e-6
+    assert abs(obs.globals[off_g + 5] - (4.0 / 5.0)) < 1e-6
+    assert abs(obs.globals[off_g + 3] - (2499.0 / 2500.0)) < 1e-6

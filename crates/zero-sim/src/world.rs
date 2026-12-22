@@ -11,7 +11,7 @@ use engine::processor::{self, global::GlobalCtx, RoomResult, TickCtx};
 use engine::runner::{make, ResetReason, RunJob, RunOutput, RunStatus};
 use engine::world::{AccessSnapshot, EngineConfig, EnvState, RoomIdx, UserIdx, World};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use util::json::Json;
 use util::pool::Pool;
 
@@ -81,6 +81,12 @@ pub struct SeedCheck {
 }
 
 /// 按给定 `seed` 生成原始 `1x1` 世界（单个星区 `0..1`，对应 `krebs --world 1x1`）。
+/// 全局只读默认引擎钩子单例，避免每次 `reset` 重复 `Box::leak` 造成内存泄漏。
+fn default_hooks() -> &'static EngineHooks {
+    static HOOKS: OnceLock<EngineHooks> = OnceLock::new();
+    HOOKS.get_or_init(EngineHooks::default)
+}
+
 pub fn generate_1x1(seed: u64, pool: &Pool) -> World {
     let spec = WorldSpec {
         sectors_x: 0..1,
@@ -90,7 +96,7 @@ pub fn generate_1x1(seed: u64, pool: &Pool) -> World {
         open: true,
         portals: None,
     };
-    let mut w = mapgen::generate_world(&spec, pool, &EngineHooks::default());
+    let mut w = mapgen::generate_world(&spec, pool, default_hooks());
     coll::add_default_users(&mut w);
     w.compat = Arc::new(Compat::new(Profile::Private));
     w.config = Arc::new(default_engine_config());
@@ -276,7 +282,7 @@ pub fn setup_single_bot(seed: u64, modules: Option<&Json>, pool: &Pool) -> Resul
     refresh_access(&mut w, now0);
     env_mut(&mut w).last_accessible_update = 0;
 
-    let hooks: &'static EngineHooks = Box::leak(Box::new(EngineHooks::default()));
+    let hooks: &'static EngineHooks = default_hooks();
     Ok(BotContext {
         world: w,
         room_idx: r,

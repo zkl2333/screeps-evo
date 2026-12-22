@@ -1,6 +1,6 @@
 # screeps-zero
 
-基于本地 `krebs` 引擎的无头桥接底座，包含确定性观测编码、全物理合法动作屏蔽、100% 逐帧回放等价校验与现役 Bot RCL 3 竞速基准评测工具（M0 阶段，架构规范唯一真源见 [DESIGN.md](DESIGN.md)）。
+基于本地 `krebs` 引擎的无头桥接底座，包含确定性观测编码、全物理合法动作屏蔽、100% 逐帧回放等价校验、现役 Bot RCL 3 竞速基准评测工具，以及 M1 离线行为克隆（Behavior Cloning）网络、M4 MPS 截断 BPTT 训练器、D4 八对称空间增强与自包含中文回放战报生成器（架构规范唯一真源见 [DESIGN.md](DESIGN.md)）。
 
 ## 目录结构
 
@@ -10,13 +10,17 @@
   - `gym-pipe`（模式 B，免 V8 直连）— **完全不启动 V8**，通过标准输入输出 JSONL 管道接收外部 `UserIntents`，送入完全相同的 `P1..P6` 物理结算管线。
 - `zero/` — 单一真源 Python 核心模块：
   - `schema.py` — 官方 16 种可建建筑（`spawn` 母巢、`extension` 扩展、`road` 道路、`constructedWall` 建筑墙壁、`rampart` 城墙、`container` 容器、`tower` 塔、`storage` 仓库、`Link` 等）、8 种身体部位、动作枚举、造价与 RCL 1～8 配额表。
-  - `obs.py` — 将房间状态确定性编码为 `29 × 50 × 50` `float32` 空间网格、`N_max × D_e` 实体表与全局标量特征。
+  - `obs.py` — 将房间状态确定性编码为 `29 × 50 × 50` `float32` 空间网格、`N_max × D_e` 实体表与全局标量特征（已修复中立道路/容器/建筑墙壁未计入剩余配额的问题）。
   - `mask.py` / `mask_room.py` — 纯函数计算全部动作头的布尔合法掩码（含唯一母巢防自杀硬锁）。
   - `metrics.py` — RCL 3 冲线后 `+300 tick` 不断粮稳态校验器。
-- `bridge/` — 动态路径解析（`paths.py`）、结构化动作与原生意图双向编解码（`codec.py`）、老师动作对齐审计（`audit.py`）与免 V8 管道客户端（`env.py`）。
-- `scripts/` — `verify_replay.py`（M0 第一铁律：100% 逐帧回放等价校验）与 `eval_teacher.py`（冻结 64/8/16 种子池并评测现役老师基准）。
-- `data/benchmarks/rcl3_teacher_baseline.json` — 冻结的种子池元数据与现役老师基准成绩（大体积原始轨迹存放在 `.gitignore` 忽略的 `data/traces/` 下）。
-- `tests/` — 覆盖词表与观测、防自杀反例与二阶边界、伪冲线拦截、老师动作对齐审计与多图逐帧回放的 `pytest` 测试集。
+  - `heads.py` / `model.py` — 端到端全裸原生 API 策略网络（`1,753,121` 参数，导出 `fp16` 权重 `3.55 MB`）：`CoordConv` + 多尺度 `ConvResNet`、2 层带相对坐标偏置与 `SDPA` 加速的 `Entity Transformer`、房间 `256` 维 `GRU` + 按 `object_id` 追踪的个体 `64` 维 `GRU`、母巢 50 步自回归身体部位拼装器与 `17` 类放工地/`50×50` 热力图头。
+  - `packer.py` / `dataset.py` / `augment.py` — 老师轨迹紧凑 `.npz` 打包、整窗向量化解包、后台线程预取 `ThreadPrefetchLoader` 与 `D4` 二面体群 8 种精确旋转/镜像无损增强。
+  - `learner_bc.py` — 零 CPU↔MPS 同步的截断 `BPTT` 行为克隆损失（每步最多 1 次 `.detach().cpu()` 批量读回，支持 Apple M4 `bfloat16` AMP 与主动移动/工作温和类别均衡）。
+  - `rollout.py` / `report_template.py` — 免 V8 `ZeroSimPipe` 多进程闭环评测器与零外部依赖单文件中文 HTML `50×50` Canvas 回放模板。
+- `scripts/` — `verify_replay.py`（逐帧回放校验）、`eval_teacher.py`（现役老师基准）、`record_dataset.py`（录制并打包 `seed < 500` 老师通关轨迹）、`train_bc.py`（M4 MPS 截断 BPTT 训练与 `val` 选优）、`build_report.py`（冻结盲测评估与 HTML 战报生成）。
+- `checkpoints/m1_bc_best.pt` — 当前 `val (501..508)` 最优精简 `fp16` 权重（`3.55 MB`，仅放行此唯一最优文件供后续热启动）。
+- `data/benchmarks/rcl3_teacher_baseline.json` — 冻结的 64/8/16 种子池元数据与现役老师基准成绩（大体积轨迹 `data/traces/` 与训练过程产物 `data/runs/` 均被 `.gitignore` 忽略）。
+- `tests/` — 覆盖词表与观测、防自杀反例、D4 对称等变性、提速零同步/数值等价、模型/个体 `GRU` 生命周期/掩码自回归边界、伪冲线拦截、老师动作对齐审计与多图逐帧回放的 27 项 `pytest` 测试集。
 
 ## 环境准备与构建
 
@@ -53,7 +57,27 @@ uv run python -m scripts.verify_replay data/traces/replay_seed_1.jsonl \
 # 复现冻结的 64/8/16 现役老师 RCL 3 基准评测（低并发 <= 2，避免 CPU 桶耗尽失真）
 uv run python -m scripts.eval_teacher --workers 2 --max-ticks 10000 --post-rcl3-ticks 300 \
   --out data/benchmarks/rcl3_teacher_baseline.json
+
+# M1：录制并打包训练集通关轨迹（严格 seed < 500，默认 52 局，--extra-count 可从 65..256 扩录）
+uv run python -m scripts.record_dataset --workers 6 --extra-start 65 --extra-count 60 --keep-replay-seeds 2,3,14
+
+# M1：在 Apple M4 MPS 上训练离线行为克隆（仅依据 val 501..508 闭环成绩选优）
+uv run python -m scripts.train_bc --device mps --seq-len 32 --stride 16 --batch-size 8 --epochs 6 \
+  --max-steps-per-epoch 150 --lr 2e-4 --eval-every 3 --eval-workers 8 \
+  --move-active-boost 1.25 --work-active-boost 1.5 --prefetch 2
+
+# M1：待 val (501..508) 稳定跑通 RCL 3 后，再执行唯一一次冻结盲测终考与中文回放战报生成
+uv run python -m scripts.build_report --ckpt checkpoints/m1_bc_best.pt \
+  --eval-out data/benchmarks/rcl3_m1_bc_eval.json --report-out data/reports/m1_bc_report.html
 ```
+
+## M1 离线行为克隆当前实测进展（`test 1001..1016` 严格冻结未拆封）
+
+- 训练集：94 局通过稳态校验的现役老师通关轨迹（严格 `seed < 500`，累计 `719,708 tick`，`211.53 MB`，`99.998%` 掩码兼容率）。
+- 当前最优权重 `checkpoints/m1_bc_best.pt`（`m1_bc_r5_best`，`3.55 MB fp16`，最优验证温度 `[0.25, 1.0, 1.0]`）：
+  - `val (501..508)`：`0 / 8` RCL 3 稳态通关，但首次孵化能量达 **8/8 满分 `300`**，全集平均累计能量升至 **`136.8`**（较 `r3` 的 `10.2` 提升 **13.4 倍**），其中 `#502` 首次突破至 **RCL 2**（累计能量 `988`，放置工地 `7` 个），`#504` 累计能量 `106`。
+  - 逐帧对照验证确认训练与推理 **100% 数值等价无 Bug**，当前瓶颈是纯离线 BC 在长时程 `10,000 tick` 闭环下的典型曝光偏差（covariate shift / compounding error）。
+  - 按门禁要求，**盲测终考集 `test (1001..1016)` 保持 100% 零触碰未拆封**，待引入 DAgger 在线纠偏或进入 M2 PPO 闭环在 `val` 上稳定突破 RCL 3 后再执行唯一一次盲测。
 
 ## 引擎等价性要点
 

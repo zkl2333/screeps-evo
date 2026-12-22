@@ -5,6 +5,7 @@ description = "Headless bridge, legal action masks, and baseline evaluation for 
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.26",
+    "torch>=2.16.0",
 ]
 
 [dependency-groups]
