@@ -6,6 +6,9 @@ import {
   buildBotBundle,
   createRng,
   crossoverUniform,
+  DEFAULT_STAGE1_KEEP,
+  DEFAULT_STAGE1_TICKS,
+  DEFAULT_WORLD,
   EVO_CONFIG,
   KREBS_BIN,
   MAX_TICKS,
@@ -14,6 +17,7 @@ import {
   netWeightCount,
   PROJECT_ROOT,
   randomWeights,
+  rankTwoStageCandidates,
   SEEDS,
 } from '../config.mjs';
 import {
@@ -35,20 +39,16 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (!arg.startsWith('--')) continue;
     const eqIdx = arg.indexOf('=');
-    let key;
-    let val;
     if (eqIdx !== -1) {
-      key = arg.slice(2, eqIdx);
-      val = arg.slice(eqIdx + 1);
+      opts[arg.slice(2, eqIdx)] = arg.slice(eqIdx + 1);
     } else {
-      key = arg.slice(2);
+      const key = arg.slice(2);
       if (i + 1 < argv.length && !argv[i + 1].startsWith('--')) {
-        val = argv[++i];
+        opts[key] = argv[++i];
       } else {
-        val = true;
+        opts[key] = true;
       }
     }
-    opts[key] = val;
   }
   return opts;
 }
@@ -61,11 +61,22 @@ function parsePositiveInt(val, name) {
   return n;
 }
 
+function parseNonNegInt(val, name) {
+  const n = Number(val);
+  if (!Number.isInteger(n) || n < 0) {
+    throw new Error(`Invalid --${name}: expected non-negative integer, got ${val}`);
+  }
+  return n;
+}
+
 function printUsage() {
   console.log(`用法: node scripts/evolve.mjs [选项]
+  --world <WxH>           沙盒世界大小（默认 ${DEFAULT_WORLD}）
   --gens <n>              目标总代数（默认 ${EVO_CONFIG.generations}）
   --pop <n>               每代种群规模（默认 ${EVO_CONFIG.population}）
-  --ticks <n>             单局评估时长 tick（默认 ${MAX_TICKS}）
+  --ticks <n>             完整单局评估时长 tick（默认 ${MAX_TICKS}）
+  --stage1-ticks <n>      两段式淘汰第 1 关时长（长局默认 ${DEFAULT_STAGE1_TICKS}，设 0 关闭）
+  --stage1-keep <n>       两段式淘汰晋级名额（默认 ${DEFAULT_STAGE1_KEEP}）
   --workers <n>           并发 worker 数（默认 ${EVO_CONFIG.workers}）
   --seed <n>              随机数种子（默认 ${EVO_CONFIG.rngSeed}）
   --out <file>            进化结果输出路径（默认 data/evolution.json）
@@ -75,7 +86,7 @@ function printUsage() {
   --help                  显示帮助信息`);
 }
 
-function runOneEval(bundle, seed, maxTicks) {
+function runOneEval(bundle, seed, maxTicks, world = DEFAULT_WORLD) {
   return new Promise((resolvePromise, rejectPromise) => {
     const dir = mkdtempSync(resolve(SCRATCH_ROOT, 'run-'));
     const botFile = resolve(dir, 'main.js');
@@ -83,7 +94,7 @@ function runOneEval(bundle, seed, maxTicks) {
     const args = [
       'bench',
       '--bots', '1',
-      '--world', '1x1',
+      '--world', world,
       '--seed', String(seed),
       '--ticks', String(maxTicks),
       '--warmup', '0',
@@ -148,14 +159,79 @@ async function runPool(tasks, concurrency) {
   return results;
 }
 
+function meanOrNull(runs, key) {
+  const vals = runs.map(r => r[key]).filter(v => v !== null && v !== undefined);
+  if (vals.length === 0) return null;
+  return Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 10) / 10;
+}
+
+function summarizeCandidate(idx, weights, runs, stage, ticksEvaluated) {
+  const meanScore = runs.reduce((s, r) => s + r.score, 0) / runs.length;
+  const meanCum = runs.reduce((s, r) => s + r.cumProgress, 0) / runs.length;
+  const maxRcl = Math.max(...runs.map(r => r.rcl));
+  return {
+    idx,
+    weights,
+    runs,
+    stage,
+    ticksEvaluated,
+    meanScore: Math.round(meanScore * 100) / 100,
+    meanCumProgress: Math.round(meanCum * 100) / 100,
+    maxRcl,
+    meanRcl2Tick: meanOrNull(runs, 'rcl2Tick'),
+    rcl2Hits: runs.filter(r => r.rcl2Tick !== null && r.rcl2Tick !== undefined).length,
+    meanRcl3Tick: meanOrNull(runs, 'rcl3Tick'),
+    rcl3Hits: runs.filter(r => r.rcl3Tick !== null && r.rcl3Tick !== undefined).length,
+    meanRcl4Tick: meanOrNull(runs, 'rcl4Tick'),
+    rcl4Hits: runs.filter(r => r.rcl4Tick !== null && r.rcl4Tick !== undefined).length,
+    meanRcl5Tick: meanOrNull(runs, 'rcl5Tick'),
+    rcl5Hits: runs.filter(r => r.rcl5Tick !== null && r.rcl5Tick !== undefined).length,
+  };
+}
+
 function tournamentPick(ranked, rng, k = 3) {
   const poolCap = Math.min(ranked.length, 16);
   let best = ranked[Math.floor(rng() * poolCap)];
   for (let i = 1; i < k; i++) {
     const cand = ranked[Math.floor(rng() * poolCap)];
-    if (cand.meanScore > best.meanScore) best = cand;
+    const bestStage = best.stage ?? 1;
+    const candStage = cand.stage ?? 1;
+    if (candStage > bestStage || (candStage === bestStage && cand.meanScore > best.meanScore)) {
+      best = cand;
+    }
   }
   return best;
+}
+
+function compactRun(r) {
+  return {
+    seed: r.seed,
+    rcl: r.rcl,
+    progress: r.progress,
+    cumProgress: r.cumProgress,
+    rcl2Tick: r.rcl2Tick ?? null,
+    rcl3Tick: r.rcl3Tick ?? null,
+    rcl4Tick: r.rcl4Tick ?? null,
+    rcl5Tick: r.rcl5Tick ?? null,
+    score: r.score,
+    ext: r.ext ?? 0,
+    extPlaced: r.extPlaced ?? 0,
+    containers: r.containers ?? 0,
+    sourceContainers: r.sourceContainers ?? 0,
+    upgradeContainer: r.upgradeContainer ?? 0,
+    hasStorage: r.hasStorage ?? 0,
+    roadsBuilt: r.roadsBuilt ?? 0,
+    roadPlanLen: r.roadPlanLen ?? 0,
+    swampRatio: r.swampRatio ?? 0,
+    remotesActive: r.remotesActive ?? 0,
+    remoteEnergyDelivered: r.remoteEnergyDelivered ?? 0,
+    damagedRatio: r.damagedRatio ?? 0,
+    creeps: r.creeps ?? 0,
+    totalSpawned: r.totalSpawned ?? 0,
+    spawnsByAction: r.spawnsByAction ?? [],
+    actionTicks: r.actionTicks ?? [],
+    roleCounts: r.roleCounts ?? {},
+  };
 }
 
 async function main() {
@@ -174,7 +250,11 @@ async function main() {
   const blindSeed = SEEDS.blind.seed;
 
   let topology = {...NET};
+  let world = args.world ? String(args.world) : DEFAULT_WORLD;
   let maxTicks = args.ticks !== undefined ? parsePositiveInt(args.ticks, 'ticks') : MAX_TICKS;
+  let defaultStage1 = maxTicks > 3000 ? DEFAULT_STAGE1_TICKS : 0;
+  let stage1Ticks = args['stage1-ticks'] !== undefined ? parseNonNegInt(args['stage1-ticks'], 'stage1-ticks') : defaultStage1;
+  let stage1Keep = args['stage1-keep'] !== undefined ? parsePositiveInt(args['stage1-keep'], 'stage1-keep') : DEFAULT_STAGE1_KEEP;
   let generations = args.gens !== undefined ? parsePositiveInt(args.gens, 'gens') : EVO_CONFIG.generations;
   let population = args.pop !== undefined ? parsePositiveInt(args.pop, 'pop') : EVO_CONFIG.population;
   let workers = args.workers !== undefined ? parsePositiveInt(args.workers, 'workers') : EVO_CONFIG.workers;
@@ -203,7 +283,10 @@ async function main() {
       throw new Error(`Invalid resume checkpoint: missing population array in ${args.resume}`);
     }
     topology = ckpt.topology || {...NET};
+    world = args.world ? String(args.world) : (ckpt.world ?? ckpt.config?.world ?? DEFAULT_WORLD);
     maxTicks = args.ticks !== undefined ? parsePositiveInt(args.ticks, 'ticks') : (ckpt.maxTicks ?? MAX_TICKS);
+    stage1Ticks = args['stage1-ticks'] !== undefined ? parseNonNegInt(args['stage1-ticks'], 'stage1-ticks') : (ckpt.stage1Ticks ?? ckpt.config?.stage1Ticks ?? 0);
+    stage1Keep = args['stage1-keep'] !== undefined ? parsePositiveInt(args['stage1-keep'], 'stage1-keep') : (ckpt.stage1Keep ?? ckpt.config?.stage1Keep ?? DEFAULT_STAGE1_KEEP);
     population = ckpt.population.length;
     generations = args.gens !== undefined ? parsePositiveInt(args.gens, 'gens') : (ckpt.config?.generations ?? EVO_CONFIG.generations);
     elites = Math.min(ckpt.config?.elites ?? EVO_CONFIG.elites, Math.max(1, Math.floor(population / 2)));
@@ -222,11 +305,14 @@ async function main() {
     priorElapsedSec = ckpt.elapsedSec ?? 0;
     warmStartLabel = ckpt.warmStartFrom ?? null;
     resumedFromLabel = basename(resumeFile);
-    console.log(`已从断点恢复: ${resumedFromLabel}（已完成第 ${startGen - 1} 代 -> 续训至第 ${generations} 代，种群 ${population}，拓扑 ${topology.inSize}->${topology.hiddenSize}->${topology.outSize}）`);
+    console.log(
+      `已从断点恢复: ${resumedFromLabel}（已完成第 ${startGen - 1} 代 -> 续训至第 ${generations} 代，` +
+      `世界 ${world}，种群 ${population}，拓扑 ${topology.inSize}->${topology.hiddenSize}->${topology.outSize}）`
+    );
   } else if (args['warm-start']) {
     const wsFile = resolve(process.cwd(), args['warm-start']);
     const parsed = loadCheckpoint(wsFile);
-    const champ = extractChampion(parsed, NET);
+    const champ = extractChampion(parsed, {inSize: 13, hiddenSize: 16, outSize: 8});
     let seedWeights = champ.weights;
     if (
       champ.topology.inSize !== topology.inSize ||
@@ -249,18 +335,24 @@ async function main() {
     pop = Array.from({length: population}, () => randomWeights(rng, 0.7, wCount));
   }
 
+  const useTwoStage = stage1Ticks > 0 && stage1Ticks < maxTicks && stage1Keep < population;
+  const effectiveKeep = useTwoStage ? Math.min(stage1Keep, population) : population;
   const evoConfig = {
+    world,
     generations,
     population,
     elites,
     immigrants,
     workers,
     rngSeed,
+    stage1Ticks: useTwoStage ? stage1Ticks : 0,
+    stage1Keep: effectiveKeep,
   };
 
   console.log(
     `启动进化训练: 第 ${startGen}..${generations} 代 × ${population} 个体 × ${trainSeeds.length} 训练图 ` +
-    `| 并发 ${workers} workers | 单局 ${maxTicks} tick | 拓扑 ${topology.inSize}->${topology.hiddenSize}->${topology.outSize}`
+    `| 世界 ${world} | 并发 ${workers} workers | 单局 ${maxTicks} tick | 拓扑 ${topology.inSize}->${topology.hiddenSize}->${topology.outSize}` +
+    (useTwoStage ? ` | 两段式淘汰: ${stage1Ticks}t -> Top ${effectiveKeep} 跑满 ${maxTicks}t` : ' | 全量直跑')
   );
   console.log(`训练种子: [${trainSeeds.join(', ')}] | 盲测种子: ${blindSeed} | krebs: ${KREBS_BIN}`);
 
@@ -269,59 +361,91 @@ async function main() {
 
   for (let gen = startGen; gen <= generations; gen++) {
     const gStart = Date.now();
-    const tasks = [];
-    const bundles = pop.map(w => buildBotBundle(w, {maxTicks, record: false}, topology));
-    for (let i = 0; i < population; i++) {
-      for (const seed of trainSeeds) {
-        tasks.push(() => runOneEval(bundles[i], seed, maxTicks));
+    let ranked;
+
+    if (useTwoStage) {
+      // Stage 1: fast screening across full population
+      const s1Bundles = pop.map(w => buildBotBundle(w, {maxTicks: stage1Ticks, record: false}, topology));
+      const s1Tasks = [];
+      for (let i = 0; i < population; i++) {
+        for (const seed of trainSeeds) {
+          s1Tasks.push(() => runOneEval(s1Bundles[i], seed, stage1Ticks, world));
+        }
       }
+      const s1Evals = await runPool(s1Tasks, workers);
+      totalRuns += s1Evals.length;
+
+      const s1Scored = [];
+      for (let i = 0; i < population; i++) {
+        const runs = s1Evals.slice(i * trainSeeds.length, (i + 1) * trainSeeds.length);
+        for (const r of runs) totalErrors += r.errors || 0;
+        s1Scored.push(summarizeCandidate(i, pop[i], runs, 1, stage1Ticks));
+      }
+      s1Scored.sort((a, b) => b.meanScore - a.meanScore);
+
+      // Stage 2: promote top effectiveKeep to full horizon
+      const promoted = s1Scored.slice(0, effectiveKeep);
+      const eliminated = s1Scored.slice(effectiveKeep);
+      const s2Tasks = [];
+      for (let p = 0; p < promoted.length; p++) {
+        const bundle = buildBotBundle(promoted[p].weights, {maxTicks, record: false}, topology);
+        for (const seed of trainSeeds) {
+          s2Tasks.push(() => runOneEval(bundle, seed, maxTicks, world));
+        }
+      }
+      const s2Evals = await runPool(s2Tasks, workers);
+      totalRuns += s2Evals.length;
+
+      const s2Scored = [];
+      for (let p = 0; p < promoted.length; p++) {
+        const runs = s2Evals.slice(p * trainSeeds.length, (p + 1) * trainSeeds.length);
+        for (const r of runs) totalErrors += r.errors || 0;
+        s2Scored.push(summarizeCandidate(promoted[p].idx, promoted[p].weights, runs, 2, maxTicks));
+      }
+
+      // Enforce strict Successive Halving isolation invariant
+      ranked = rankTwoStageCandidates([...s2Scored, ...eliminated]);
+    } else {
+      const bundles = pop.map(w => buildBotBundle(w, {maxTicks, record: false}, topology));
+      const tasks = [];
+      for (let i = 0; i < population; i++) {
+        for (const seed of trainSeeds) {
+          tasks.push(() => runOneEval(bundles[i], seed, maxTicks, world));
+        }
+      }
+      const evals = await runPool(tasks, workers);
+      totalRuns += evals.length;
+
+      const scored = [];
+      for (let i = 0; i < population; i++) {
+        const runs = evals.slice(i * trainSeeds.length, (i + 1) * trainSeeds.length);
+        for (const r of runs) totalErrors += r.errors || 0;
+        scored.push(summarizeCandidate(i, pop[i], runs, 2, maxTicks));
+      }
+      ranked = rankTwoStageCandidates(scored);
     }
-
-    const evals = await runPool(tasks, workers);
-    totalRuns += evals.length;
-
-    const scored = [];
-    for (let i = 0; i < population; i++) {
-      const runs = evals.slice(i * trainSeeds.length, (i + 1) * trainSeeds.length);
-      for (const r of runs) totalErrors += r.errors || 0;
-      const meanScore = runs.reduce((s, r) => s + r.score, 0) / runs.length;
-      const meanCum = runs.reduce((s, r) => s + r.cumProgress, 0) / runs.length;
-      const maxRcl = Math.max(...runs.map(r => r.rcl));
-      const rcl2Ticks = runs.map(r => r.rcl2Tick).filter(v => v !== null);
-      const rcl3Ticks = runs.map(r => r.rcl3Tick).filter(v => v !== null);
-      scored.push({
-        idx: i,
-        weights: pop[i],
-        runs,
-        meanScore: Math.round(meanScore * 100) / 100,
-        meanCumProgress: Math.round(meanCum * 100) / 100,
-        maxRcl,
-        meanRcl2Tick: rcl2Ticks.length > 0 ? Math.round((rcl2Ticks.reduce((a, b) => a + b, 0) / rcl2Ticks.length) * 10) / 10 : null,
-        rcl2Hits: rcl2Ticks.length,
-        meanRcl3Tick: rcl3Ticks.length > 0 ? Math.round((rcl3Ticks.reduce((a, b) => a + b, 0) / rcl3Ticks.length) * 10) / 10 : null,
-        rcl3Hits: rcl3Ticks.length,
-      });
-    }
-
-    scored.sort((a, b) => b.meanScore - a.meanScore);
 
     if (gen === 1 && !gen1Typical) {
-      const medIdx = Math.floor(scored.length * 0.6);
-      const med = scored[medIdx];
+      const medIdx = Math.floor(ranked.length * 0.6);
+      const med = ranked[medIdx];
       gen1Typical = {
         gen: 1,
         rank: medIdx + 1,
         meanScore: med.meanScore,
         meanCumProgress: med.meanCumProgress,
+        stage: med.stage,
+        ticksEvaluated: med.ticksEvaluated,
         runs: med.runs,
         weights: med.weights,
       };
     }
 
-    const best = scored[0];
-    const eliteAvg = Math.round((scored.slice(0, elites).reduce((s, x) => s + x.meanScore, 0) / elites) * 100) / 100;
-    const popAvg = Math.round((scored.reduce((s, x) => s + x.meanScore, 0) / scored.length) * 100) / 100;
-    const popCumAvg = Math.round((scored.reduce((s, x) => s + x.meanCumProgress, 0) / scored.length) * 100) / 100;
+    const best = ranked[0];
+    const stage2Pool = ranked.filter(x => x.stage === 2);
+    const elitePool = ranked.slice(0, elites);
+    const eliteAvg = Math.round((elitePool.reduce((s, x) => s + x.meanScore, 0) / elitePool.length) * 100) / 100;
+    const popAvg = Math.round((stage2Pool.reduce((s, x) => s + x.meanScore, 0) / Math.max(1, stage2Pool.length)) * 100) / 100;
+    const popCumAvg = Math.round((stage2Pool.reduce((s, x) => s + x.meanCumProgress, 0) / Math.max(1, stage2Pool.length)) * 100) / 100;
 
     if (best.meanScore > lastBestScore + 1) {
       lastBestScore = best.meanScore;
@@ -336,17 +460,21 @@ async function main() {
 
     // Adaptive mutation schedule
     const progress = (gen - 1) / Math.max(1, generations - 1);
-    const baseRate = 0.14 - 0.08 * progress;
-    const baseSigma = 0.45 - 0.27 * progress;
+    const baseRate = 0.12 - 0.07 * progress;
+    const baseSigma = 0.40 - 0.24 * progress;
     const boost = stagnantGens >= 3 ? Math.min(1.8, 1 + (stagnantGens - 2) * 0.25) : 1;
-    const mutRate = Math.min(0.25, Number((baseRate * (boost > 1 ? 1.2 : 1)).toFixed(4)));
-    const mutSigma = Math.min(0.75, Number((baseSigma * boost).toFixed(4)));
+    const mutRate = Math.min(0.24, Number((baseRate * (boost > 1 ? 1.2 : 1)).toFixed(4)));
+    const mutSigma = Math.min(0.7, Number((baseSigma * boost).toFixed(4)));
 
+    const maxRoads = Math.max(...best.runs.map(r => r.roadsBuilt || 0));
+    const maxConts = Math.max(...best.runs.map(r => r.containers || 0));
+    const maxRem = Math.max(...best.runs.map(r => r.remotesActive || 0));
     const gSec = ((Date.now() - gStart) / 1000).toFixed(1);
     console.log(
       `Gen ${String(gen).padStart(2, '0')}/${generations} | ` +
-      `最高分 ${best.meanScore.toFixed(0).padStart(6)} (累计进度 ${best.meanCumProgress.toFixed(0)}, RCL${best.maxRcl}, RCL2=${best.meanRcl2Tick ?? '-'}, RCL3=${best.meanRcl3Tick ?? '-'}) | ` +
-      `Top${elites}均分 ${eliteAvg.toFixed(0).padStart(6)} | 群体均分 ${popAvg.toFixed(0).padStart(6)} | ` +
+      `最高 ${best.meanScore.toFixed(0).padStart(7)} (进度 ${best.meanCumProgress.toFixed(0)}, RCL${best.maxRcl}, ` +
+      `R3=${best.meanRcl3Tick ?? '-'}, R4=${best.meanRcl4Tick ?? '-'}, R5=${best.meanRcl5Tick ?? '-'}) | ` +
+      `Top${elites}=${eliteAvg.toFixed(0).padStart(7)} | 基建(容${maxConts}/路${maxRoads}/外${maxRem}) | ` +
       `mut=(${mutRate},${mutSigma}) | ${gSec}s`
     );
 
@@ -362,47 +490,39 @@ async function main() {
       bestRcl2Hits: best.rcl2Hits,
       bestRcl3Tick: best.meanRcl3Tick,
       bestRcl3Hits: best.rcl3Hits,
-      bestRuns: best.runs.map(r => ({
-        seed: r.seed,
-        rcl: r.rcl,
-        progress: r.progress,
-        cumProgress: r.cumProgress,
-        rcl2Tick: r.rcl2Tick,
-        rcl3Tick: r.rcl3Tick,
-        score: r.score,
-        ext: r.ext,
-        extPlaced: r.extPlaced,
-        creeps: r.creeps,
-        totalSpawned: r.totalSpawned,
-        spawnsByAction: r.spawnsByAction,
-        roleCounts: r.roleCounts,
-      })),
+      bestRcl4Tick: best.meanRcl4Tick,
+      bestRcl4Hits: best.rcl4Hits,
+      bestRcl5Tick: best.meanRcl5Tick,
+      bestRcl5Hits: best.rcl5Hits,
+      bestRuns: best.runs.map(compactRun),
       mutationRate: mutRate,
       mutationSigma: mutSigma,
       bestWeights: best.weights,
     });
 
-    // Breed next population (even after last target gen so --resume --gens <higher> is lossless)
+    // Breed next population (lossless resume safe)
     const nextPop = [];
-    for (let i = 0; i < elites; i++) nextPop.push(scored[i].weights.slice());
+    for (let i = 0; i < elites; i++) nextPop.push(ranked[i].weights.slice());
     for (let i = 0; i < immigrants; i++) nextPop.push(randomWeights(rng, 0.7, wCount));
     while (nextPop.length < population) {
-      const p1 = tournamentPick(scored, rng, 3);
-      const p2 = tournamentPick(scored, rng, 3);
+      const p1 = tournamentPick(ranked, rng, 3);
+      const p2 = tournamentPick(ranked, rng, 3);
       const child = crossoverUniform(p1.weights, p2.weights, rng);
       nextPop.push(mutateGaussian(child, rng, mutRate, mutSigma));
     }
     pop = nextPop;
 
-    // Persist full population checkpoint after every generation
     const elapsedSec = Number((priorElapsedSec + (Date.now() - tStart) / 1000).toFixed(2));
     saveCheckpoint(ckptPath, {
-      version: 1,
+      version: 2,
       kind: 'population-checkpoint',
       updatedAt: new Date().toISOString(),
       generation: gen,
       topology,
+      world,
       maxTicks,
+      stage1Ticks: useTwoStage ? stage1Ticks : 0,
+      stage1Keep: effectiveKeep,
       config: evoConfig,
       seeds: SEEDS,
       rngState: rng.getState(),
@@ -425,23 +545,28 @@ async function main() {
     return;
   }
 
-  // Blind test the final global best individual on the unseen seed
-  console.log(`\n运行盲测泛化验证: 全局最强 (来自第 ${globalBest.gen} 代) -> 盲测图 Seed ${blindSeed} (${maxTicks} tick)...`);
+  console.log(`\n运行盲测泛化验证: 全局最强 (来自第 ${globalBest.gen} 代) -> 盲测图 Seed ${blindSeed} (${world}, ${maxTicks} tick)...`);
   const bestBundle = buildBotBundle(globalBest.weights, {maxTicks, record: false}, topology);
-  const blindRun = await runOneEval(bestBundle, blindSeed, maxTicks);
+  const blindRun = await runOneEval(bestBundle, blindSeed, maxTicks, world);
   totalRuns += 1;
   totalErrors += blindRun.errors || 0;
   console.log(
     `盲测结果 Seed ${blindSeed}: RCL${blindRun.rcl} | 累计进度 ${blindRun.cumProgress} | ` +
-    `RCL2=${blindRun.rcl2Tick ?? '-'} | RCL3=${blindRun.rcl3Tick ?? '-'} | 扩展=${blindRun.ext} | 总分=${blindRun.score}`
+    `R2=${blindRun.rcl2Tick ?? '-'} | R3=${blindRun.rcl3Tick ?? '-'} | R4=${blindRun.rcl4Tick ?? '-'} | R5=${blindRun.rcl5Tick ?? '-'} | ` +
+    `扩展=${blindRun.ext} | 容器=${blindRun.containers ?? 0} | 道路=${blindRun.roadsBuilt ?? 0} | 仓库=${blindRun.hasStorage ?? 0} | ` +
+    `外矿=${blindRun.remotesActive ?? 0} | 报错=${blindRun.errors} | 总分=${blindRun.score}`
   );
 
   const totalWallSec = Number((priorElapsedSec + (Date.now() - tStart) / 1000).toFixed(2));
   const payload = {
     meta: {
+      version: 2,
       createdAt: new Date().toISOString(),
       topology,
+      world,
       maxTicks,
+      stage1Ticks: useTwoStage ? stage1Ticks : 0,
+      stage1Keep: effectiveKeep,
       config: evoConfig,
       seeds: SEEDS,
       warmStartFrom: warmStartLabel,
@@ -459,8 +584,10 @@ async function main() {
       maxRcl: globalBest.maxRcl,
       meanRcl2Tick: globalBest.meanRcl2Tick,
       meanRcl3Tick: globalBest.meanRcl3Tick,
-      trainRuns: globalBest.runs,
-      blindRun,
+      meanRcl4Tick: globalBest.meanRcl4Tick ?? null,
+      meanRcl5Tick: globalBest.meanRcl5Tick ?? null,
+      trainRuns: globalBest.runs.map(compactRun),
+      blindRun: compactRun(blindRun),
       weights: globalBest.weights,
     },
   };

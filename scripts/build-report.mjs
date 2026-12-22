@@ -177,13 +177,13 @@ function buildHtml(data) {
 <div class="wrap">
   <header class="hero">
     <div>
-      <h1>Screeps 宏观总指挥流（固定 4 兵种）· 第一版进化实验画布</h1>
-      <p class="hero-sub">白板全随机神经网络（13 → 16 tanh → 8）仅凭纯结果冲级打分，在真实 <code>krebs</code> Rust 沙盒中自主摸索发育策略</p>
+      <h1>Screeps 宏观总指挥流 · v2 长局进化实验画布</h1>
+      <p class="hero-sub" id="heroSub">宏观总指挥神经网络（22 → 28 tanh → 15）在真实 <code>krebs</code> Rust 沙盒中自主摸索发育、基建与外矿扩张策略</p>
     </div>
     <div class="badges">
       <span class="badge live">● 100% 真实 krebs 沙盒</span>
-      <span class="badge" id="bMeta1">25 代 × 24 个体</span>
-      <span class="badge">单局 3,000 tick</span>
+      <span class="badge" id="bMeta1">进化训练</span>
+      <span class="badge" id="bMeta2">单局 15,000 tick</span>
       <span class="badge">零外部 CDN · 离线单文件</span>
     </div>
   </header>
@@ -341,6 +341,9 @@ function buildHtml(data) {
         <button class="tab active" data-filter="all">全部</button>
         <button class="tab" data-filter="rcl">RCL 突破</button>
         <button class="tab" data-filter="ext">放置扩展</button>
+        <button class="tab" data-filter="cont">矿容器</button>
+        <button class="tab" data-filter="road">道路</button>
+        <button class="tab" data-filter="remote">外矿</button>
         <button class="tab" data-filter="spawn">孵化 creep</button>
       </div>
     </div>
@@ -380,18 +383,30 @@ function buildHtml(data) {
   const pct = (a, b) => b ? (((a - b) / b) * 100).toFixed(1) + '%' : '—';
 
   // Header & Footer metadata
+  const topo = meta.topology || {inSize: 13, hiddenSize: 16, outSize: 8};
+  const worldLabel = meta.world || '1x1';
+  document.getElementById('heroSub').innerHTML = \`神经网络（\${topo.inSize} → \${topo.hiddenSize} tanh → \${topo.outSize}）在真实 <code>krebs</code> \${worldLabel} 沙盒中自主摸索发育、基建与外矿策略\`;
   document.getElementById('bMeta1').textContent = \`\${meta.config.generations} 代 × \${meta.config.population} 个体 · \${meta.totalRuns} 局\`;
+  document.getElementById('bMeta2').textContent = \`\${worldLabel} · 单局 \${fmt(meta.maxTicks)} tick\`;
   document.getElementById('footMeta').textContent = \`总对局 \${meta.totalRuns} 局 · 耗时 \${meta.totalWallSec}s · 错误 \${meta.totalErrors}\`;
 
   // KPI strip
   const g1Best = history[0].bestScore;
   const gainRatio = g1Best > 0 ? (best.meanScore / g1Best).toFixed(2) + '×' : '—';
-  const hasBaseline = Boolean(baseline && baseline.summary && Array.isArray(baseline.runs) && baseline.runs.length >= 3);
+  const hasBaseline = Boolean(
+    baseline && baseline.summary && Array.isArray(baseline.runs) && baseline.runs.length >= 3 &&
+    (!baseline.meta?.maxTicks || baseline.meta.maxTicks === meta.maxTicks)
+  );
   const baseLabel = hasBaseline ? (baseline.meta?.botLabel || '规则型长跑参考 Bot') : '';
   const baseTrainCum = hasBaseline ? baseline.summary.trainMeanCumProgress : null;
   const aiTrainCum = best.meanCumProgress;
   const blind = best.blindRun;
   const baseBlind = hasBaseline ? baseline.runs[2] : null;
+  const milestoneNote = best.meanRcl5Tick
+    ? \`RCL 5：<b>\${fmtTick(best.meanRcl5Tick)}</b>\`
+    : (best.meanRcl4Tick
+        ? \`RCL 4：<b>\${fmtTick(best.meanRcl4Tick)}</b>\`
+        : \`RCL 3：<b>\${best.meanRcl3Tick ? fmtTick(best.meanRcl3Tick) : '未达成'}</b>\`);
 
   const kpis = [
     {
@@ -405,7 +420,7 @@ function buildHtml(data) {
       val: fmt(aiTrainCum),
       note: hasBaseline
         ? \`\${baseLabel} <b>\${fmt(baseTrainCum)}</b>（差值 <b class="\${aiTrainCum >= baseTrainCum ? 'up' : 'warn'}">\${aiTrainCum >= baseTrainCum ? '+' : ''}\${fmt(aiTrainCum - baseTrainCum)}</b>）\`
-        : '未加载外部对照基准（可选提供 <code>data/baseline.json</code>）',
+        : \`最高达到 <b>RCL \${best.maxRcl}</b> · \${worldLabel} 世界实跑\`,
       accent: '#22d3ee',
     },
     {
@@ -417,15 +432,15 @@ function buildHtml(data) {
       accent: '#38bdf8',
     },
     {
-      label: '最快 RCL 2 / RCL 3 里程碑',
-      val: best.meanRcl2Tick ? fmt(best.meanRcl2Tick) + ' t' : '未达',
-      note: \`RCL 3 均值：<b>\${best.meanRcl3Tick ? fmtTick(best.meanRcl3Tick) : '未在 3,000 tick 内达成'}</b>\`,
+      label: '核心 RCL 里程碑',
+      val: best.meanRcl3Tick ? 'R3 ' + fmt(best.meanRcl3Tick) + 't' : (best.meanRcl2Tick ? 'R2 ' + fmt(best.meanRcl2Tick) + 't' : '未达'),
+      note: milestoneNote,
       accent: '#fbbf24',
     },
     {
       label: '真实沙盒对局与耗时',
       val: meta.totalRuns.toLocaleString('en-US') + ' 局',
-      note: \`进化 \${meta.totalWallSec}s · 错误 <b class="\${meta.totalErrors === 0 ? 'up' : 'warn'}">\${meta.totalErrors}</b> · 8 并发\`,
+      note: \`进化 \${meta.totalWallSec}s · 错误 <b class="\${meta.totalErrors === 0 ? 'up' : 'warn'}">\${meta.totalErrors}</b>\${meta.stage1Ticks ? ' · 两段式淘汰' : ''}\`,
       accent: '#c084fc',
     },
   ];
@@ -598,22 +613,28 @@ function buildHtml(data) {
     ];
     const head = \`<thead><tr>
       <th>地图种子</th><th>选手</th><th class="num">终态 RCL</th><th class="num">累计控制器总进度</th>
-      <th class="num">RCL 2 到达</th><th class="num">RCL 3 到达</th><th class="num">扩展数</th>
-      <th class="num">终态 creep</th><th class="num">总分（含竞速）</th>
+      <th class="num">R2</th><th class="num">R3</th><th class="num">R4</th><th class="num">R5</th>
+      <th class="num">扩展</th><th class="num">容器</th><th class="num">道路</th><th class="num">仓库</th><th class="num">外矿</th>
+      <th class="num">creep</th><th class="num">总分</th>
     </tr></thead>\`;
     const body = rows.map(row => {
       const r = row.r;
       const ext = r.ext ?? r.extensions ?? 0;
-      const r2 = r.rcl2Tick !== null && r.rcl2Tick !== undefined ? fmtTick(r.rcl2Tick) : (r.rcl2TickSource === 'unlogged' ? '已达（未打印）' : '未达成');
-      const r3 = r.rcl3Tick !== null && r.rcl3Tick !== undefined ? fmtTick(r.rcl3Tick) : (r.rcl3TickSource === 'unlogged' ? '已达（未打印）' : '未达成');
+      const fTick = (v, src) => (v !== null && v !== undefined ? fmt(v) + 't' : (src === 'unlogged' ? '已达' : '—'));
       return \`<tr class="\${row.hl ? 'hl' : ''}">
         <td>\${row.map}</td>
         <td><span class="tag \${row.cls}">\${row.role}</span></td>
         <td class="num">RCL \${r.rcl}</td>
         <td class="num" style="font-weight:700">\${fmt(r.cumProgress)}</td>
-        <td class="num">\${r2}</td>
-        <td class="num">\${r3}</td>
+        <td class="num">\${fTick(r.rcl2Tick, r.rcl2TickSource)}</td>
+        <td class="num">\${fTick(r.rcl3Tick, r.rcl3TickSource)}</td>
+        <td class="num">\${fTick(r.rcl4Tick, null)}</td>
+        <td class="num">\${fTick(r.rcl5Tick, null)}</td>
         <td class="num">\${ext}</td>
+        <td class="num">\${r.containers ?? 0}</td>
+        <td class="num">\${r.roadsBuilt ?? 0}</td>
+        <td class="num">\${r.hasStorage ? '有' : '—'}</td>
+        <td class="num">\${r.remotesActive ?? 0}</td>
         <td class="num">\${r.creeps}</td>
         <td class="num" style="font-weight:700;color:\${row.cls === 'ai' ? 'var(--emerald)' : (row.cls === 'base' ? 'var(--amber)' : 'var(--rose)')}">\${fmt(r.score)}</td>
       </tr>\`;
@@ -703,7 +724,12 @@ function buildHtml(data) {
   function eventLabel(ev) {
     if (ev.k === 'rcl') return \`突破至 RCL \${ev.l}（能量 \${ev.e}/\${ev.c}）\`;
     if (ev.k === 'ext') return \`放置扩展工地 (\${ev.x},\${ev.y}) · 第 \${ev.n} 个\`;
-    if (ev.k === 'spawn') return \`\${actionShort[ev.a] || ev.r}（\${ev.b} 部件 / \${ev.cost} 能量）\`;
+    if (ev.k === 'cont') return \`放置矿点容器工地 (\${ev.x},\${ev.y})\`;
+    if (ev.k === 'ucont') return \`放置升级容器工地 (\${ev.x},\${ev.y})\`;
+    if (ev.k === 'storage') return \`放置仓库工地 (\${ev.x},\${ev.y})\`;
+    if (ev.k === 'road') return \`铺设主干路工地 \${ev.n} 格\`;
+    if (ev.k === 'remote') return \`激活外矿房 \${ev.rm}\`;
+    if (ev.k === 'spawn') return \`\${actionShort[ev.a] || ev.r}（\${ev.b} 部件 / \${ev.cost} 能量\${ev.rr ? ' -> ' + ev.rr : ''}）\`;
     return '';
   }
 
@@ -855,7 +881,8 @@ function buildHtml(data) {
     feedEl.innerHTML = evs.slice(winStart, winEnd).map((ev, k) => {
       const idx = winStart + k;
       const cls = idx === lastPastIdx ? 'current' : (ev.t > f.t ? 'future' : '');
-      const kLabel = ev.k === 'rcl' ? 'RCL' : (ev.k === 'ext' ? '扩展' : '孵化');
+      const kMap = {rcl: 'RCL', ext: '扩展', cont: '矿容器', ucont: '升容', storage: '仓库', road: '道路', remote: '外矿', spawn: '孵化'};
+      const kLabel = kMap[ev.k] || ev.k;
       return \`<div class="evt-row \${cls}"><span class="evt-t">@\${ev.t}</span><span class="evt-k \${ev.k}">\${kLabel}</span><span>\${eventLabel(ev)}</span></div>\`;
     }).join('') || '<div style="color:var(--dim);padding:6px">暂无事件</div>';
   }
@@ -962,7 +989,8 @@ function buildHtml(data) {
       svg.appendChild(svgEl('line', {x1: pad.l, y1: y, x2: W - pad.r, y2: y, stroke: '#1c2a44', 'stroke-width': 1}));
       svg.appendChild(svgEl('text', {x: pad.l - 6, y: y + 4, fill: '#7f95b9', 'font-size': 10, 'text-anchor': 'end', 'font-family': 'var(--mono)'}, String(v)));
     }
-    for (let t = 0; t <= rep.maxTicks; t += 500) {
+    const tickStep = Math.max(500, Math.round(rep.maxTicks / 6 / 500) * 500);
+    for (let t = 0; t <= rep.maxTicks; t += tickStep) {
       svg.appendChild(svgEl('text', {x: xOf(t), y: H - 10, fill: '#7f95b9', 'font-size': 10, 'text-anchor': 'middle', 'font-family': 'var(--mono)'}, String(t)));
     }
 
@@ -995,7 +1023,8 @@ function buildHtml(data) {
       svg.appendChild(svgEl('line', {x1: pad.l, y1: y, x2: W - pad.r, y2: y, stroke: '#1c2a44', 'stroke-width': 1}));
       svg.appendChild(svgEl('text', {x: pad.l - 6, y: y + 4, fill: '#7f95b9', 'font-size': 10, 'text-anchor': 'end', 'font-family': 'var(--mono)'}, fmt(v)));
     }
-    for (let t = 0; t <= maxT; t += 500) {
+    const tickStep = Math.max(500, Math.round(maxT / 6 / 500) * 500);
+    for (let t = 0; t <= maxT; t += tickStep) {
       svg.appendChild(svgEl('text', {x: xOf(t), y: H - 10, fill: '#7f95b9', 'font-size': 10, 'text-anchor': 'middle', 'font-family': 'var(--mono)'}, String(t)));
     }
 
@@ -1020,16 +1049,22 @@ function buildHtml(data) {
     renderRoleChart(rep);
     renderProgCompareChart();
 
-    // Action bars
-    const counts = (rep.summary && rep.summary.spawnsByAction) ? rep.summary.spawnsByAction : [0,0,0,0,0,0,0,0];
-    const maxAct = Math.max(1, ...counts.slice(1));
-    const barColors = ['#64748b', '#f59e0b', '#22d3ee', '#34d399', '#c084fc', '#ea580c', '#10b981', '#fbbf24'];
+    // Action bars (supports v1 8 actions and v2 15 actions)
+    const nActs = actionShort.length;
+    const counts = (rep.summary && rep.summary.spawnsByAction) ? rep.summary.spawnsByAction : new Array(nActs).fill(0);
+    const activeIndices = [];
+    for (let a = 1; a < nActs; a++) activeIndices.push(a);
+    const maxAct = Math.max(1, ...activeIndices.map(a => counts[a] || 0));
+    const barColors = [
+      '#64748b', '#f59e0b', '#22d3ee', '#34d399', '#c084fc', '#ea580c', '#10b981', '#fbbf24',
+      '#eab308', '#94a3b8', '#f97316', '#06b6d4', '#fb7185', '#38bdf8', '#a855f7',
+    ];
     document.getElementById('actionDistTitle').textContent = \`实际执行动作分布 · \${rep.title}\`;
-    document.getElementById('actionBars').innerHTML = [1,2,3,4,5,6,7].map(a => \`
+    document.getElementById('actionBars').innerHTML = activeIndices.map(a => \`
       <div class="bar-row">
         <span style="color:var(--muted)">\${a}. \${actionShort[a]}</span>
-        <div class="bar-track"><div class="bar-fill" style="width:\${(counts[a]/maxAct*100).toFixed(1)}%;background:\${barColors[a]}"></div></div>
-        <span style="font-family:var(--mono);text-align:right;font-weight:600">\${counts[a]} 次</span>
+        <div class="bar-track"><div class="bar-fill" style="width:\${(((counts[a] || 0)/maxAct)*100).toFixed(1)}%;background:\${barColors[a] || '#38bdf8'}"></div></div>
+        <span style="font-family:var(--mono);text-align:right;font-weight:600">\${counts[a] || 0} 次</span>
       </div>
     \`).join('');
 
@@ -1037,8 +1072,9 @@ function buildHtml(data) {
     const filtered = rep.events.filter(e => evtFilter === 'all' ? true : e.k === evtFilter);
     const thead = '<thead><tr><th class="num">tick</th><th>类型</th><th>动作详情</th><th class="num">当时 RCL</th><th class="num">能量 / 上限</th></tr></thead>';
     const tbody = filtered.map(ev => {
-      const kLabel = ev.k === 'rcl' ? 'RCL 突破' : (ev.k === 'ext' ? '放置扩展' : '孵化 creep');
-      const kCls = ev.k === 'rcl' ? 'ai' : (ev.k === 'ext' ? 'base' : '');
+      const kMap = {rcl: 'RCL 突破', ext: '放置扩展', cont: '矿点容器', ucont: '升级容器', storage: '放置仓库', road: '铺设道路', remote: '激活外矿', spawn: '孵化 creep'};
+      const kLabel = kMap[ev.k] || ev.k;
+      const kCls = ev.k === 'rcl' ? 'ai' : (ev.k === 'spawn' ? '' : 'base');
       return \`<tr>
         <td class="num" style="color:var(--sky);font-weight:600">\${ev.t}</td>
         <td><span class="tag \${kCls}" style="\${kCls ? '' : 'color:#bae6fd;border-color:rgba(56,189,248,0.4);background:rgba(56,189,248,0.1)'}">\${kLabel}</span></td>
@@ -1067,31 +1103,33 @@ function buildHtml(data) {
   renderStrategy();
 
   // ===================== SECTION 4: Methodology Cards =====================
+  const nWeights = evoWeightCount(topo);
+  function evoWeightCount(t) { return t.inSize * t.hiddenSize + t.hiddenSize + t.hiddenSize * t.outSize + t.outSize; }
   document.getElementById('notesGrid').innerHTML = \`
     <div class="note-card">
       <h4>地图种子与验证边界</h4>
       <ul>
-        <li>训练图 1：<code>Seed 3</code>（开阔平原，天然墙壁 475 / 沼泽 90）</li>
-        <li>训练图 2：<code>Seed 2</code>（沼泽泥泞，天然墙壁 721 / 沼泽 421）</li>
-        <li>盲测图：<code>Seed 11</code>（重墙迷宫，天然墙壁 1330 / 沼泽 48，从未参与训练）</li>
-        <li>3 张地图均经 <code>PathFinder</code> 验证双能量源、母巢、控制器 100% 连通</li>
+        <li>世界规格：<code>\${worldLabel}</code>（自动过滤公路房，避免误开空房）</li>
+        <li>训练图 1：<code>Seed 3</code>（\${meta.seeds.train[0].desc}）</li>
+        <li>训练图 2：<code>Seed 2</code>（\${meta.seeds.train[1].desc}）</li>
+        <li>盲测图：<code>Seed 11</code>（\${meta.seeds.blind.desc}）</li>
       </ul>
     </div>
     <div class="note-card">
       <h4>神经网络与纯结果打分</h4>
       <ul>
-        <li>13 维归一化输入 → 16 隐藏节点 (<code>tanh</code>) → 8 动作 <code>argmax</code></li>
-        <li>权重总数 360 个，全随机白板初始化（无人工引导）</li>
-        <li>仅按客观结果计分：累计控制器总进度（RCL 1→2=200，2→3=45,000）+ 突破 RCL 2/3 竞速加分</li>
-        <li>底层 4 兵种仅执行体力活，零孵化规则、零人数上限</li>
+        <li>\${topo.inSize} 维归一化输入 → \${topo.hiddenSize} 隐藏节点 (<code>tanh</code>) → \${topo.outSize} 动作 <code>argmax</code></li>
+        <li>权重总数 \${fmt(nWeights)} 个\${meta.warmStartFrom ? '，由 <code>' + meta.warmStartFrom + '</code> 无损零初始化扩维热启动' : ''}</li>
+        <li>纯结果计分：累计控制器总进度 + RCL 2(×2) / 3(×10) / 4(×25) / 5(×60) 竞速加分</li>
+        <li>底层 4 主房兵种 + 3 外矿兵种纯执行体力活，零硬编码兵种人数上限</li>
       </ul>
     </div>
     <div class="note-card">
-      <h4>进化机制与串行对照纪律</h4>
+      <h4>进化机制与两段式淘汰</h4>
       <ul>
-        <li>25 代 × 24 个体 = 1,200 局训练 + 1 局盲测，8 进程隔离临时目录并发跑完即清</li>
-        <li>Elite Top 4 保留 + 锦标赛选择 + 均匀交叉 + 自适应高斯变异 + 2 名随机新血</li>
-        <li>规则型长跑参考 Bot 严格串行单跑，仅保留匿名公开数值对照</li>
+        <li>\${meta.config.generations} 代 × \${meta.config.population} 个体，总对局 \${meta.totalRuns} 局，总报错 \${meta.totalErrors}</li>
+        <li>\${meta.stage1Ticks ? '两段式关卡淘汰：全员跑 ' + fmt(meta.stage1Ticks) + 't → Top ' + meta.stage1Keep + ' 跑满 ' + fmt(meta.maxTicks) + 't' : '全员直跑 ' + fmt(meta.maxTicks) + 't'}</li>
+        <li>Elite Top \${meta.config.elites} 保留 + 锦标赛选择 + 均匀交叉 + 自适应高斯变异 + \${meta.config.immigrants} 名随机新血</li>
       </ul>
     </div>
   \`;
@@ -1123,6 +1161,8 @@ function main() {
     maxRcl: evo.best.maxRcl,
     meanRcl2Tick: evo.best.meanRcl2Tick,
     meanRcl3Tick: evo.best.meanRcl3Tick,
+    meanRcl4Tick: evo.best.meanRcl4Tick ?? null,
+    meanRcl5Tick: evo.best.meanRcl5Tick ?? null,
     trainRuns: evo.best.trainRuns,
     blindRun: evo.best.blindRun,
   };

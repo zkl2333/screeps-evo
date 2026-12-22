@@ -14,6 +14,8 @@ import {
   netWeightCount,
   PROJECT_ROOT,
   randomWeights,
+  rankTwoStageCandidates,
+  V1_NET,
   WEIGHT_COUNT,
 } from '../config.mjs';
 import {
@@ -25,6 +27,11 @@ import {
   weightCountForNet,
   widenWeights,
 } from '../src/checkpoint.js';
+import {
+  isHighwayRoom,
+  resolveCrossRoomIntent,
+  shouldAvoidBorderBounce,
+} from '../src/planner-v2.js';
 
 const SCRATCH_ROOT = process.env.SCREEPS_EVO_TMP || tmpdir();
 
@@ -56,6 +63,39 @@ describe('scoring functions', () => {
     assert.equal(s3.rcl2Bonus, 0);
     assert.equal(s3.rcl3Bonus, 0);
     assert.equal(s3.score, 300);
+  });
+
+  it('computes RCL4 (x25) and RCL5 (x60) speed bonuses accurately on 15000-tick runs', () => {
+    const res = computeScore({
+      rcl: 5,
+      progress: 1200,
+      rcl2Tick: 500,
+      rcl3Tick: 2500,
+      rcl4Tick: 7000,
+      rcl5Tick: 12000,
+      maxTicks: 15000,
+    });
+    const expectedCum = 200 + 45000 + 135000 + 405000 + 1200;
+    const expectedR2 = (15000 - 500) * 2;
+    const expectedR3 = (15000 - 2500) * 10;
+    const expectedR4 = (15000 - 7000) * 25;
+    const expectedR5 = (15000 - 12000) * 60;
+    assert.equal(res.cumProgress, expectedCum);
+    assert.equal(res.rcl2Bonus, expectedR2);
+    assert.equal(res.rcl3Bonus, expectedR3);
+    assert.equal(res.rcl4Bonus, expectedR4);
+    assert.equal(res.rcl5Bonus, expectedR5);
+    assert.equal(res.score, expectedCum + expectedR2 + expectedR3 + expectedR4 + expectedR5);
+
+    const outOfRange = computeScore({
+      rcl: 4,
+      progress: 10,
+      rcl4Tick: 15001,
+      rcl5Tick: -1,
+      maxTicks: 15000,
+    });
+    assert.equal(outOfRange.rcl4Bonus, 0);
+    assert.equal(outOfRange.rcl5Bonus, 0);
   });
 });
 
@@ -272,6 +312,144 @@ describe('buildBotBundle and export-bot.mjs', () => {
       assert.doesNotThrow(() => new vm.Script(code, {filename: outFile}));
       assert.match(code, /"record":false/);
       assert.match(code, /"maxTicks":300/);
+    } finally {
+      rmSync(dir, {recursive: true, force: true});
+    }
+  });
+});
+
+describe('v2 adversarial boundary invariants', () => {
+  it('widens v1-shortrun-gen21 (13->16->8) to v2 (22->28->15, 1079 weights) with bit-exact legacy logits', () => {
+    assert.deepEqual(V1_NET, {inSize: 13, hiddenSize: 16, outSize: 8});
+    assert.deepEqual(NET, {inSize: 22, hiddenSize: 28, outSize: 15});
+    assert.equal(WEIGHT_COUNT, 1079);
+
+    const champ = extractChampion(
+      loadCheckpoint(resolve(PROJECT_ROOT, 'checkpoints/v1-shortrun-gen21.json')),
+      V1_NET
+    );
+    const widened = widenWeights(champ.weights, champ.topology, NET);
+    assert.equal(widened.length, 1079);
+
+    const rng = createRng(20261223);
+    for (let t = 0; t < 30; t++) {
+      const legacyInput = Array.from({length: 13}, () => rng());
+      const zeroTailInput = legacyInput.concat(new Array(9).fill(0));
+      const oldOut = forwardMlp(legacyInput, champ.weights, V1_NET);
+      const newOut = forwardMlp(zeroTailInput, widened, NET);
+      for (let k = 0; k < 8; k++) {
+        assert.ok(
+          Object.is(newOut.logits[k], oldOut.logits[k]),
+          `legacy action ${k} logit drifted: ${newOut.logits[k]} vs ${oldOut.logits[k]}`
+        );
+      }
+      for (let k = 8; k < 15; k++) {
+        assert.equal(newOut.logits[k], 0, `new action ${k} logit should start at 0`);
+      }
+    }
+  });
+
+  it('handles unseen remote room entry and x=0/49 y=0/49 borders without null dereference or bounce', () => {
+    // 1. In home room, target remote room has no vision / unknown coords yet
+    const travel = resolveCrossRoomIntent({roomName: 'E1S1', x: 25, y: 25}, 'E2S1', null);
+    assert.equal(travel.mode, 'travel_room');
+    assert.equal(travel.roomName, 'E2S1');
+    assert.equal(travel.x, 25);
+    assert.equal(travel.y, 25);
+    assert.ok(travel.range >= 15 && travel.range <= 23);
+
+    // 2. Just crossed into target room standing on all 4 borders -> must step inward, never bounce
+    const borders = [
+      {pos: {roomName: 'E2S1', x: 0, y: 22}, expectX: 1, expectY: 22},
+      {pos: {roomName: 'E2S1', x: 49, y: 18}, expectX: 48, expectY: 18},
+      {pos: {roomName: 'E2S1', x: 30, y: 0}, expectX: 30, expectY: 1},
+      {pos: {roomName: 'E2S1', x: 14, y: 49}, expectX: 14, expectY: 48},
+    ];
+    for (const b of borders) {
+      assert.equal(shouldAvoidBorderBounce(b.pos, 'E2S1'), true);
+      const intent = resolveCrossRoomIntent(b.pos, 'E2S1', null);
+      assert.equal(intent.mode, 'enter_inward');
+      assert.equal(intent.roomName, 'E2S1');
+      assert.equal(intent.x, b.expectX);
+      assert.equal(intent.y, b.expectY);
+      assert.equal(intent.range, 0);
+    }
+
+    // Corner tile (0,0) steps strictly inward to (1,1)
+    const corner = resolveCrossRoomIntent({roomName: 'E2S1', x: 0, y: 0}, 'E2S1', {x: 10, y: 12});
+    assert.equal(corner.mode, 'enter_inward');
+    assert.equal(corner.x, 1);
+    assert.equal(corner.y, 1);
+
+    // 3. Inside target room off border with unknown target coord -> hold/explore safely toward center
+    const interiorNoTarget = resolveCrossRoomIntent({roomName: 'E2S1', x: 10, y: 25}, 'E2S1', null);
+    assert.equal(interiorNoTarget.mode, 'approach_target');
+    assert.equal(interiorNoTarget.x, 25);
+    assert.equal(interiorNoTarget.y, 25);
+
+    // 4. Inside target room off border with known target coord -> approach target cleanly
+    const approach = resolveCrossRoomIntent({roomName: 'E2S1', x: 10, y: 25}, 'E2S1', {x: 35, y: 12}, 1);
+    assert.equal(approach.mode, 'approach_target');
+    assert.equal(approach.x, 35);
+    assert.equal(approach.y, 12);
+    assert.equal(approach.range, 1);
+
+    // 5. Already within range of target -> arrived
+    const arrived = resolveCrossRoomIntent({roomName: 'E2S1', x: 35, y: 13}, 'E2S1', {x: 35, y: 12}, 1);
+    assert.equal(arrived.mode, 'arrived');
+
+    // 6. Highway room filtering prevents activating empty corridor rooms
+    assert.equal(isHighwayRoom('W9N10'), true);
+    assert.equal(isHighwayRoom('W10N9'), true);
+    assert.equal(isHighwayRoom('W8N9'), false);
+    assert.equal(isHighwayRoom('W9N8'), false);
+  });
+
+  it('enforces Successive Halving sorting isolation and lossless resume RNG/generation state', () => {
+    const candidates = [
+      {id: 'elim-high', stage: 1, ticksEvaluated: 3000, meanScore: 999999},
+      {id: 'prom-low', stage: 2, ticksEvaluated: 15000, meanScore: 100},
+      {id: 'elim-low', stage: 1, ticksEvaluated: 3000, meanScore: 10},
+      {id: 'prom-high', stage: 2, ticksEvaluated: 15000, meanScore: 50000},
+      {id: 'prom-mid', stage: 2, ticksEvaluated: 15000, meanScore: 12000},
+    ];
+    const ranked = rankTwoStageCandidates(candidates);
+    assert.deepEqual(
+      ranked.map(c => c.id),
+      ['prom-high', 'prom-mid', 'prom-low', 'elim-high', 'elim-low']
+    );
+
+    // Verify resume RNG state + generation round-trip produces identical future sequence
+    const dir = mkdtempSync(resolve(SCRATCH_ROOT, 'resume-rng-'));
+    try {
+      const rng1 = createRng(20261222);
+      for (let i = 0; i < 37; i++) rng1();
+      const savedState = rng1.getState();
+      const ckptPath = resolve(dir, 'checkpoint.json');
+      saveCheckpoint(ckptPath, {
+        version: 1,
+        kind: 'population-checkpoint',
+        generation: 6,
+        topology: NET,
+        maxTicks: 15000,
+        stage1Ticks: 3000,
+        stage1Keep: 8,
+        world: '3x3',
+        rngState: savedState,
+        population: [randomWeights(createRng(1), 0.5, WEIGHT_COUNT)],
+        globalBest: null,
+      });
+
+      const loaded = loadCheckpoint(ckptPath);
+      assert.equal(loaded.generation + 1, 7);
+      assert.equal(loaded.rngState, savedState);
+
+      const rng2 = createRng(999999, loaded.rngState);
+      assert.equal(rng2.getState(), rng1.getState());
+      for (let i = 0; i < 20; i++) {
+        assert.equal(rng2(), rng1());
+      }
+      assert.equal(rng2.getState(), rng1.getState());
     } finally {
       rmSync(dir, {recursive: true, force: true});
     }

@@ -14,18 +14,21 @@ function resolveKrebsBin() {
 export const KREBS_BIN = resolveKrebsBin();
 export const BASELINE_BOT = process.env.BASELINE_BOT || '';
 
-export const MAX_TICKS = 3000;
+export const MAX_TICKS = 15000;
+export const DEFAULT_WORLD = '3x3';
+export const DEFAULT_STAGE1_TICKS = 3000;
+export const DEFAULT_STAGE1_KEEP = 8;
 
 export const SEEDS = {
   train: [
-    {seed: 3, label: '训练图 1（开阔平原）', shortLabel: '训练图 1 · Seed 3', desc: '天然墙壁 475 / 沼泽 90 / 平地 1935，控制器近母巢'},
-    {seed: 2, label: '训练图 2（沼泽泥泞）', shortLabel: '训练图 2 · Seed 2', desc: '天然墙壁 721 / 沼泽 421 / 平地 1358，能量源近母巢但控制器偏远'},
+    {seed: 3, label: '训练图 1（Seed 3）', shortLabel: '训练图 1 · Seed 3', desc: '3x3 世界 · 单矿主房起步 + 相邻外矿扩张'},
+    {seed: 2, label: '训练图 2（Seed 2）', shortLabel: '训练图 2 · Seed 2', desc: '3x3 世界 · 双矿沼泽主房 + 相邻外矿扩张'},
   ],
   blind: {
     seed: 11,
-    label: '盲测图（重墙迷宫）',
+    label: '盲测图（Seed 11）',
     shortLabel: '盲测图 · Seed 11',
-    desc: '天然墙壁 1330 / 沼泽 48 / 平地 1122，双能量源远在西侧',
+    desc: '3x3 世界 · 未参与训练的全新地形盲测',
   },
 };
 
@@ -50,30 +53,64 @@ export function cumulativeProgress(rcl, progress) {
   return total;
 }
 
-export function computeScore({rcl, progress, rcl2Tick = null, rcl3Tick = null, maxTicks = MAX_TICKS}) {
+export function computeScore({
+  rcl,
+  progress,
+  rcl2Tick = null,
+  rcl3Tick = null,
+  rcl4Tick = null,
+  rcl5Tick = null,
+  maxTicks = MAX_TICKS,
+}) {
   const cum = cumulativeProgress(rcl, progress);
-  const rcl2Bonus = rcl2Tick !== null && rcl2Tick >= 1 && rcl2Tick <= maxTicks ? (maxTicks - rcl2Tick) * 2 : 0;
-  const rcl3Bonus = rcl3Tick !== null && rcl3Tick >= 1 && rcl3Tick <= maxTicks ? (maxTicks - rcl3Tick) * 10 : 0;
+  const bonus = (tick, mult) => (tick !== null && tick >= 1 && tick <= maxTicks ? (maxTicks - tick) * mult : 0);
+  const rcl2Bonus = bonus(rcl2Tick, 2);
+  const rcl3Bonus = bonus(rcl3Tick, 10);
+  const rcl4Bonus = bonus(rcl4Tick, 25);
+  const rcl5Bonus = bonus(rcl5Tick, 60);
   return {
     cumProgress: cum,
     rcl2Bonus,
     rcl3Bonus,
-    score: cum + rcl2Bonus + rcl3Bonus,
+    rcl4Bonus,
+    rcl5Bonus,
+    score: cum + rcl2Bonus + rcl3Bonus + rcl4Bonus + rcl5Bonus,
   };
 }
 
-// Default MLP topology: 13 inputs -> 16 hidden (tanh) -> 8 actions
-export const NET = {
+/**
+ * Successive Halving two-stage ranking invariant:
+ * Stage-2 promoted individuals (full horizon) ALWAYS rank strictly ahead of
+ * stage-1 eliminated individuals, regardless of raw score.
+ */
+export function rankTwoStageCandidates(candidates) {
+  return candidates.slice().sort((a, b) => {
+    const sa = a.stage ?? 1;
+    const sb = b.stage ?? 1;
+    if (sa !== sb) return sb - sa;
+    return (b.meanScore ?? 0) - (a.meanScore ?? 0);
+  });
+}
+
+// Legacy v1 MLP topology (kept for lossless warm-start widening)
+export const V1_NET = {
   inSize: 13,
   hiddenSize: 16,
   outSize: 8,
+};
+
+// Default v2 MLP topology: 22 inputs -> 28 hidden (tanh) -> 15 actions (1,079 weights)
+export const NET = {
+  inSize: 22,
+  hiddenSize: 28,
+  outSize: 15,
 };
 
 export function netWeightCount(net = NET) {
   return net.inSize * net.hiddenSize + net.hiddenSize + net.hiddenSize * net.outSize + net.outSize;
 }
 
-export const WEIGHT_COUNT = netWeightCount(NET); // 360
+export const WEIGHT_COUNT = netWeightCount(NET); // 1079
 
 export const ACTION_LABELS = [
   '按兵不动（攒能量）',
@@ -81,9 +118,16 @@ export const ACTION_LABELS = [
   '孵化小号 hauler（200）',
   '孵化小号 upgrader（200）',
   '孵化小号 builder（200）',
-  '满配孵化大号 harvester',
-  '满配孵化大号 upgrader',
+  '满配孵化大号 harvester（≤1800）',
+  '满配孵化大号 upgrader（≤1800）',
   '放置 1 个扩展工地',
+  '放置主房矿点容器工地',
+  '铺设一段主干路（≤4格）',
+  '放置升级容器 / 仓库',
+  '激活 1 个相邻外矿房',
+  '孵化外矿采矿兵 remoteHarvester',
+  '孵化外矿搬运兵 remoteHauler',
+  '孵化外矿预定兵 reserver（≥650）',
 ];
 
 export const ACTION_SHORT = [
@@ -95,11 +139,18 @@ export const ACTION_SHORT = [
   '大采矿兵',
   '大升级兵',
   '放扩展',
+  '矿容器',
+  '铺主干路',
+  '升容/仓库',
+  '开外矿',
+  '外矿采矿',
+  '外矿搬运',
+  '外矿预定',
 ];
 
 // Evolution hyper-parameters
 export const EVO_CONFIG = {
-  generations: 25,
+  generations: 20,
   population: 24,
   elites: 4,
   immigrants: 2,
@@ -154,7 +205,15 @@ export function mutateGaussian(weights, rng, rate, sigma) {
   return out;
 }
 
+function stripExports(src) {
+  return src
+    .replace(/^module\.exports\s*=\s*\{[\s\S]*?\};?\s*$/gm, '')
+    .replace(/^export\s+\{[\s\S]*?\};?\s*$/gm, '');
+}
+
+const plannerSrc = readFileSync(resolve(PROJECT_ROOT, 'src/planner-v2.js'), 'utf8');
 const workerSrc = readFileSync(resolve(PROJECT_ROOT, 'src/worker-roles.js'), 'utf8');
+const remoteWorkerSrc = readFileSync(resolve(PROJECT_ROOT, 'src/remote-workers.js'), 'utf8');
 const commanderSrc = readFileSync(resolve(PROJECT_ROOT, 'src/commander-bot.js'), 'utf8');
 
 /**
@@ -168,14 +227,16 @@ export function buildBotBundle(weights, cfg = {}, netSpec = NET) {
   const fullCfg = {
     maxTicks: MAX_TICKS,
     record: false,
-    sampleEvery: 10,
+    sampleEvery: 50,
     ...cfg,
   };
   return [
     `const __NET_SPEC = ${JSON.stringify(netSpec)};`,
     `const __WEIGHTS = ${JSON.stringify(weights)};`,
     `const __CFG = ${JSON.stringify(fullCfg)};`,
-    workerSrc.replace(/^module\.exports\s*=\s*\{[^}]*\};?\s*$/m, ''),
+    stripExports(plannerSrc),
+    stripExports(workerSrc),
+    stripExports(remoteWorkerSrc),
     commanderSrc,
   ].join('\n\n');
 }
