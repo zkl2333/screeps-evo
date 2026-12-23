@@ -72,7 +72,10 @@ class EpisodeShard:
     @property
     def move_target_labels(self) -> np.ndarray:
         if self._move_labels is None:
-            self._move_labels = compute_move_target_labels(self.data)
+            if "move_target_lbl" in self.data:
+                self._move_labels = np.asarray(self.data["move_target_lbl"], dtype=np.int16)
+            else:
+                self._move_labels = compute_move_target_labels(self.data)
         return self._move_labels
 
     def bfs_grids(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
