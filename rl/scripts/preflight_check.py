@@ -52,11 +52,23 @@ def _pick_train_seeds(pdir: Path, count: int = 5) -> list[int]:
     return preferred[:count]
 
 
+def compute_gate1_passed(a_off: dict[str, Any], a_par: dict[str, Any], oracle_illegal: int) -> bool:
+    return bool(
+        a_off.get("passed")
+        and a_par.get("available")
+        and int(a_par.get("checked_ticks", 0)) > 0
+        and a_par.get("passed")
+        and int(oracle_illegal) == 0
+    )
+
+
 def _run_overfit_gate(seed: int, budget_seconds: float, init_ckpt: str) -> dict[str, Any]:
     """Gate ④：单图过拟合训练（硬时间墙 <300s）+ 纯贪心 10,000 tick 真实仿真闭环。"""
     t0 = time.perf_counter()
-    run_dir = ROOT / "data" / "runs" / "preflight_overfit_seed1"
+    run_dir = ROOT / "data" / "runs" / f"preflight_overfit_seed_{int(seed)}"
     run_dir.mkdir(parents=True, exist_ok=True)
+    for stale_ckpt in run_dir.glob("*.pt"):
+        stale_ckpt.unlink()
     best_out = run_dir / "overfit.pt"
     budget = min(270.0, max(30.0, float(budget_seconds)))
 
@@ -97,8 +109,12 @@ def _run_overfit_gate(seed: int, budget_seconds: float, init_ckpt: str) -> dict[
                 break
             time.sleep(0.5)
         train_wall = time.perf_counter() - t_train0
+    if not timed_out:
+        rc = proc.returncode if proc.returncode is not None else proc.wait(timeout=5)
+        if rc != 0:
+            raise RuntimeError(f"单图过拟合训练异常退出 returncode={rc}，拒绝沿用残缺权重验收，日志见 {train_log}")
     if not best_out.exists():
-        raise RuntimeError(f"单图过拟合未产出权重文件 {best_out}，日志见 {train_log}")
+        raise RuntimeError(f"单图过拟合未产出新鲜权重文件 {best_out}，日志见 {train_log}")
 
     device = torch.device("cpu")
     torch.set_num_threads(4)
@@ -150,7 +166,7 @@ def main() -> int:
     orc_rows = [pg.run_label_oracle_closed_loop(sh, max_ticks=1200) for sh in shards[:2]]
     oracle_illegal = sum(int(r["illegalIntents"]) for r in orc_rows)
     oracle_max_rcl = max(int(r["maxRcl"]) for r in orc_rows)
-    g1_ok = bool(a_off["passed"] and a_par["passed"] and oracle_illegal == 0)
+    g1_ok = compute_gate1_passed(a_off, a_par, oracle_illegal)
     dt1 = time.perf_counter() - t0
     details["gate1"] = {"offline": a_off, "parity": a_par, "oracle": orc_rows}
     oracle_desc = "; ".join(f"s{r['seed']}:maxRcl={r['maxRcl']},site={r['buildSite']},cumE={r['cumE']},非法意图={r['illegalIntents']}" for r in orc_rows)

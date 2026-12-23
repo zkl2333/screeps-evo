@@ -23,8 +23,11 @@ from zero.dataset import EpisodeShard, slice_episode_chunk
 from zero.mask import compute_action_masks
 from zero.move_labels import HORIZON_TICKS, SEEK_OP_IDXS
 from zero.obs import encode_observation
+from zero.intent_audit import intents_physical_errors  # noqa: F401
 from zero.pathfinder import PathCache
 from zero.schema import (
+    BODY_PARTS,
+    BODYPART_COST,
     ENTITY_KIND_TO_IDX,
     NUM_WORK_OPS,
     ROOM_SIZE,
@@ -163,12 +166,12 @@ def audit_offline_online_mask_parity(seed: int = 3, ticks: int = 200, check_ever
     """在老师原始意图回放的精确物理快照上，逐帧对比 `slice_episode_chunk` 离线掩码与在线 `compute_action_masks`。"""
     tp = traces_dir() / f"replay_seed_{seed}.jsonl"
     if not tp.exists():
-        return {"available": False, "passed": True, "mismatches": 0, "checked_ticks": 0}
+        return {"available": False, "passed": False, "mismatches": 0, "checked_ticks": 0}
     from bridge.paths import packed_traces_dir
 
     npz_path = packed_traces_dir() / f"seed_{seed}.npz"
     if not npz_path.exists():
-        return {"available": False, "passed": True, "mismatches": 0, "checked_ticks": 0}
+        return {"available": False, "passed": False, "mismatches": 0, "checked_ticks": 0}
     sh = EpisodeShard.load(npz_path)
     recs: list[dict[str, Any]] = []
     with tp.open("r", encoding="utf-8") as f:
@@ -206,51 +209,12 @@ def audit_offline_online_mask_parity(seed: int = 3, ticks: int = 200, check_ever
                     mismatches += 1
             raw_i, _ = strip_non_physical_intents(recs[t].get("intents", {}))
             snap = pipe.step(raw_i, strip_non_physical=True)["snapshot"]
-    return {"available": True, "passed": mismatches == 0, "mismatches": mismatches, "checked_ticks": checked}
-
-
-def intents_physical_errors(
-    intents: dict[str, Any],
-    snap: dict[str, Any],
-    obs: Any,
-    masks: Any,
-) -> list[str]:
-    """校验解码后的原生 `UserIntents` 是否 100% 满足 `compute_action_masks` 物理合法集合。"""
-    errs: list[str] = []
-    uid = str(snap.get("userId", ""))
-    op_name_to_idx = WORK_OP_TO_IDX
-    for oid, acts in intents.items():
-        if oid == "room":
-            for cs_entry in acts.get("createConstructionSite", []):
-                st = cs_entry.get("structureType", "")
-                bx, by = int(cs_entry["x"]), int(cs_entry["y"])
-                bidx = STRUCTURES_16.index(st) + 1 if st in STRUCTURES_16 else 0
-                if bidx == 0 or not masks.build_type[bidx] or not masks.build_xy[bidx, by, bx]:
-                    errs.append(f"illegal createConstructionSite {st}@({bx},{by})")
-            for key in ("removeConstructionSite", "destroyStructure"):
-                for entry in acts.get(key, []):
-                    tid = str(entry.get("id", ""))
-                    sl = obs.entity_id_to_idx.get(tid)
-                    if sl is None or not masks.remove_ptr[1 + sl]:
-                        errs.append(f"illegal {key} id={tid}")
-            continue
-        cobj = next((c for c in snap.get("creeps", []) if str(c["id"]) == oid and c.get("user") == uid), None)
-        if cobj is not None:
-            for name, payload in acts.items():
-                if name == "move":
-                    d = int(payload.get("direction", 0))
-                    if not (0 <= d < masks.creep_move[oid].shape[0] and masks.creep_move[oid][d]):
-                        errs.append(f"illegal move dir={d} creep={oid}")
-                elif name in op_name_to_idx:
-                    wi = op_name_to_idx[name]
-                    if wi >= NUM_WORK_OPS or not masks.creep_work[oid][wi]:
-                        errs.append(f"illegal work op {name} on creep {oid}")
-                    if wi in (1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12):
-                        tid = str(payload.get("id", "")) if isinstance(payload, dict) else ""
-                        sl = obs.entity_id_to_idx.get(tid)
-                        if sl is None or not masks.creep_target[oid][wi][sl]:
-                            errs.append(f"illegal target {name} id={tid} on creep {oid}")
-    return errs
+    return {
+        "available": checked > 0,
+        "passed": mismatches == 0 and checked > 0,
+        "mismatches": mismatches,
+        "checked_ticks": checked,
+    }
 
 
 def run_label_oracle_closed_loop(
@@ -381,7 +345,8 @@ def run_label_oracle_closed_loop(
                     sa.body_seq = [int(x) for x in toks[: max(0, bl - 1)] if int(x) > 0]
                     sd = int(ch["ms_dir_tgt"][t, j])
                     sa.spawn_dir = sd if (0 <= sd < 8 and masks.spawn_dir[sid][sd]) else next((k for k in range(8) if masks.spawn_dir[sid][k]), None)
-                    if not sa.body_seq:
+                    body_cost = sum(BODYPART_COST.get(BODY_PARTS[t - 1], 10**9) if 1 <= t <= len(BODY_PARTS) else 10**9 for t in sa.body_seq)
+                    if not sa.body_seq or body_cost > int(masks.spawn_energy_available):
                         sa.spawn_op = SPAWN_OP_TO_IDX["noop"]
                 else:
                     if sop in (SPAWN_OP_TO_IDX["renewCreep"], SPAWN_OP_TO_IDX["recycleCreep"]):

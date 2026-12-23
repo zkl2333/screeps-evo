@@ -192,6 +192,8 @@ def _unpack_action_to_structured(
                     wk, tg = 0, None
                 if mt < 0 or mt >= packed_mask["mc_mt_mask"].shape[1] or not bool(packed_mask["mc_mt_mask"][i, mt]):
                     mt = 0
+            elif wk < 0 or wk >= len(WORK_OPS):
+                wk, tg = 0, None
             elif tg is None and wk > 0 and WORK_OPS[wk] in WORK_OP_RANGE:
                 wk = 0
             actions.creeps[cid] = CreepAction(move_target=mt if mt >= 0 else 0, work_op=wk, target_idx=tg)

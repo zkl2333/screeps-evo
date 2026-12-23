@@ -56,7 +56,7 @@ def resolve_arrive_range(work_op_idx: int, target_kind: str, target_struct_type:
         if target_struct_type in ENERGY_STORAGE_STRUCTURES or target_struct_type in ("extension", "container", "road"):
             return 1
         if target_struct_type in ("constructedWall", "rampart"):
-            return int(WORK_OP_RANGE["repair"])
+            return int(WORK_OP_RANGE["repair"]) if op == "repair" else int(WORK_OP_RANGE["dismantle"])
         return 1
     return 1
 
