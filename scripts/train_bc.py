@@ -16,7 +16,12 @@ import torch
 from torch.utils.data import DataLoader
 
 from bridge.paths import repo_root
-from zero.dataset import SequenceChunkDataset, ThreadPrefetchLoader, load_shards_from_dir
+from zero.dataset import (
+    SequenceChunkDataset,
+    StatefulStreamBatcher,
+    ThreadPrefetchLoader,
+    load_shards_from_dir,
+)
 from zero.learner_bc import (
     BCLossWeights,
     LOSS_NAMES,
@@ -93,6 +98,9 @@ def main() -> None:
     parser.add_argument("--eval-temp", type=float, default=0.0)
     parser.add_argument("--eval-spawn-temp", type=float, default=0.0)
     parser.add_argument("--eval-build-temp", type=float, default=0.0)
+    parser.add_argument("--eval-body-temp", type=float, default=0.0)
+    parser.add_argument("--eval-build-xy-temp", type=float, default=0.0)
+    parser.add_argument("--stateful", action="store_true", help="启用整局跨窗传递 GRU 隐藏态的 Stateful TBPTT 训练模式。")
     parser.add_argument("--no-amp", action="store_true", help="禁用 MPS 下默认的 bfloat16 自动混合精度。")
     parser.add_argument("--prefetch", type=int, default=2, help="后台线程预取批次数（0 表示关闭）。")
     parser.add_argument("--sweep-temps", action="store_true", help="训练结束后在 val 上扫描最优采样温度。")
@@ -113,30 +121,45 @@ def main() -> None:
         raise SystemExit(f"未在 {root / args.data_dir} 找到训练分片，请先运行 scripts/record_dataset.py")
     val_seeds = _load_val_seeds(root / args.baseline)
 
-    dataset = SequenceChunkDataset(
-        shards,
-        seq_len=args.seq_len,
-        stride=args.stride,
-        oversample_build=args.oversample_build,
-        oversample_spawn=args.oversample_spawn,
-        oversample_remove=args.oversample_remove,
-        oversample_start=args.oversample_start,
-        augment_d4=args.augment_d4,
-    )
-    print(
-        f"Loaded {len(shards)} train episodes ({sum(s.num_ticks for s in shards)} ticks) "
-        f"-> {len(dataset.base_windows)} base windows, {len(dataset)} sampled windows "
-        f"(events={dataset.event_stats}) in {time.perf_counter() - t_load:.2f}s",
-        file=sys.stderr,
-    )
-
-    loader = DataLoader(
-        dataset,
-        batch_size=args.batch_size,
-        shuffle=True,
-        num_workers=0,  # 全部压缩分片已在内存，零多进程 IPC 开销
-        drop_last=True,
-    )
+    stream_batcher: StatefulStreamBatcher | None = None
+    loader: DataLoader[dict[str, torch.Tensor]] | None = None
+    if args.stateful:
+        stream_batcher = StatefulStreamBatcher(
+            shards, batch_size=args.batch_size, seq_len=args.seq_len,
+            augment_d4=args.augment_d4, seed=args.seed,
+        )
+        steps_per_ep = max(1, args.max_steps_per_epoch if args.max_steps_per_epoch > 0 else 200)
+        print(
+            f"Loaded {len(shards)} train episodes ({sum(s.num_ticks for s in shards)} ticks) "
+            f"in STATEFUL stream mode (B={args.batch_size}, T={args.seq_len}, d4={args.augment_d4}) "
+            f"in {time.perf_counter() - t_load:.2f}s",
+            file=sys.stderr,
+        )
+    else:
+        dataset = SequenceChunkDataset(
+            shards,
+            seq_len=args.seq_len,
+            stride=args.stride,
+            oversample_build=args.oversample_build,
+            oversample_spawn=args.oversample_spawn,
+            oversample_remove=args.oversample_remove,
+            oversample_start=args.oversample_start,
+            augment_d4=args.augment_d4,
+        )
+        print(
+            f"Loaded {len(shards)} train episodes ({sum(s.num_ticks for s in shards)} ticks) "
+            f"-> {len(dataset.base_windows)} base windows, {len(dataset)} sampled windows "
+            f"(events={dataset.event_stats}) in {time.perf_counter() - t_load:.2f}s",
+            file=sys.stderr,
+        )
+        loader = DataLoader(
+            dataset,
+            batch_size=args.batch_size,
+            shuffle=True,
+            num_workers=0,  # 全部压缩分片已在内存，零多进程 IPC 开销
+            drop_last=True,
+        )
+        steps_per_ep = min(len(loader), args.max_steps_per_epoch) if args.max_steps_per_epoch > 0 else len(loader)
 
     model = ScreepsZeroNet()
     if args.resume:
@@ -160,7 +183,6 @@ def main() -> None:
         remove_pos_boost=args.remove_boost,
     )
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    steps_per_ep = min(len(loader), args.max_steps_per_epoch) if args.max_steps_per_epoch > 0 else len(loader)
     total_steps = max(1, steps_per_ep * args.epochs)
     warmup_steps = max(10, int(total_steps * 0.05))
 
@@ -177,6 +199,13 @@ def main() -> None:
     best_ckpt_path = run_dir / "best_train.pt"
     best_meta: dict[str, Any] = {}
     global_step = 0
+    state_room_h: torch.Tensor | None = None
+    state_creep_h: torch.Tensor | None = None
+    stateful_iter = None
+    if args.stateful:
+        assert stream_batcher is not None
+        raw_stream = iter(stream_batcher)
+        stateful_iter = iter(ThreadPrefetchLoader(raw_stream, prefetch=args.prefetch) if args.prefetch > 0 else raw_stream)
 
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -185,10 +214,26 @@ def main() -> None:
         skip_acc = torch.zeros((len(LOSS_NAMES) - 1,), dtype=torch.int64)
         ep_steps = 0
 
-        ep_iter = ThreadPrefetchLoader(loader, prefetch=args.prefetch) if args.prefetch > 0 else loader
+        if args.stateful:
+            assert stateful_iter is not None
+            ep_iter = (next(stateful_iter) for _ in range(steps_per_ep))
+        else:
+            assert loader is not None
+            ep_iter = ThreadPrefetchLoader(loader, prefetch=args.prefetch) if args.prefetch > 0 else loader
         for batch in ep_iter:
             optimizer.zero_grad(set_to_none=True)
-            out = compute_bc_loss(model, batch, weights=weights, use_amp=use_amp)
+            out = compute_bc_loss(
+                model,
+                batch,
+                weights=weights,
+                use_amp=use_amp,
+                init_room_h=state_room_h if args.stateful else None,
+                init_creep_h=state_creep_h if args.stateful else None,
+                reset_mask=batch.get("reset_mask") if args.stateful else None,
+            )
+            if args.stateful:
+                state_room_h = out.last_room_h
+                state_creep_h = out.last_creep_h
             out.total.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
@@ -243,6 +288,8 @@ def main() -> None:
                 temperature=args.eval_temp,
                 spawn_temperature=args.eval_spawn_temp,
                 build_temperature=args.eval_build_temp,
+                body_temperature=args.eval_body_temp,
+                build_xy_temperature=args.eval_build_xy_temp,
                 max_ticks=args.eval_max_ticks,
             )
             val_sum = summarize_eval(val_rows)
@@ -270,10 +317,13 @@ def main() -> None:
                     "epoch": epoch,
                     "nParams": n_params,
                     "trainEpisodes": len(shards),
+                    "stateful": bool(args.stateful),
                     "valSummary": val_sum,
                     "temperature": args.eval_temp,
                     "spawnTemperature": args.eval_spawn_temp,
                     "buildTemperature": args.eval_build_temp,
+                    "bodyTemperature": args.eval_body_temp,
+                    "buildXyTemperature": args.eval_build_xy_temp,
                     "lossWeights": weights.__dict__,
                 }
                 save_training_checkpoint(model, str(best_ckpt_path), meta=best_meta)
@@ -283,20 +333,22 @@ def main() -> None:
         history.append(rec)
         (run_dir / "history.json").write_text(json.dumps(history, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    # 可选：基于最优权重在 val 上扫描采样温度（严格不碰 test）。
+    # 可选：基于最优权重在 val 上执行分头温度扫描（固定 body=0.0, build_xy=0.0，严格不碰 test）。
     if args.sweep_temps and best_ckpt_path.exists():
-        print("Sweeping sampling temperatures on val (501..508)...", file=sys.stderr)
+        print("Sweeping decoupled temperatures on val (501..508) with body=0.0, build_xy=0.0...", file=sys.stderr)
         cand_temps = [
-            (0.0, 0.0, 0.0),
-            (0.0, 1.0, 1.0),
-            (0.0, 0.7, 0.8),
-            (0.25, 1.0, 1.0),
-            (0.35, 0.8, 0.8),
+            (mv_t, sp_t, bd_t, 0.0, 0.0)
+            for mv_t in (0.0, 0.2)
+            for sp_t in (0.0, 0.35)
+            for bd_t in (0.0, 0.35)
         ]
         sweep_results = []
         best_temp_key = best_key
-        best_temp_cfg = (0.0, 0.0, 0.0)
-        for t_all, t_sp, t_bd in cand_temps:
+        best_temp_cfg = (
+            args.eval_temp, args.eval_spawn_temp, args.eval_build_temp,
+            args.eval_body_temp, args.eval_build_xy_temp,
+        )
+        for t_all, t_sp, t_bd, t_body, t_bxy in cand_temps:
             rows = evaluate_seeds_parallel(
                 str(best_ckpt_path),
                 val_seeds,
@@ -305,23 +357,32 @@ def main() -> None:
                 temperature=t_all,
                 spawn_temperature=t_sp,
                 build_temperature=t_bd,
+                body_temperature=t_body,
+                build_xy_temperature=t_bxy,
                 max_ticks=args.eval_max_ticks,
             )
             sm = summarize_eval(rows)
+            sc = sum(r["actionCounts"]["spawnCreate"] for r in rows)
+            sr = sum(r["actionCounts"]["spawnRecycle"] for r in rows)
+            bd = sum(r["actionCounts"]["buildSite"] for r in rows)
+            mr = max(int(r.get("maxRcl", 1)) for r in rows)
             print(
-                f"  temp=({t_all},{t_sp},{t_bd}) -> pass={sm['steadyPassed']}/{sm['count']} "
-                f"medT={sm['tRcl3Median']} meanEndE={sm['meanEndCumEnergy']}",
+                f"  temp=({t_all},{t_sp},{t_bd},{t_body},{t_bxy}) -> pass={sm['steadyPassed']}/{sm['count']} "
+                f"maxRcl={mr} medT={sm['tRcl3Median']} meanEndE={sm['meanEndCumEnergy']} "
+                f"spC={sc} spRec={sr} bd={bd}",
                 file=sys.stderr,
             )
-            sweep_results.append({"temps": [t_all, t_sp, t_bd], "valSummary": sm, "valRows": rows})
+            sweep_results.append({"temps": [t_all, t_sp, t_bd, t_body, t_bxy], "valSummary": sm, "valRows": rows})
             tk = _val_score_key(sm)
             if tk > best_temp_key:
                 best_temp_key = tk
-                best_temp_cfg = (t_all, t_sp, t_bd)
+                best_temp_cfg = (t_all, t_sp, t_bd, t_body, t_bxy)
 
         best_meta["temperature"] = best_temp_cfg[0]
         best_meta["spawnTemperature"] = best_temp_cfg[1]
         best_meta["buildTemperature"] = best_temp_cfg[2]
+        best_meta["bodyTemperature"] = best_temp_cfg[3]
+        best_meta["buildXyTemperature"] = best_temp_cfg[4]
         best_meta["valTempSweep"] = sweep_results
         ckpt = torch.load(best_ckpt_path, map_location="cpu", weights_only=False)
         model.load_state_dict(ckpt["state_dict"], strict=True)

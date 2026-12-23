@@ -137,6 +137,8 @@ def main() -> None:
     parser.add_argument("--temp", type=float, default=-1.0, help="<0 表示自动读取 checkpoint meta 中 val 选优的温度。")
     parser.add_argument("--spawn-temp", type=float, default=-1.0)
     parser.add_argument("--build-temp", type=float, default=-1.0)
+    parser.add_argument("--body-temp", type=float, default=-1.0)
+    parser.add_argument("--build-xy-temp", type=float, default=-1.0)
     args = parser.parse_args()
 
     root = repo_root()
@@ -149,6 +151,8 @@ def main() -> None:
     t_all = float(meta.get("temperature", 0.0)) if args.temp < 0 else args.temp
     t_sp = float(meta.get("spawnTemperature", t_all)) if args.spawn_temp < 0 else args.spawn_temp
     t_bd = float(meta.get("buildTemperature", t_all)) if args.build_temp < 0 else args.build_temp
+    t_body = float(meta.get("bodyTemperature", 0.0)) if args.body_temp < 0 else args.body_temp
+    t_bxy = float(meta.get("buildXyTemperature", 0.0)) if args.build_xy_temp < 0 else args.build_xy_temp
 
     val_teacher = [_teacher_row_summary(r) for r in baseline["results"] if r.get("split") == "val"]
     test_teacher = [_teacher_row_summary(r) for r in baseline["results"] if r.get("split") == "test"]
@@ -164,11 +168,13 @@ def main() -> None:
     val_student = evaluate_seeds_parallel(
         str(ckpt_path), val_seeds, workers=args.workers, device_name="cpu",
         temperature=t_all, spawn_temperature=t_sp, build_temperature=t_bd,
+        body_temperature=t_body, build_xy_temperature=t_bxy,
         max_ticks=args.max_ticks, post_rcl3_ticks=args.post_rcl3_ticks,
     )
     test_student = evaluate_seeds_parallel(
         str(ckpt_path), test_seeds, workers=args.workers, device_name="cpu",
         temperature=t_all, spawn_temperature=t_sp, build_temperature=t_bd,
+        body_temperature=t_body, build_xy_temperature=t_bxy,
         max_ticks=args.max_ticks, post_rcl3_ticks=args.post_rcl3_ticks,
     )
 
@@ -183,6 +189,7 @@ def main() -> None:
     replay_runs = evaluate_seeds_parallel(
         str(ckpt_path), [s for s, _ in replay_picks], workers=min(args.workers, 3), device_name="cpu",
         temperature=t_all, spawn_temperature=t_sp, build_temperature=t_bd,
+        body_temperature=t_body, build_xy_temperature=t_bxy,
         max_ticks=args.max_ticks, post_rcl3_ticks=args.post_rcl3_ticks,
         replay_seeds=replay_ids, replay_stride=args.replay_stride,
     )
@@ -207,7 +214,7 @@ def main() -> None:
             "ckptSizeMB": ckpt_mb,
             "bestEpoch": meta.get("epoch"),
             "trainEpisodes": meta.get("trainEpisodes"),
-            "temperatures": [t_all, t_sp, t_bd],
+            "temperatures": [t_all, t_sp, t_bd, t_body, t_bxy],
             "meanFirstSpawnEnergy": round(statistics.mean(first_ens), 1) if first_ens else None,
         },
         "summary": {

@@ -322,6 +322,8 @@ class ScreepsZeroNet(nn.Module):
         temperature: float = 0.0,
         build_temperature: float | None = None,
         spawn_temperature: float | None = None,
+        body_temperature: float = 0.0,
+        build_xy_temperature: float = 0.0,
     ) -> StructuredActions:
         """闭环推理：推进双层 GRU 并返回 100% 落在合法掩码内的 StructuredActions。"""
         user_id = snapshot.get("userId", "")
@@ -371,6 +373,8 @@ class ScreepsZeroNet(nn.Module):
 
         t_spawn = temperature if spawn_temperature is None else spawn_temperature
         t_build = temperature if build_temperature is None else build_temperature
+        t_body = float(body_temperature)
+        t_build_xy = float(build_xy_temperature)
 
         # 1. 每个己方活跃 creep
         for cid, mv_np in masks.creep_move.items():
@@ -391,7 +395,7 @@ class ScreepsZeroNet(nn.Module):
                     wk = 0
             actions.creeps[cid] = CreepAction(move_dir=mv, work_op=wk, target_idx=tg_idx)
 
-        # 2. 每座己方母巢（含自回归自由拼装身体与方向）
+        # 2. 每座己方母巢（触发温度与身体/方向/指针条件温度解耦，防残废体与误回收目标偏移）
         for sid, sop_np in masks.spawn_op.items():
             idx = obs.entity_id_to_idx.get(sid)
             if idx is None:
@@ -401,8 +405,8 @@ class ScreepsZeroNet(nn.Module):
             sa = SpawnAction(spawn_op=sop)
             op_name = ("noop", "createCreep", "renewCreep", "recycleCreep")[sop]
             if op_name == "createCreep":
-                body_seq = self.heads.body_decoder.sample_sequence(hs, masks.spawn_energy_available, temperature=t_spawn)
-                sdir = sample_from_logits(self.heads.spawn_dir(hs), numpy_mask_to_torch(masks.spawn_dir[sid], device), t_spawn)
+                body_seq = self.heads.body_decoder.sample_sequence(hs, masks.spawn_energy_available, temperature=t_body)
+                sdir = sample_from_logits(self.heads.spawn_dir(hs), numpy_mask_to_torch(masks.spawn_dir[sid], device), t_body)
                 if body_seq:
                     sa.body_seq = body_seq
                     sa.spawn_dir = sdir
@@ -413,7 +417,7 @@ class ScreepsZeroNet(nn.Module):
                 ptr_logits = self.heads.spawn_ptr(hs, keys, op_t)
                 stg_m = numpy_mask_to_torch(masks.spawn_target[sid][sop], device)
                 if bool(stg_m.any()):
-                    sa.target_idx = sample_from_logits(ptr_logits, stg_m, t_spawn)
+                    sa.target_idx = sample_from_logits(ptr_logits, stg_m, t_body)
                 else:
                     sa.spawn_op = SPAWN_OP_TO_IDX["noop"]
             actions.spawns[sid] = sa
@@ -445,13 +449,13 @@ class ScreepsZeroNet(nn.Module):
             ll = self.heads.link_logits(hl, keys)
             actions.links[lid] = sample_from_logits(ll, numpy_mask_to_torch(l_np, device), temperature)
 
-        # 5. 房间全局放工地 + 拆撤指针
+        # 5. 房间全局放工地（类别触发温度与 50×50 选址热力温度解耦） + 拆撤指针
         bt_logits = self.heads.build_head.forward_type(rh0)
         bt = sample_from_logits(bt_logits, numpy_mask_to_torch(masks.build_type, device), t_build)
         if bt > 0:
             xy_maps = self.heads.build_head.forward_xy_maps(f_map, new_room_h)[0, bt - 1]  # (50, 50)
             xy_mask = numpy_mask_to_torch(masks.build_xy[bt], device)
-            flat_idx = sample_from_logits(xy_maps.reshape(-1), xy_mask.reshape(-1), t_build)
+            flat_idx = sample_from_logits(xy_maps.reshape(-1), xy_mask.reshape(-1), t_build_xy)
             by, bx = divmod(flat_idx, ROOM_SIZE)
             if bool(masks.build_xy[bt, by, bx]):
                 actions.build_type = bt

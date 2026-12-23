@@ -75,6 +75,8 @@ def evaluate_single_seed(
     temperature: float = 0.0,
     spawn_temperature: float | None = None,
     build_temperature: float | None = None,
+    body_temperature: float = 0.0,
+    build_xy_temperature: float = 0.0,
     max_ticks: int = MAX_TICKS,
     post_rcl3_ticks: int = POST_RCL3_TICKS,
     record_replay: bool = False,
@@ -133,6 +135,8 @@ def evaluate_single_seed(
                 temperature=temperature,
                 spawn_temperature=spawn_temperature,
                 build_temperature=build_temperature,
+                body_temperature=body_temperature,
+                build_xy_temperature=build_xy_temperature,
             )
 
             for sa in actions.spawns.values():
@@ -215,8 +219,8 @@ def evaluate_single_seed(
     return result
 
 
-def _eval_worker(args: tuple[str, int, str, float, float | None, float | None, int, int, bool, int]) -> dict[str, Any]:
-    ckpt_path, seed, dev_name, temp, s_temp, b_temp, max_t, post_t, rec, stride = args
+def _eval_worker(args: tuple[str, int, str, float, float | None, float | None, float, float, int, int, bool, int]) -> dict[str, Any]:
+    ckpt_path, seed, dev_name, temp, s_temp, b_temp, body_temp, bxy_temp, max_t, post_t, rec, stride = args
     from zero.learner_bc import load_model_from_checkpoint
 
     torch.set_num_threads(1)
@@ -229,6 +233,8 @@ def _eval_worker(args: tuple[str, int, str, float, float | None, float | None, i
         temperature=temp,
         spawn_temperature=s_temp,
         build_temperature=b_temp,
+        body_temperature=body_temp,
+        build_xy_temperature=bxy_temp,
         max_ticks=max_t,
         post_rcl3_ticks=post_t,
         record_replay=rec,
@@ -244,6 +250,8 @@ def evaluate_seeds_parallel(
     temperature: float = 0.0,
     spawn_temperature: float | None = None,
     build_temperature: float | None = None,
+    body_temperature: float = 0.0,
+    build_xy_temperature: float = 0.0,
     max_ticks: int = MAX_TICKS,
     post_rcl3_ticks: int = POST_RCL3_TICKS,
     replay_seeds: set[int] | None = None,
@@ -252,7 +260,10 @@ def evaluate_seeds_parallel(
     """多进程并行评测一组种子（默认 CPU 单线程 worker，彻底规避 MPS 跨进程上下文争用）。"""
     rep = replay_seeds or set()
     tasks = [
-        (ckpt_path, int(s), device_name, temperature, spawn_temperature, build_temperature, max_ticks, post_rcl3_ticks, int(s) in rep, replay_stride)
+        (
+            ckpt_path, int(s), device_name, temperature, spawn_temperature, build_temperature,
+            body_temperature, build_xy_temperature, max_ticks, post_rcl3_ticks, int(s) in rep, replay_stride,
+        )
         for s in seeds
     ]
     out: dict[int, dict[str, Any]] = {}

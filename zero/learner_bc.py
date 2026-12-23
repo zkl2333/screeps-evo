@@ -64,8 +64,10 @@ class BCLossWeights:
 @dataclass
 class BCLossOutput:
     total: torch.Tensor
-    loss_vec: torch.Tensor   # (len(LOSS_NAMES),) device float32，无 CPU 同步
-    skip_vec: torch.Tensor   # (len(LOSS_NAMES)-1,) device int64，无 CPU 同步
+    loss_vec: torch.Tensor         # (len(LOSS_NAMES),) device float32，无 CPU 同步
+    skip_vec: torch.Tensor         # (len(LOSS_NAMES)-1,) device int64，无 CPU 同步
+    last_room_h: torch.Tensor      # (B, room_dim) detached float32，供 Stateful TBPTT 跨窗传递
+    last_creep_h: torch.Tensor     # (B, N, creep_dim) detached float32，供 Stateful TBPTT 跨窗传递
 
     def to_dicts(self) -> tuple[dict[str, float], dict[str, int]]:
         """供单测/离线检查调用：仅触发 1 次批量读回。"""
@@ -113,6 +115,9 @@ def compute_bc_loss(
     batch: dict[str, torch.Tensor],
     weights: BCLossWeights | None = None,
     use_amp: bool = False,
+    init_room_h: torch.Tensor | None = None,
+    init_creep_h: torch.Tensor | None = None,
+    reset_mask: torch.Tensor | None = None,
 ) -> BCLossOutput:
     """执行一次完全无 CPU↔MPS 同步的 `(B, T)` 截断 BPTT 前向与加权掩码交叉熵计算。"""
     w = weights or BCLossWeights()
@@ -143,17 +148,29 @@ def compute_bc_loss(
     e_out_seq = e_out_flat.float().reshape(bsz, seq_len, n_slots, -1)
     room_in_seq = room_in_flat.float().reshape(bsz, seq_len, -1)
 
-    # 2. 双层 GRU 按时间步展开（step_recurrence 内部强制 float32 严防跨步误差累积）。
-    room_h = model.init_room_hidden(bsz, device)
-    creep_h = model.init_creep_hidden(bsz, n_slots, device)
+    # 2. 双层 GRU 按时间步展开（step_recurrence 内部强制 float32 严防跨步误差累积；支持跨窗 Stateful 传递与单路重置）。
+    room_h = model.init_room_hidden(bsz, device) if init_room_h is None else init_room_h.to(device=device, dtype=torch.float32)
+    creep_h = model.init_creep_hidden(bsz, n_slots, device) if init_creep_h is None else init_creep_h.to(device=device, dtype=torch.float32)
+    if reset_mask is not None:
+        rm_b = reset_mask.to(device=device, dtype=torch.bool)
+        keep_f = (~rm_b).to(dtype=torch.float32)
+        room_h = room_h * keep_f.unsqueeze(-1)
+        creep_h = creep_h * keep_f.view(bsz, 1, 1)
+        # 切换新局的流在首帧 t==0 强制截断 prev_slot=-1，彻底杜绝残留槽位串台。
+        ps0 = torch.where(rm_b.unsqueeze(1), prev_slot.new_full((bsz, n_slots), -1), prev_slot[:, 0])
+    else:
+        ps0 = prev_slot[:, 0]
     room_h_list: list[torch.Tensor] = []
     creep_h_list: list[torch.Tensor] = []
     for t in range(seq_len):
+        ps_t = ps0 if t == 0 else prev_slot[:, t]
         room_h, creep_h = model.step_recurrence(
-            e_out_seq[:, t], room_in_seq[:, t], room_h, creep_h, prev_slot[:, t], my_creep_m[:, t]
+            e_out_seq[:, t], room_in_seq[:, t], room_h, creep_h, ps_t, my_creep_m[:, t]
         )
         room_h_list.append(room_h)
         creep_h_list.append(creep_h)
+    last_room_h = room_h.detach()
+    last_creep_h = creep_h.detach()
 
     room_h_flat = torch.stack(room_h_list, dim=1).reshape(bt, -1)
     creep_h_flat = torch.stack(creep_h_list, dim=1).reshape(bt, n_slots, -1)
@@ -291,7 +308,7 @@ def compute_bc_loss(
     )
     loss_vec = torch.stack([l_mv, l_wk, l_cp, l_sop, l_sd, l_body, l_sp_pt, l_top, l_tw_pt, l_lk, l_bt, l_xy, l_rm, total])
     skip_vec = torch.stack([sk_mv, sk_wk, sk_cp, sk_sop, sk_sd, sk_body, sk_sp_pt, sk_top, sk_tw_pt, sk_lk, sk_bt, sk_xy, sk_rm])
-    return BCLossOutput(total=total, loss_vec=loss_vec, skip_vec=skip_vec)
+    return BCLossOutput(total=total, loss_vec=loss_vec, skip_vec=skip_vec, last_room_h=last_room_h, last_creep_h=last_creep_h)
 
 
 def export_fp16_checkpoint(model: ScreepsZeroNet, out_path: str, meta: dict[str, Any] | None = None) -> int:

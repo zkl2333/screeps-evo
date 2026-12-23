@@ -79,8 +79,17 @@ def _window_dt(ptr: np.ndarray, start: int, end: int) -> tuple[int, int, np.ndar
     return a0, a1, dt
 
 
-def slice_episode_chunk(shard: EpisodeShard, start: int, seq_len: int) -> dict[str, np.ndarray]:
-    """整窗向量化还原长度 `T` 的连续时间步序列块（不足处末尾补零并用 `step_valid` 屏蔽）。"""
+def slice_episode_chunk(
+    shard: EpisodeShard,
+    start: int,
+    seq_len: int,
+    keep_first_prev: bool = False,
+) -> dict[str, np.ndarray]:
+    """整窗向量化还原长度 `T` 的连续时间步序列块（不足处末尾补零并用 `step_valid` 屏蔽）。
+
+    当 `keep_first_prev=True` 且 `start > 0` 时，保留窗口首帧 `dt==0` 的 `prev_slot`（用于跨窗 Stateful TBPTT 延续个体 GRU），
+    否则强制将首帧 `prev_slot[0, :]` 置 `-1` 防止跨局或无记忆窗口串台。
+    """
     d = shard.data
     end = min(shard.num_ticks, start + seq_len)
     t_eff = max(0, end - start)
@@ -162,9 +171,14 @@ def slice_episode_chunk(shard: EpisodeShard, start: int, seq_len: int) -> dict[s
             entity_mask[dt_k, sl_k] = True
             entity_xy[dt_k, sl_k] = d["ent_xy"][idx_k].astype(np.int64)
             my_creep_mask[dt_k, sl_k] = (d["ent_role"][idx_k] & ROLE_MY_CREEP) != 0
-            non_first = dt_k > 0
-            if np.any(non_first):
-                prev_slot[dt_k[non_first], sl_k[non_first]] = d["ent_prev"][idx_k[non_first]].astype(np.int64)
+            if keep_first_prev and start > 0:
+                pv = d["ent_prev"][idx_k].astype(np.int64)
+                prev_slot[dt_k, sl_k] = np.where((pv >= 0) & (pv < n_max), pv, -1)
+            else:
+                non_first = dt_k > 0
+                if np.any(non_first):
+                    pv = d["ent_prev"][idx_k[non_first]].astype(np.int64)
+                    prev_slot[dt_k[non_first], sl_k[non_first]] = np.where((pv >= 0) & (pv < n_max), pv, -1)
 
         # 3. creep 整窗批量解包。
         c0, c1, dt_c = _window_dt(d["mc_ptr"], start, end)
@@ -385,6 +399,71 @@ class ThreadPrefetchLoader:
         finally:
             stop_evt.set()
             th.join(timeout=1.0)
+
+
+class StatefulStreamBatcher:
+    """B 路并行流式整局切片器：无重叠连续推进（stride=seq_len），同一局内锁定 D4 变换编号。"""
+
+    def __init__(
+        self,
+        shards: list[EpisodeShard],
+        batch_size: int = 8,
+        seq_len: int = 32,
+        augment_d4: bool = False,
+        seed: int = 42,
+    ) -> None:
+        if not shards:
+            raise ValueError("StatefulStreamBatcher requires at least 1 shard")
+        self.shards = shards
+        self.batch_size = int(batch_size)
+        self.seq_len = int(seq_len)
+        self.augment_d4 = bool(augment_d4)
+        self._rng = np.random.default_rng(seed)
+        self._order: list[int] = []
+        self._stream_ep = [0] * self.batch_size
+        self._stream_cur = [0] * self.batch_size
+        self._stream_sym = [0] * self.batch_size
+        self._stream_need_reset = [True] * self.batch_size
+        self._refill_order()
+        for b in range(self.batch_size):
+            self._assign_next_episode(b)
+
+    def _refill_order(self) -> None:
+        perm = self._rng.permutation(len(self.shards)).tolist()
+        self._order.extend(perm)
+
+    def _assign_next_episode(self, b: int) -> None:
+        if not self._order:
+            self._refill_order()
+        self._stream_ep[b] = self._order.pop()
+        self._stream_cur[b] = 0
+        self._stream_sym[b] = int(self._rng.integers(0, 8)) if self.augment_d4 else 0
+        self._stream_need_reset[b] = True
+
+    def next_batch(self) -> dict[str, torch.Tensor]:
+        chunks: list[dict[str, np.ndarray]] = []
+        resets = np.zeros((self.batch_size,), dtype=bool)
+        for b in range(self.batch_size):
+            sh = self.shards[self._stream_ep[b]]
+            if self._stream_cur[b] >= sh.num_ticks:
+                self._assign_next_episode(b)
+                sh = self.shards[self._stream_ep[b]]
+            st = self._stream_cur[b]
+            is_reset = self._stream_need_reset[b] or (st == 0)
+            resets[b] = is_reset
+            arrs = slice_episode_chunk(sh, st, self.seq_len, keep_first_prev=(not is_reset))
+            if self._stream_sym[b] != 0:
+                arrs = apply_d4_to_chunk(arrs, self._stream_sym[b])
+            chunks.append(arrs)
+            self._stream_cur[b] = st + self.seq_len
+            self._stream_need_reset[b] = (self._stream_cur[b] >= sh.num_ticks)
+        out = {k: torch.from_numpy(np.stack([c[k] for c in chunks], axis=0)) for k in chunks[0]}
+        out["reset_mask"] = torch.from_numpy(resets)
+        return out
+
+    def __iter__(self) -> Iterator[dict[str, torch.Tensor]]:
+        while True:
+            yield self.next_batch()
 
 
 def load_shards_from_dir(packed_dir: str | Path, max_seed_exclusive: int = 500) -> list[EpisodeShard]:
