@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from bridge.codec import audit_trace_file, strip_non_physical_intents
-from bridge.paths import repo_root
+from bridge.paths import traces_dir
 
 
 def test_strip_non_physical_intents():
@@ -28,7 +28,7 @@ def test_strip_non_physical_intents():
 
 
 def _recorded_traces() -> list[Path]:
-    trace_dir = repo_root() / "data" / "traces"
+    trace_dir = traces_dir()
     if not trace_dir.exists():
         return []
     return sorted(trace_dir.glob("replay_*.jsonl"))

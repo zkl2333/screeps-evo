@@ -6,14 +6,14 @@ from pathlib import Path
 
 import pytest
 
-from bridge.paths import repo_root, zero_sim_bin
+from bridge.paths import traces_dir, zero_sim_bin
 from scripts.verify_replay import verify_trace
 
 
 def test_replay_parity_across_recorded_maps():
     if not zero_sim_bin().exists():
         pytest.skip("zero-sim binary not built yet")
-    trace_dir = repo_root() / "data" / "traces"
+    trace_dir = traces_dir()
     traces = sorted(trace_dir.glob("replay_*.jsonl")) if trace_dir.exists() else []
     if len(traces) < 3:
         pytest.skip("Need at least 3 replay_*.jsonl traces under data/traces/")

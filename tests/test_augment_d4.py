@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from bridge.paths import packed_traces_dir
 from zero.augment import (
     MOVE_DIR_FWD,
     SPAWN_DIR_FWD,
@@ -34,7 +35,7 @@ def test_d4_direction_equivariance():
 
 def test_d4_real_chunk_alignment_and_mask_consistency():
     """在真实老师轨迹分片上校验 8 种变换后：空间网格/实体坐标/方向掩码/工地热力掩码 100% 对齐。"""
-    path = Path(__file__).resolve().parent.parent / "data" / "traces" / "packed" / "seed_11.npz"
+    path = packed_traces_dir() / "seed_11.npz"
     if not path.exists():
         pytest.skip("本地缺少 data/traces/packed/seed_11.npz")
     shard = EpisodeShard.load(path)

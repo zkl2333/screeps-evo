@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 import torch
 
+from bridge.paths import packed_traces_dir
 from zero.augment import apply_d4_to_chunk
 from zero.dataset import EpisodeShard, StatefulStreamBatcher, slice_episode_chunk
 from zero.learner_bc import compute_bc_loss
@@ -17,7 +18,7 @@ from zero.schema import N_MAX_ENTITIES, ROOM_SIZE, STRUCTURE_TO_IDX
 
 
 def _seed_path(name: str = "seed_11.npz") -> Path:
-    return Path(__file__).resolve().parent.parent / "data" / "traces" / "packed" / name
+    return packed_traces_dir() / name
 
 
 def _find_window_with_creep_turnover(shard: EpisodeShard, seq_len: int = 32) -> int:

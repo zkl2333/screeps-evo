@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 import torch
 
+from bridge.paths import packed_traces_dir
 from zero.dataset import EpisodeShard, slice_episode_chunk
 from zero.heads import safe_masked_log_softmax
 from zero.learner_bc import compute_bc_loss
@@ -232,7 +233,7 @@ def _empty_batch(bsz: int = 2, seq_len: int = 4) -> dict[str, torch.Tensor]:
 
 
 def _load_seed11_batch(starts: list[int], seq_len: int = 32) -> dict[str, torch.Tensor]:
-    path = _repo_root() / "data" / "traces" / "packed" / "seed_11.npz"
+    path = packed_traces_dir() / "seed_11.npz"
     if not path.exists():
         pytest.skip("本地缺少 data/traces/packed/seed_11.npz")
     shard = EpisodeShard.load(path)
@@ -242,7 +243,7 @@ def _load_seed11_batch(starts: list[int], seq_len: int = 32) -> dict[str, torch.
 
 def test_vectorized_slice_matches_tick_by_tick_reference():
     """反例 1：向量化整窗解包与逐帧参考实现 100% 逐元素一致（含首帧 prev_slot=-1 截断与尾部补零）。"""
-    path = _repo_root() / "data" / "traces" / "packed" / "seed_11.npz"
+    path = packed_traces_dir() / "seed_11.npz"
     if not path.exists():
         pytest.skip("本地缺少 data/traces/packed/seed_11.npz")
     shard = EpisodeShard.load(path)

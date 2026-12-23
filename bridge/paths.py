@@ -63,12 +63,15 @@ def zero_sim_bin() -> Path:
     if env:
         return Path(env).resolve()
     root = repo_root()
+    main_repo = world_root() / "screeps-zero"
     candidates: list[Path] = []
     cargo_target = os.environ.get("CARGO_TARGET_DIR")
     if cargo_target:
         ct = Path(cargo_target)
         candidates.extend([ct / "release/zero-sim", ct / "debug/zero-sim"])
     candidates.extend([root / "target/release/zero-sim", root / "target/debug/zero-sim"])
+    if main_repo != root:
+        candidates.extend([main_repo / "target/release/zero-sim", main_repo / "target/debug/zero-sim"])
     for cand in candidates:
         if cand.exists():
             return cand
@@ -87,3 +90,28 @@ def zero_sim_bin() -> Path:
     except (OSError, subprocess.SubprocessError, KeyError, ValueError):
         pass
     return root / "target/release/zero-sim"
+
+
+def traces_dir() -> Path:
+    """定位录制轨迹根目录；worktree 缺失时零拷贝回退至同级主仓库。"""
+    env = os.environ.get("ZERO_TRACES_DIR")
+    if env:
+        return Path(env).resolve()
+    local = repo_root() / "data" / "traces"
+    if local.exists():
+        return local
+    main_traces = world_root() / "screeps-zero" / "data" / "traces"
+    if main_traces.exists():
+        return main_traces
+    return local
+
+
+def packed_traces_dir() -> Path:
+    """定位紧凑 `.npz` 老师轨迹目录；worktree 缺失时零拷贝回退至同级主仓库。"""
+    local = repo_root() / "data" / "traces" / "packed"
+    if local.exists():
+        return local
+    main_packed = world_root() / "screeps-zero" / "data" / "traces" / "packed"
+    if main_packed.exists():
+        return main_packed
+    return traces_dir() / "packed"

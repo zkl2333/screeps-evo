@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import torch
 
-from bridge.paths import repo_root
+from bridge.paths import packed_traces_dir
 from zero.dataset import SequenceChunkDataset, load_shards_from_dir
 from zero.heads import BodySeqDecoder, masked_cross_entropy, safe_masked_log_softmax
 from zero.learner_bc import compute_bc_loss, export_fp16_checkpoint, load_model_from_checkpoint
@@ -259,7 +259,7 @@ def test_counterexample_3_bc_loss_finite_and_fp16_size():
             assert torch.isfinite(p.grad).all(), f"梯度含 NaN/Inf: {name}"
 
     # 若本地已打包真实老师分片，额外校验真实批次前向标签与掩码 100% 兼容。
-    packed_dir = repo_root() / "data" / "traces" / "packed"
+    packed_dir = packed_traces_dir()
     if packed_dir.exists() and any(packed_dir.glob("seed_*.npz")):
         shards = load_shards_from_dir(packed_dir, max_seed_exclusive=500)[:1]
         ds = SequenceChunkDataset(shards, seq_len=16, stride=16, oversample_build=0, oversample_spawn=0, oversample_remove=0)
