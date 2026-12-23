@@ -279,6 +279,75 @@ def test_freeze_trunk_keeps_only_action_heads_trainable() -> None:
             assert not p.requires_grad, f"非动作头参数应被冻结: {name}"
 
 
+def test_pos_balance_single_branch_matches_standard_ce_scale() -> None:
+    """pos_balance 在纯负批次与纯正批次下必须与标准掩码 CE 完全同尺度，不能被 alpha/(1-alpha) 缩放；全无效样本返回 0。"""
+    from zero.learner_bc import BCLossWeights, LOSS_NAMES, compute_bc_loss
+
+    torch.manual_seed(17)
+    model = ScreepsZeroNet(dropout=0.0).eval()
+    idx = LOSS_NAMES.index("spawn_op")
+    alpha = 0.25
+
+    b_pure_neg = _spawn_imbalance_batch(extra_neg_slots=1)
+    b_pure_neg["ms_op_tgt"][:] = 0
+
+    b_pure_pos = _spawn_imbalance_batch(extra_neg_slots=1)
+    b_pure_pos["ms_op_tgt"][:, :, 0] = 0
+    b_pure_pos["ms_op_tgt"][:, :, 1] = 1
+    b_pure_pos["ms_slot_mask"][:, :, 0] = False  # 仅留 1 个正孵化母巢槽位，避免额外 noop 混入
+    b_pure_pos["entity_mask"][:, :, 0] = False
+
+    with torch.no_grad():
+        std_neg = float(compute_bc_loss(model, b_pure_neg, BCLossWeights()).loss_vec[idx])
+        bal_neg = float(compute_bc_loss(model, b_pure_neg, BCLossWeights(spawn_create_balance=alpha)).loss_vec[idx])
+        std_pos = float(compute_bc_loss(model, b_pure_pos, BCLossWeights()).loss_vec[idx])
+        bal_pos = float(compute_bc_loss(model, b_pure_pos, BCLossWeights(spawn_create_balance=alpha)).loss_vec[idx])
+
+        b_empty = {k: v.clone() for k, v in b_pure_neg.items()}
+        b_empty["ms_op_tgt"][:] = -1
+        empty_loss = float(compute_bc_loss(model, b_empty, BCLossWeights(spawn_create_balance=alpha)).loss_vec[idx])
+
+    assert std_neg > 1e-3 and std_pos > 1e-3
+    assert abs(bal_neg - std_neg) < 1e-5, f"纯负批次被错误缩放: bal={bal_neg} std={std_neg}"
+    assert abs(bal_pos - std_pos) < 1e-5, f"纯正批次被错误缩放: bal={bal_pos} std={std_pos}"
+    assert abs(empty_loss) < 1e-6, f"全无效样本应安全返回 0 损失，实得 {empty_loss}"
+
+
+def test_burn_in_left_zero_padding_preserves_initial_gru_state() -> None:
+    """补零前缀原样透传 GRU：st=0 主窗入口隐状态与无 burn-in 开局严格一致；部分补零窗口等价于去掉补零后从第 0 tick 预热。"""
+    from zero.dataset import SequenceChunkDataset
+    from zero.learner_bc import compute_bc_loss
+
+    p = packed_traces_dir() / "seed_25.npz"
+    if not p.exists():
+        import pytest
+        pytest.skip("本地缺少 seed_25.npz")
+    shard = EpisodeShard.load(p)
+    burn, main_t = 16, 16
+    ds = SequenceChunkDataset(
+        [shard], seq_len=main_t, stride=8, oversample_build=0, oversample_start=0, burn_in=burn
+    )
+    torch.manual_seed(9)
+    model = ScreepsZeroNet(dropout=0.0).eval()
+    # stride=8 且过采样为 0 时前两项分别为 st=0（16 帧全补零）与 st=8（8 帧补零 + 8 帧真实第 0..7 tick 前缀）
+    for idx, b_pad in ((0, burn), (1, burn // 2)):
+        item = ds[idx]
+        assert int((~item["step_valid"][:burn]).sum()) == b_pad, "左侧补零帧数应与 st 截断一致"
+        assert bool(item["step_valid"][b_pad:].all()), "补零前缀之后的主窗与真实前缀必须全部有效"
+        batch = {k: v.unsqueeze(0) for k, v in item.items()}
+        # 去掉左侧补零后：前 (burn - b_pad) 帧为真实前缀（st=0 时为 0 帧即纯主窗 burn_in=0），其余为主窗
+        b_real_prefix = burn - b_pad
+        ref_batch = {k: v[:, b_pad:].clone() for k, v in batch.items()}
+        with torch.no_grad():
+            out_burn = compute_bc_loss(model, batch, burn_in=burn)
+            out_ref = compute_bc_loss(model, ref_batch, burn_in=b_real_prefix)
+        loss_diff = float(torch.max(torch.abs(out_burn.loss_vec - out_ref.loss_vec)))
+        rh_diff = float(torch.max(torch.abs(out_burn.last_room_h - out_ref.last_room_h)))
+        ch_diff = float(torch.max(torch.abs(out_burn.last_creep_h - out_ref.last_creep_h)))
+        assert loss_diff < 1e-5, f"idx={idx} 左补零帧污染了主窗 loss: diff={loss_diff}"
+        assert rh_diff < 1e-5 and ch_diff < 1e-5, f"idx={idx} 左补零帧改变了末帧 GRU 隐状态: rh={rh_diff} ch={ch_diff}"
+
+
 def zero_sim_available() -> bool:
     from bridge.paths import zero_sim_bin
     return zero_sim_bin().exists()

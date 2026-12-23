@@ -112,8 +112,9 @@ def _weighted_masked_ce(
         alpha = min(1.0, max(0.0, float(pos_balance)))
         wp = per.new_tensor(alpha) * (p_cnt > 0).to(dtype=per.dtype)
         wn = per.new_tensor(1.0 - alpha) * (n_cnt > 0).to(dtype=per.dtype)
-        wn = torch.where((wp + wn) > 0, wn, (n_cnt > 0).to(dtype=per.dtype))
-        loss = (wp * p_nll + wn * n_nll) / (wp + wn).clamp(min=1.0)
+        w_sum = wp + wn
+        denom = torch.where(w_sum > 0, w_sum, torch.ones_like(w_sum))
+        loss = (wp * p_nll + wn * n_nll) / denom
         return loss, (raw_valid & ~in_mask).to(dtype=torch.int64).sum()
     if pos_cond is not None and pos_weight != 1.0:
         w = torch.where(pos_cond.to(dtype=torch.bool), per.new_tensor(pos_weight), per.new_tensor(1.0)) * eff_f
@@ -140,8 +141,8 @@ def compute_bc_loss(
 ) -> BCLossOutput:
     """执行一次完全无 CPU↔MPS 同步的 `(B, T)` 截断 BPTT 前向与加权掩码交叉熵计算。
 
-    burn_in>0 时 batch 时间维前 burn_in 帧仅用于无梯度 GRU 预热（其标签与 step_valid 均不计入损失），
-    返回的 last_room_h/last_creep_h 仍为整段最后一帧的 detached 隐状态。
+    burn_in>0 时 batch 时间维前 burn_in 帧仅用于无梯度 GRU 预热（其标签与 step_valid 均不计入损失）；
+    前缀中 step_valid=False 的补零帧不更新隐状态、原样透传，返回的 last_room_h/last_creep_h 为末帧 detached 隐状态。
     """
     w = weights or BCLossWeights()
     device = next(model.parameters()).device
@@ -191,13 +192,17 @@ def compute_bc_loss(
         ps0 = prev_slot[:, 0]
     room_h_list: list[torch.Tensor] = []
     creep_h_list: list[torch.Tensor] = []
+    step_v_all = batch["step_valid"].to(device=device, dtype=torch.bool)
     for t in range(total_len):
         ps_t = ps0 if t == 0 else prev_slot[:, t]
         if t < burn:
             with torch.no_grad():
-                room_h, creep_h = model.step_recurrence(
+                next_room_h, next_creep_h = model.step_recurrence(
                     e_out_seq[:, t], room_in_seq[:, t], room_h, creep_h, ps_t, my_creep_m[:, t]
                 )
+            keep_t = step_v_all[:, t]
+            room_h = torch.where(keep_t.unsqueeze(-1), next_room_h, room_h)
+            creep_h = torch.where(keep_t.view(bsz, 1, 1), next_creep_h, creep_h)
         else:
             room_h, creep_h = model.step_recurrence(
                 e_out_seq[:, t], room_in_seq[:, t], room_h, creep_h, ps_t, my_creep_m[:, t]
