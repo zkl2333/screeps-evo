@@ -277,6 +277,7 @@ class RewardTracker:
         env_done: bool,
         env_passed: bool,
         env_t_rcl3: int | None = None,
+        env_steady_evaluated: bool | None = None,
     ) -> StepRewardInfo:
         c = self.cfg
         ctrl = next_snapshot.get("controller") or {}
@@ -318,10 +319,13 @@ class RewardTracker:
                     main_r += c.steady_pass_base + c.steady_pass_speed_scale * max(
                         0.0, float(c.steady_pass_ref_ticks - self.t_rcl3)
                     )
-                else:
+                elif env_steady_evaluated is not False:
                     self.phase = EpisodePhase.TERMINATED_FAKE_RCL3
                     terminated = True
                     main_r += c.fake_rcl3_penalty
+                else:
+                    self.phase = EpisodePhase.TRUNCATED_HORIZON
+                    truncated = True
             else:
                 self.phase = EpisodePhase.TRUNCATED_HORIZON
                 truncated = True

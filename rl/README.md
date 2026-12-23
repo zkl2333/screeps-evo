@@ -49,12 +49,11 @@ uv sync
 uv run pytest -v
 
 # 录制现役老师完整轨迹（模式 A，启用 V8）
-zero-sim record-teacher --seed 3 --bot "$WORLD_ROOT/screeps-bot/dist/main.js" \
+./target/release/zero-sim record-teacher --seed 3 --bot "$WORLD_ROOT/screeps-bot/dist/main.js" \
   --max-ticks 10000 --post-rcl3-ticks 300 --trace data/traces/replay_seed_3.jsonl
 
 # 校验 100% 逐帧物理回放等价性（模式 A 轨迹 -> Python -> 模式 B 免 V8 管道）
-uv run python -m scripts.verify_replay data/traces/replay_seed_1.jsonl \
-  data/traces/replay_seed_2.jsonl data/traces/replay_seed_3.jsonl
+uv run python -m scripts.verify_replay data/traces/replay_seed_3.jsonl
 
 # 复现冻结的 64/8/16 现役老师 RCL 3 基准评测（低并发 <= 2，避免 CPU 桶耗尽失真）
 uv run python -m scripts.eval_teacher --workers 2 --max-ticks 10000 --post-rcl3-ticks 300 \

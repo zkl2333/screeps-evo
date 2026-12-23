@@ -19,7 +19,7 @@ screeps-lab/
 | 核心路线 | 宏观指挥神经进化：训练低维前馈神经网络输出高层孵化/基建/扩张决策，底层由规则化角色执行器完成微操 | 端到端模仿学习（Behavior Cloning，行为克隆）+ 免 V8 并行在线 PPO（Proximal Policy Optimization，近端策略优化）强化学习：网络直接输出原子操作与目标坐标/建筑选择 |
 | 运行与仿真底座 | Node.js（>= 20，零第三方运行时依赖）+ `krebs` 沙盒 | Rust `zero-sim` 仿真桥（免 V8 `gym-pipe` 直连）+ Python PyTorch（支持 Apple MPS 加速） |
 | 决策频率与抽象 | 每个 `tick`（游戏逻辑帧）输出 15 个宏观动作之一（如孵化特定兵种、`spawn`（母巢）扩展、容器与道路工地等） | 逐 `tick` 输出多动作头策略分布，含 16 种建筑掩码（如 `rampart`（城墙）、`constructedWall`（建筑墙壁）等）与身体部位自回归拼装 |
-| 当前进展 | v2 长局（3x3 世界、15,000 tick、两段式淘汰）冠军在盲测图 Seed 11 达成 RCL 3（RCL 即房间控制等级，Room Control Level） | 已完成 M0 无头桥接底座与逐帧回放等价校验、M1 行为克隆 8/8 验证图通关 RCL3；M2 在线 PPO 工程底座落地，R1 试跑后暂缓；盲测集 `1001..1016` 保持 100% 冻结（未参与调参或拆封评估） |
+| 当前进展 | v2 长局（3x3 世界、15,000 tick、两段式淘汰）冠军在盲测图 Seed 11 达成 RCL 3（RCL 即房间控制等级，Room Control Level） | 已完成 M0 无头桥接底座、逐帧回放等价校验与现役老师 Bot 验证集 8/8 RCL3 基线；M1 行为克隆权重已落地并消除误回收、作为 M2 热启动基线，当前验证集 RCL3 通关为 0/8；M2 免 V8 在线 PPO 底座已落地、R1 试跑后暂缓；盲测集 `1001..1016` 保持 100% 冻结（未参与调参或拆封评估） |
 | 许可证 | MIT | MIT |
 
 > 术语约定：本文档对齐 Screeps 官方汉化——`spawn` 译为母巢、`rampart` 译为城墙、`constructedWall` 译为建筑墙壁；creep（游戏单位）、tick、Link、Shard 保留英文。
@@ -70,9 +70,8 @@ cd rl
 
 # 1. 链接 krebs 源码仓库（已被 .gitignore 忽略）
 # 主仓库位于 <world>/screeps-lab 时，git common dir 的祖父级即 <world>
-WORLD_ROOT="$(dirname "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")")"
-# 若上级目录名非标准或处于 worktree 中，也可直接显式指定：
-# export SCREEPS_WORLD_ROOT=/path/to/world
+# 若上级目录名非标准或处于 worktree 中，也可先 export SCREEPS_WORLD_ROOT=/path/to/world
+WORLD_ROOT="${SCREEPS_WORLD_ROOT:-$(dirname "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")")}"
 ln -sfn "$WORLD_ROOT/krebs" .krebs
 
 # 2. 编译免 V8 仿真二进制 zero-sim（可选：已有编译产物时会自动回退查找）

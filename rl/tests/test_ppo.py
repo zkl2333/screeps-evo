@@ -367,3 +367,74 @@ def test_bc_anchor_kl_zero_and_finite_grads():
     for name, p in ac.named_parameters():
         if p.grad is not None:
             assert torch.isfinite(p.grad).all(), f"参数梯度含 NaN/Inf: {name}"
+
+
+def test_fake_rcl3_horizon_timeout_truncates_without_penalty():
+    """反例 4a：达成 RCL3 后稳态窗口未跑完即超时截断（steady 为 null）→ TRUNCATED_HORIZON 且不扣伪冲线惩罚。"""
+    cfg = RewardConfig()
+    ref_cfg = RewardConfig(fake_rcl3_penalty=0.0)
+    s0 = _base_snapshot(tick=9_000, ctrl_level=2, ctrl_prog=100)
+    s_rcl3 = _base_snapshot(tick=9_500, ctrl_level=3, ctrl_prog=0)
+    s_timeout = _base_snapshot(tick=10_000, ctrl_level=3, ctrl_prog=120)
+
+    tracker = RewardTracker(cfg)
+    tracker.reset(s0)
+    ref = RewardTracker(ref_cfg)
+    ref.reset(s0)
+
+    mid = tracker.step(s_rcl3, env_done=False, env_passed=False, env_t_rcl3=9_500)
+    ref.step(s_rcl3, env_done=False, env_passed=False, env_t_rcl3=9_500)
+    assert mid.phase is EpisodePhase.RUNNING_POST_RCL3_STEADY_WINDOW
+
+    info = tracker.step(
+        s_timeout,
+        env_done=True,
+        env_passed=False,
+        env_t_rcl3=9_500,
+        env_steady_evaluated=False,
+    )
+    ref_info = ref.step(s_timeout, env_done=True, env_passed=False, env_t_rcl3=9_500)
+
+    assert info.phase is EpisodePhase.TRUNCATED_HORIZON
+    assert info.truncated is True
+    assert info.terminated is False
+    assert info.main_reward == pytest.approx(ref_info.main_reward), "超时截断不应扣除 fake_rcl3_penalty"
+
+
+def test_fake_rcl3_settled_window_failure_terminates_with_penalty():
+    """反例 4b：达成 RCL3 后稳态窗口跑完未通过（steady 非空且 passed=False）→ TERMINATED_FAKE_RCL3 且扣惩罚。"""
+    cfg = RewardConfig()
+    ref_cfg = RewardConfig(fake_rcl3_penalty=0.0)
+    s0 = _base_snapshot(tick=9_000, ctrl_level=2, ctrl_prog=100)
+    s_rcl3 = _base_snapshot(tick=9_500, ctrl_level=3, ctrl_prog=0)
+    s_fail = _base_snapshot(tick=9_800, ctrl_level=3, ctrl_prog=50)
+
+    tracker = RewardTracker(cfg)
+    tracker.reset(s0)
+    ref = RewardTracker(ref_cfg)
+    ref.reset(s0)
+
+    tracker.step(s_rcl3, env_done=False, env_passed=False, env_t_rcl3=9_500)
+    ref.step(s_rcl3, env_done=False, env_passed=False, env_t_rcl3=9_500)
+
+    info = tracker.step(
+        s_fail,
+        env_done=True,
+        env_passed=False,
+        env_t_rcl3=9_500,
+        env_steady_evaluated=True,
+    )
+    ref_info = ref.step(s_fail, env_done=True, env_passed=False, env_t_rcl3=9_500)
+
+    assert info.phase is EpisodePhase.TERMINATED_FAKE_RCL3
+    assert info.terminated is True
+    assert info.truncated is False
+    assert cfg.fake_rcl3_penalty < 0
+    assert info.main_reward - ref_info.main_reward == pytest.approx(cfg.fake_rcl3_penalty)
+
+    legacy = RewardTracker(cfg)
+    legacy.reset(s0)
+    legacy.step(s_rcl3, env_done=False, env_passed=False, env_t_rcl3=9_500)
+    legacy_info = legacy.step(s_fail, env_done=True, env_passed=False, env_t_rcl3=9_500)
+    assert legacy_info.phase is EpisodePhase.TERMINATED_FAKE_RCL3
+    assert legacy_info.main_reward == pytest.approx(info.main_reward)

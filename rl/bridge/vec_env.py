@@ -338,7 +338,13 @@ def _worker_main(
                 env_passed = bool(resp["passed"])
                 env_t_rcl3 = resp.get("tRcl3")
 
-                rinfo = tracker.step(next_snap, env_done=env_done, env_passed=env_passed, env_t_rcl3=env_t_rcl3)
+                rinfo = tracker.step(
+                    next_snap,
+                    env_done=env_done,
+                    env_passed=env_passed,
+                    env_t_rcl3=env_t_rcl3,
+                    env_steady_evaluated=(resp.get("steady") is not None),
+                )
                 done = rinfo.terminated or rinfo.truncated
                 info: dict[str, Any] = {
                     "phase": rinfo.phase.value,
