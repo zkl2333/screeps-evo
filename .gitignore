@@ -1,11 +1,31 @@
-# Dependencies & build output
+# Node.js dependencies & build output
 node_modules/
 dist/
 tmp/
 
-# Local runtime checkpoints & logs
-data/checkpoint-*.json
+# Evo local runtime checkpoints & logs
+evo/data/checkpoint-*.json
 *.log
+
+# Rust build artifacts
+target/
+
+# Python / uv environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Local krebs symlinks
+.krebs
+
+# Large recorded trajectory datasets, runs & checkpoints
+rl/data/traces/
+rl/data/runs/
+rl/checkpoints/*.pt
+!rl/checkpoints/m1_bc_best.pt
 
 # OS & editor files
 .DS_Store
@@ -17,3 +37,6 @@ Thumbs.db
 .env
 .env.*
 *.local.*
+
+# Local scratch
+.tscli/

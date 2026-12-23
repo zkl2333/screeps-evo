@@ -20,11 +20,12 @@
 
 ## 目录结构
 
+以下为 `screeps-lab` 仓库内 `evo/` 子目录的结构（MIT `LICENSE` 位于仓库根目录 `../LICENSE`）：
+
 ```text
-screeps-evo/
+evo/
 ├── config.mjs                       # 环境变量解析、拓扑/动作单一真源、评分与打包组装
 ├── package.json                     # 标准 npm scripts（含 evolve:v2）
-├── LICENSE                          # MIT License (Copyright 2026 zkl2333)
 ├── src/
 │   ├── planner-v2.js                # 几何选址、主干路、公路房过滤与跨房防抖导航
 │   ├── worker-roles.js              # 主房 4 兵种纯体力执行器
@@ -54,7 +55,7 @@ screeps-evo/
 ## 环境准备
 
 1. **Node.js**：推荐 Node.js `>= 20`（无需执行 `npm install`，零外部依赖）。
-2. **`krebs` 沙盒**：优先读取环境变量 `KREBS_BIN`，其次检查 `../krebs/target/fast/release/krebs`，最后回退到 `PATH` 中的 `krebs`。
+2. **`krebs` 沙盒**：优先读取环境变量 `KREBS_BIN`，其次按序检查 `../../krebs/target/fast/release/krebs`（`screeps-lab/evo` 合仓平级结构）与 `../krebs/target/fast/release/krebs`（旧平级结构），最后回退到 `PATH` 中的 `krebs`。
 
 ```bash
 export KREBS_BIN=/path/to/krebs
@@ -104,4 +105,4 @@ v1 第 21 代冠军权重完整保留于 [`checkpoints/v1-shortrun-gen21.json`](
 
 ## 许可证
 
-本项目基于 [MIT License](LICENSE) 开源。
+本仓库基于 [MIT License](../LICENSE) 开源。
