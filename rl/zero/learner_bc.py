@@ -47,7 +47,7 @@ class BCLossWeights:
     work_active_boost: float = 1.0       # 针对非 noop 工作动作的温和加权
     creep_target: float = 1.5
     spawn_op: float = 3.0
-    spawn_op_create_boost: float = 3.0   # 温和加权，配合开局窗口过采样，严防 50~150 能量早产残废 creep
+    spawn_op_create_boost: float = 1.0   # 纯先验中性：不靠重加权扭曲 createCreep 相对 noop 的触发门槛
     spawn_dir: float = 1.5
     spawn_body: float = 3.0
     spawn_target: float = 1.0

@@ -23,6 +23,7 @@ from zero.pathfinder import BFS_NORM_STEPS, bfs_step_distance_grids
 from zero.schema import (
     BFS_ENTITY_COL_START,
     BFS_ENTITY_FEATURE_DIM,
+    BODY_PART_TO_IDX,
     ENTITY_KIND_TO_IDX,
     MAX_CREEP_SIZE,
     N_MAX_ENTITIES,
@@ -32,9 +33,11 @@ from zero.schema import (
     NUM_SPAWN_OPS,
     NUM_TOWER_OPS,
     NUM_WORK_OPS,
+    NUM_BODY_PARTS,
     ROOM_SIZE,
     SPAWN_OP_TO_IDX,
     SPATIAL_CHANNELS,
+    STRUCTURE_TO_IDX,
     entity_feature_dim,
     global_feature_dim,
 )
@@ -144,6 +147,7 @@ def slice_episode_chunk(
     globals_arr = np.zeros((seq_len, d_g), dtype=np.float32)
     step_valid = np.zeros((seq_len,), dtype=bool)
 
+    active_wk_slot = np.zeros((seq_len, n_max), dtype=bool)
     mc_mt_tgt = np.full((seq_len, n_max), -1, dtype=np.int64)
     mc_mt_mask = np.zeros((seq_len, n_max, 1 + n_max), dtype=bool)
     mc_mt_mask[:, :, 0] = True
@@ -236,7 +240,9 @@ def slice_episode_chunk(
             mv_u = unpack_uint_mask(d["mc_mv_mask"][c0:c1], NUM_MOVE_DIRS)
             can_mv[dt_c, sl_c] = mv_u[:, 1:].any(axis=1)
             mc_wk_tgt[dt_c, sl_c] = d["mc_wk_tgt"][c0:c1].astype(np.int64)
-            mc_wk_mask[dt_c, sl_c] = unpack_uint_mask(d["mc_wk_mask"][c0:c1], NUM_WORK_OPS)
+            packed_wk = unpack_uint_mask(d["mc_wk_mask"][c0:c1], NUM_WORK_OPS)
+            mc_wk_mask[dt_c, sl_c] = packed_wk
+            active_wk_slot[dt_c, sl_c] = True
             pt_rows = d["mc_pt_row"][c0:c1]
             mc_pt_tgt[dt_c, sl_c] = d["mc_pt_tgt"][c0:c1].astype(np.int64)
             has_p = pt_rows >= 0
@@ -299,6 +305,9 @@ def slice_episode_chunk(
 
         rm_tgt[:t_eff] = d["rm_tgt"][start:end].astype(np.int64)
         rm_mask[:t_eff] = unpack_bytes_mask(d["rm_mask"][start:end], 1 + n_max)
+
+        from zero.mask import backfill_legacy_work_masks
+        backfill_legacy_work_masks(mc_wk_mask, active_wk_slot, entities, entity_mask, entity_xy, my_creep_mask, t_eff)
 
         # 目标级移动监督：不能移动（无 MOVE 或 fatigue>0 或孵化中）时掩码仅放行 stay(0)，非零目标改标 stay。
         lbl = shard.move_target_labels[start:end].astype(np.int64)

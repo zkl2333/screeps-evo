@@ -10,6 +10,9 @@ import numpy as np
 from zero.mask_room import compute_build_masks, compute_remove_mask
 from zero.obs import EncodedObs, parse_terrain_codes
 from zero.schema import (
+    ENTITY_KIND_TO_IDX,
+    NUM_ENTITY_KINDS,
+    STRUCTURE_TO_IDX,
     BODY_PARTS,
     BODYPART_COST,
     CREEP_LIFE_TIME,
@@ -431,3 +434,43 @@ def compute_action_masks(
         build_xy=build_xy,
         remove_ptr=remove_ptr,
     )
+
+def backfill_legacy_work_masks(
+    mc_wk_mask: np.ndarray,
+    active_slots: np.ndarray,
+    entities: np.ndarray,
+    entity_mask: np.ndarray,
+    entity_xy: np.ndarray,
+    my_creep_mask: np.ndarray,
+    t_eff: int,
+) -> None:
+    """离线 `.npz` 解包辅助：给旧 12 位 `mc_wk_mask` 按官方物理规则补齐 `dismantle`/`suicide` 两位。
+
+    纯输入→输出原位更新切片掩码，不修改在线 `compute_action_masks` 与 `compute_body_step_mask` 的任何物理规则。
+    与 `compute_action_masks` 的非孵化分支一致：suicide 对所有非孵化活跃己方 creep 放行；dismantle 对有活跃 WORK
+    且切比雪夫 <=1 存在非道路、hits>0 建筑放行。
+    """
+    from zero.schema import (
+        ACTIVE_WORK_COUNT_COL,
+        HITS_RATIO_COL,
+        SPAWNING_FLAG_COL,
+        WORK_OP_TO_IDX,
+    )
+    m = mc_wk_mask[:t_eff]
+    act = active_slots[:t_eff]
+    ent_m = entity_mask[:t_eff]
+    is_struct = entities[:t_eff, :, ENTITY_KIND_TO_IDX["structure"]] > 0.5
+    is_road = entities[:t_eff, :, NUM_ENTITY_KINDS + STRUCTURE_TO_IDX["road"]] > 0.5
+    dm_tgt = is_struct & (entities[:t_eff, :, HITS_RATIO_COL] > 0.0) & (~is_road) & ent_m
+    if bool(dm_tgt.any()) and bool(act.any()):
+        xs = entity_xy[:t_eff, :, 0]
+        ys = entity_xy[:t_eff, :, 1]
+        dx = np.abs(xs[:, :, None] - xs[:, None, :])
+        dy = np.abs(ys[:, :, None] - ys[:, None, :])
+        has_dm_near = ((np.maximum(dx, dy) <= 1) & dm_tgt[:, None, :]).any(axis=-1)
+    else:
+        has_dm_near = np.zeros((t_eff, m.shape[1]), dtype=bool)
+    has_work = entities[:t_eff, :, ACTIVE_WORK_COUNT_COL] > 0.0
+    m[:, :, WORK_OP_TO_IDX["suicide"]] |= act & my_creep_mask[:t_eff] & (entities[:t_eff, :, SPAWNING_FLAG_COL] < 0.5)
+    m[:, :, WORK_OP_TO_IDX["dismantle"]] |= act & has_work & has_dm_near
+

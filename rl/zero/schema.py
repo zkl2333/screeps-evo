@@ -271,6 +271,9 @@ def structure_has_construction_cost(structure_type: str) -> bool:
     return structure_type in STRUCTURE_TO_IDX
 
 
+HITS_RATIO_COL: int = NUM_ENTITY_KINDS + NUM_STRUCTURES + 3 + 2  # 30
+SPAWNING_FLAG_COL: int = HITS_RATIO_COL + 4 + 3 + 2  # 39
+ACTIVE_WORK_COUNT_COL: int = HITS_RATIO_COL + 4 + 3 + 3 + NUM_BODY_PARTS + BODY_PART_TO_IDX["work"]  # 49
 BFS_ENTITY_FEATURE_DIM: int = 3
 BFS_ENTITY_COL_START: int = NUM_ENTITY_KINDS + NUM_STRUCTURES + 3 + 2 + 4 + 3 + 3 + 2 * NUM_BODY_PARTS
 

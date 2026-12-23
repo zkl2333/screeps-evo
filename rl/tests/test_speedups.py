@@ -62,6 +62,7 @@ def _reference_slice_tick_by_tick(shard: EpisodeShard, start: int, seq_len: int)
         "mc_mt_tgt": np.full((seq_len, n_max), -1, dtype=np.int64),
         "mc_mt_mask": np.zeros((seq_len, n_max, 1 + n_max), dtype=bool),
         "_can_mv": np.zeros((seq_len, n_max), dtype=bool),
+        "_active_wk": np.zeros((seq_len, n_max), dtype=bool),
         "mc_wk_tgt": np.full((seq_len, n_max), -1, dtype=np.int64),
         "mc_wk_mask": np.zeros((seq_len, n_max, NUM_WORK_OPS), dtype=bool),
         "mc_pt_tgt": np.full((seq_len, n_max), -1, dtype=np.int64),
@@ -119,6 +120,7 @@ def _reference_slice_tick_by_tick(shard: EpisodeShard, start: int, seq_len: int)
             sl = int(d["mc_slot"][i])
             mv_u = unpack_uint_mask(d["mc_mv_mask"][i : i + 1], NUM_MOVE_DIRS)[0]
             out["_can_mv"][dt, sl] = bool(mv_u[1:].any())
+            out["_active_wk"][dt, sl] = True
             out["mc_wk_tgt"][dt, sl] = int(d["mc_wk_tgt"][i])
             out["mc_wk_mask"][dt, sl] = unpack_uint_mask(d["mc_wk_mask"][i : i + 1], NUM_WORK_OPS)[0]
             out["mc_pt_tgt"][dt, sl] = int(d["mc_pt_tgt"][i])
@@ -197,7 +199,10 @@ def _reference_slice_tick_by_tick(shard: EpisodeShard, start: int, seq_len: int)
                 x, y = int(out["entity_xy"][t, e, 0]), int(out["entity_xy"][t, e, 1])
                 for g in range(BFS_ENTITY_FEATURE_DIM):
                     out["entities"][t, e, BFS_ENTITY_COL_START + g] = float(grids[g][y, x]) / BFS_NORM_STEPS
+    from zero.mask import backfill_legacy_work_masks
+    backfill_legacy_work_masks(out["mc_wk_mask"], out["_active_wk"], out["entities"], out["entity_mask"], out["entity_xy"], out["my_creep_mask"], t_eff)
     out.pop("_can_mv")
+    out.pop("_active_wk")
     return out
 
 

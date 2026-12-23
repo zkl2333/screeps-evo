@@ -90,6 +90,13 @@ uv run python -m scripts.build_report --ckpt checkpoints/m1_bc_best.pt \
 
 ## M1 离线行为克隆当前实测进展（`test 1001..1016` 严格冻结未拆封）
 
+### 修复 12 位掩码错配与孵化先验后的复测（2026-12-23 第二轮）
+
+- 修复（零物理硬禁）：`dataset.py` 解包旧 12 位 `mc_wk_mask` 时经 `mask.backfill_legacy_work_masks` 按 `mask.py` 同规则补齐 `dismantle`/`suicide` 掩码位，消除训练期零梯度与推理期零样本正反馈偏差；`BCLossWeights.spawn_op_create_boost` 调回 `1.0`、`oversample_spawn` 默认调回 `0`（消除 `createCreep` 触发先验抬升），`spawn_body` 权重加强到 4.0。`mask.py` 在线物理掩码与 `compute_body_step_mask` 未加任何人工禁令。
+- 结果：从 `pf_rcl2_gate1_r2/best_fp16.pt` 热续 5 轮（80 步/轮）后最佳 `best_fp16.pt`（epoch 3）在 `val (501..508)` 纯贪心（`temp=0.0`）：
+  - 2500 tick 训练评测窗：**4/8** 突破 RCL 2（504/505/506/507，`cumE` 241/475/389/488，`tRcl2` 2409/2219/2303/1402）；平均孵化能量升至 270~291（基本消除低能早产）。
+  - 4000 tick 延伸观测：数值上 **6/8** 达到 `RCL 2 且 cumE>=200`（另含 503 `tRcl2=3350` 与 508 `tRcl2=2793`），但 506/507 末帧存活 `creep` 降为 0，稳态采矿未完全成立。按 4~6 轮未过稳态红线规则停止扩训，未推进 Gate 2。
+
 ### 方案 A（#938 目标级 `move_target` + 原生 `PathFinder`）Gate 1 实测记录
 
 - 架构与单测：`pytest` 全量 53 项通过；反推非零目标抽样 A* 可达率 1600/1600；`zero-sim` 闭环执行层测试可稳定绕墙采矿并升级控制器。
