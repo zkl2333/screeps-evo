@@ -22,7 +22,7 @@ screeps-lab/
 | 当前进展 | v2 长局（3x3 世界、15,000 tick、两段式淘汰）冠军在盲测图 Seed 11 达成 RCL 3（RCL 即房间控制等级，Room Control Level） | 已完成 M0 无头桥接底座与逐帧回放等价校验、M1 行为克隆 8/8 验证图通关 RCL3；M2 在线 PPO 工程底座落地，R1 试跑后暂缓；盲测集 `1001..1016` 保持 100% 冻结（未参与调参或拆封评估） |
 | 许可证 | MIT | MIT |
 
-> 术语约定：本文档对齐 Screeps 官方汉化——`spawn` 译为母巢、`rampart` 译为城墙、`constructedWall` 译为建筑墙壁；`creep`（单位）、`tick`、`Link`（链接建筑）、`Shard`（分片世界）保留英文。
+> 术语约定：本文档对齐 Screeps 官方汉化——`spawn` 译为母巢、`rampart` 译为城墙、`constructedWall` 译为建筑墙壁；creep（游戏单位）、tick、Link、Shard 保留英文。
 
 ## 外部依赖：`krebs` 沙盒
 
@@ -31,9 +31,10 @@ screeps-lab/
 - 期望的平级目录布局为 `<工作区根>/krebs/` 与 `<工作区根>/screeps-lab/`（本仓库克隆到 `screeps-lab` 目录）。
 - `evo/` 查找 `krebs` 可执行文件的顺序：
   1. 环境变量 `KREBS_BIN`（推荐显式指定）；
-  2. `../../krebs/target/fast/release/krebs`（相对 `evo/` 目录的合仓平级布局）；
-  3. `../krebs/target/fast/release/krebs`（相对 `evo/` 目录的旧平级布局）；
-  4. 系统 `PATH` 中的 `krebs`。
+  2. `../../krebs/target/fast/release/krebs`（相对 `evo/` 目录的合仓主目录平级布局）；
+  3. `../../../krebs/target/fast/release/krebs`（相对 `evo/` 目录的 worktree 合仓布局）；
+  4. `../krebs/target/fast/release/krebs`（相对 `evo/` 目录的旧平级布局）；
+  5. 系统 `PATH` 中的 `krebs`。
 - `rl/` 编译 Rust `zero-sim` 时通过 `rl/.krebs` 软链接引用 `krebs` 的源码 crate 与预编译 V8（V8 是 JavaScript 引擎，编译后位于 `rl/.krebs/vendor/v8`），运行二进制与录制轨迹路径由 `rl/bridge/paths.py` 动态解析，可用环境变量覆盖。
 
 ## 快速开始与测试

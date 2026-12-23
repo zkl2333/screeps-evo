@@ -8,6 +8,7 @@ function resolveKrebsBin() {
   if (process.env.KREBS_BIN) return process.env.KREBS_BIN;
   const candidates = [
     resolve(PROJECT_ROOT, '../../krebs/target/fast/release/krebs'),
+    resolve(PROJECT_ROOT, '../../../krebs/target/fast/release/krebs'),
     resolve(PROJECT_ROOT, '../krebs/target/fast/release/krebs'),
   ];
   for (const bin of candidates) {
