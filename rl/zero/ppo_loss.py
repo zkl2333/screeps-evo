@@ -16,7 +16,7 @@ __all__ = ["DEFAULT_HEAD_WEIGHTS", "PPOConfig", "PPOLossStats", "RolloutBuffer",
 
 # 各动作子头在策略损失 / 熵正则中的相对权重（平衡高频 creep 与低频 spawn/build 决策）。
 DEFAULT_HEAD_WEIGHTS: dict[str, float] = {
-    "move_dir": 1.0,
+    "move_target": 1.0,
     "work_op": 1.0,
     "creep_ptr": 0.8,
     "spawn_op": 1.2,
@@ -136,7 +136,9 @@ def evaluate_ppo_chunk(
     f_map, e_flat, rh_flat, ch_flat, last_rh, last_ch = _unroll_backbone(
         ac.policy, sp, en, em, xy, gl, ps, mcm, rm_seq, init_room_h, init_creep_h
     )
-    values = ac.value_head(rh_flat, gl.reshape(bt, -1), ch_flat, mcm.reshape(bt, n_slots))
+    v_rh = rh_flat.detach() if cfg.detach_critic_trunk else rh_flat
+    v_ch = ch_flat.detach() if cfg.detach_critic_trunk else ch_flat
+    values = ac.value_head(v_rh, gl.reshape(bt, -1), v_ch, mcm.reshape(bt, n_slots))
     ret_flat = ret_seq.reshape(bt)
     if cfg.vf_clip_eps > 0.0:
         ov_flat = old_val_seq.reshape(bt)
@@ -216,10 +218,10 @@ def evaluate_ppo_chunk(
         with torch.no_grad():
             bc_hc = bc_anchor.heads.creep_fuse(torch.cat([bc_e_flat, bc_rh_flat.unsqueeze(1).expand(bt, n_slots, -1), bc_ch_flat], dim=-1))
 
-    mv_a = chunk["mc_mv"].to(device=device, dtype=torch.long).reshape(bt, n_slots)
-    mv_m = chunk["mc_mv_mask"].to(device=device, dtype=torch.bool).reshape(bt, n_slots, -1)
-    lp, ent, act, lps = masked_cat_eval(ac.policy.heads.creep_move(hc), mv_m, mv_a, mcm_flat, temps.temp("move_dir"))
-    _accum("move_dir", lp, ent, act, lps, (bc_anchor.heads.creep_move(bc_hc) if bc_anchor and bc_hc is not None else None), mv_m)
+    mv_a = chunk["mc_mt"].to(device=device, dtype=torch.long).reshape(bt, n_slots)
+    mv_m = chunk["mc_mt_mask"].to(device=device, dtype=torch.bool).reshape(bt, n_slots, -1)
+    lp, ent, act, lps = masked_cat_eval(ac.policy.heads.move_target_logits(hc, keys), mv_m, mv_a, mcm_flat, temps.temp("move_target"))
+    _accum("move_target", lp, ent, act, lps, (bc_anchor.heads.move_target_logits(bc_hc, bc_keys) if bc_anchor and bc_hc is not None else None), mv_m)
 
     wk_a = chunk["mc_wk"].to(device=device, dtype=torch.long).reshape(bt, n_slots)
     wk_m = chunk["mc_wk_mask"].to(device=device, dtype=torch.bool).reshape(bt, n_slots, -1)

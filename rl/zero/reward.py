@@ -51,36 +51,39 @@ _USEFUL_BODY_PART_VALUE: dict[str, float] = {
 
 @dataclass(frozen=True)
 class RewardConfig:
-    """对齐 DESIGN.md §6.2 主目标与有界势能塑形系数（每 1,000 能量严格低于控制器主奖励 0.2212）。"""
+    """对齐 DESIGN.md §6.2 主目标与有界纯状态势能塑形（纯状态函数差分保证循环折扣收益非正）。"""
 
     gamma: float = 0.999
+    shaping_gamma: float = 1.0               # 势能差分本身不折扣（避免 (1-γ)Φ 持有漏损吞掉进步奖励）
     # 主目标项
-    tick_penalty: float = -0.01
-    ctrl_energy_scale: float = 10.0          # 整局 45,200 能量封顶 +10.0 (0.0002212 / energy)
+    tick_penalty: float = -0.004
+    w_harvest_bonus: float = 0.003          # 按源能量实际减少量发放采能主奖励（受源再生物理约束，不可刷取）
+    ctrl_energy_scale: float = 90.0          # 覆盖完整 RCL2→RCL3 距离线性主奖励，总额封顶 +90（单调 max_seen 防重复）
     ctrl_energy_target: float = 45_200.0
+    rcl2_bonus: float = 2.5                  # 每局首次达到 RCL2 一次性里程碑（降级重升不重复发放）
+    rcl3_bonus: float = 5.0                  # 每局首次达到 RCL3 一次性里程碑
     steady_pass_base: float = 20.0
     steady_pass_speed_scale: float = 0.005   # +0.005 * (10000 - T_RCL3)
     steady_pass_ref_ticks: int = MAX_TICKS
     fake_rcl3_penalty: float = -5.0
 
-    # 有界状态势能系数（能量守恒阶梯：drop < creep < store < spawn_e < site_prog < struct < body < ctrl_main）
-    w_drop_energy: float = 0.00002
-    w_creep_energy: float = 0.00006
-    w_store_energy: float = 0.00009
-    w_spawn_energy: float = 0.00012
-    w_site_progress: float = 0.00015
-    w_built_struct: float = 0.00018
-    w_useful_body: float = 0.00020
-    useful_body_cap: float = 3000.0
+    # 有界状态势能系数（阶梯：drop < store < creep < spawn_e < body，creep < site_prog < built_struct）
+    w_drop_energy: float = 0.0002
+    w_creep_energy: float = 0.0010
+    w_store_energy: float = 0.0004
+    w_spawn_energy: float = 0.0012
+    w_site_progress: float = 0.0013
+    w_built_struct: float = 0.0018
+    w_useful_body: float = 0.0014
+    useful_body_cap: float = 5000.0
     shaping_scale: float = 1.0
 
-    # 纯坐标切比雪夫几何接近势能（零寻路；仅作早期破冰微引导）
-    w_geo_src: float = 0.015
-    w_geo_src_cap: float = 0.15
-    w_geo_sink: float = 0.025
-    w_geo_sink_cap: float = 0.25
+    # 纯坐标切比雪夫几何接近势能（覆盖矿工/掉落堆/纯搬运者，作业距离内饱和）
+    w_geo_src: float = 0.4
+    w_geo_src_cap: float = 16.0
+    w_geo_sink: float = 0.5
+    w_geo_sink_cap: float = 16.0
 
-    # 训练期无进展早停截断阈值（0 表示关闭；val 正式评测必须设为 0）。
     stagnation_ticks: int = 0
 
 
@@ -160,6 +163,11 @@ def compute_potential(snapshot: dict[str, Any], cfg: RewardConfig | None = None)
         for src in snapshot.get("sources", [])
         if int(src.get("energy", 0)) > 0
     ]
+    ground_energy = [
+        (int(r["x"]), int(r["y"]))
+        for r in snapshot.get("resources", [])
+        if r.get("resourceType", "energy") == "energy" and int(r.get("amount", 0)) > 0
+    ]
     ctrl = snapshot.get("controller") or {}
     ctrl_xy = (int(ctrl["x"]), int(ctrl["y"])) if ctrl.get("user") == user_id and "x" in ctrl else None
 
@@ -168,21 +176,32 @@ def compute_potential(snapshot: dict[str, Any], cfg: RewardConfig | None = None)
     geo_src = 0.0
     geo_sink = 0.0
     for cr in snapshot.get("creeps", []):
-        if cr.get("user") != user_id or cr.get("spawning", False):
+        if cr.get("user") != user_id:
             continue
-        en = max(0.0, float(cr.get("energy", 0)))
-        cap = max(0.0, float(cr.get("storeCapacity", 0)))
-        creep_e += en
         wk, ca, mv = _active_part_counts(cr)
+        if not cr.get("spawning", False):
+            creep_e += max(0.0, float(cr.get("energy", 0)))
         body_val += (
             wk * _USEFUL_BODY_PART_VALUE["work"]
             + ca * _USEFUL_BODY_PART_VALUE["carry"]
             + mv * _USEFUL_BODY_PART_VALUE["move"]
         )
+        if cr.get("spawning", False):
+            continue
+        en = max(0.0, float(cr.get("energy", 0)))
+        cap = max(0.0, float(cr.get("storeCapacity", 0)))
         cx, cy = int(cr["x"]), int(cr["y"])
-        if en <= 0.0 and wk > 0 and cap > 0 and active_sources:
-            d_min = min(chebyshev(cx, cy, sx, sy) for sx, sy in active_sources)
-            geo_src += max(0.0, 1.0 - float(d_min) / 49.0) * c.w_geo_src
+        need_energy = (en < cap) if cap > 0.0 else (wk > 0)
+        if need_energy:
+            acq_targets: list[tuple[int, int]] = []
+            if wk > 0:
+                acq_targets.extend(active_sources)
+            if cap > 0.0:
+                acq_targets.extend(ground_energy)
+            if acq_targets:
+                d_min = min(chebyshev(cx, cy, tx, ty) for tx, ty in acq_targets)
+                eff_d = max(0.0, float(d_min - 1))
+                geo_src += max(0.0, 1.0 - eff_d / 49.0) * c.w_geo_src
         elif en > 0.0:
             sinks: list[tuple[int, int]] = list(unfilled_spawn_xy)
             if wk > 0:
@@ -191,7 +210,8 @@ def compute_potential(snapshot: dict[str, Any], cfg: RewardConfig | None = None)
                     sinks.append(ctrl_xy)
             if sinks:
                 d_min = min(chebyshev(cx, cy, tx, ty) for tx, ty in sinks)
-                geo_sink += max(0.0, 1.0 - float(d_min) / 49.0) * c.w_geo_sink
+                eff_d = max(0.0, float(d_min - 1))
+                geo_sink += max(0.0, 1.0 - eff_d / 49.0) * c.w_geo_sink
 
     body_val = min(body_val, c.useful_body_cap)
     geo_src = min(geo_src, c.w_geo_src_cap)
@@ -209,8 +229,8 @@ def compute_potential(snapshot: dict[str, Any], cfg: RewardConfig | None = None)
     return float(energy_phi + geo_src + geo_sink)
 
 
-def _progress_fingerprint(snapshot: dict[str, Any]) -> float:
-    """用于训练期无进展早停检测的经济总进度指标（不进入奖励公式）。"""
+def _progress_fingerprint(snapshot: dict[str, Any], harvest_cum: float = 0.0, max_creeps: int = 0) -> float:
+    """用于训练期无进展早停检测的经济总进度指标（含累计采能与存活峰值，不进入奖励公式）。"""
     ctrl = snapshot.get("controller") or {}
     ctrl_cum = cumulative_controller_energy(int(ctrl.get("level", 1)), int(ctrl.get("progress", 0)))
     user_id = snapshot.get("userId", "")
@@ -224,7 +244,7 @@ def _progress_fingerprint(snapshot: dict[str, Any]) -> float:
         for s in snapshot.get("structures", [])
         if s.get("user") == user_id and s.get("type") in ("extension", "container", "tower", "storage", "link")
     )
-    return float(ctrl_cum) + site_p + built_n * 1000.0
+    return float(ctrl_cum) + site_p + built_n * 1000.0 + float(harvest_cum) + float(max_creeps) * 100.0
 
 
 @dataclass
@@ -249,6 +269,11 @@ class RewardTracker:
         self.prev_phi: float = 0.0
         self.max_seen_ctrl_cum: int = 0
         self.ctrl_reward_given: float = 0.0
+        self.rcl2_awarded: bool = False
+        self.rcl3_awarded: bool = False
+        self.prev_src_total: float = 0.0
+        self.harvest_cum: float = 0.0
+        self.max_creeps_seen: int = 0
         self.best_fingerprint: float = 0.0
         self.ticks_since_progress: int = 0
         self.t_rcl3: int | None = None
@@ -264,7 +289,14 @@ class RewardTracker:
             int(ctrl.get("level", 1)), int(ctrl.get("progress", 0))
         )
         self.ctrl_reward_given = 0.0
-        self.best_fingerprint = _progress_fingerprint(init_snapshot)
+        rcl_init = int((init_snapshot.get("controller") or {}).get("level", 1))
+        self.rcl2_awarded = rcl_init >= 2
+        self.rcl3_awarded = rcl_init >= 3
+        self.prev_src_total = sum(max(0.0, float(s.get("energy", 0))) for s in init_snapshot.get("sources", []))
+        self.harvest_cum = 0.0
+        uid = init_snapshot.get("userId", "")
+        self.max_creeps_seen = sum(1 for c in init_snapshot.get("creeps", []) if c.get("user") == uid)
+        self.best_fingerprint = _progress_fingerprint(init_snapshot, self.harvest_cum, self.max_creeps_seen)
         self.ticks_since_progress = 0
         self.t_rcl3 = None
         self.ep_return = 0.0
@@ -284,7 +316,7 @@ class RewardTracker:
         rcl = int(ctrl.get("level", 1))
         ctrl_cum = cumulative_controller_energy(rcl, int(ctrl.get("progress", 0)))
 
-        # 1. 主目标：每 tick 时间成本 + 单调控制器累计增量奖励（整局严格封顶 +10.0）
+        # 1. 主目标：每 tick 时间成本 + 单调控制器累计增量奖励 + 物理采能奖励
         main_r = c.tick_penalty
         if ctrl_cum > self.max_seen_ctrl_cum:
             delta_e = float(ctrl_cum - self.max_seen_ctrl_cum)
@@ -295,13 +327,31 @@ class RewardTracker:
             self.ctrl_reward_given += bonus
             main_r += bonus
 
-        # 2. 更新 MECE 生命周期状态机
+        if rcl >= 2 and not self.rcl2_awarded:
+            self.rcl2_awarded = True
+            main_r += c.rcl2_bonus
+        if rcl >= 3 and not self.rcl3_awarded:
+            self.rcl3_awarded = True
+            main_r += c.rcl3_bonus
+
+        # 2. 更新 MECE 生命周期状态机与采能/存活进度跟踪
         if env_t_rcl3 is not None and self.t_rcl3 is None:
             self.t_rcl3 = int(env_t_rcl3)
         elif self.t_rcl3 is None and rcl >= 3:
             self.t_rcl3 = int(next_snapshot.get("tick", 0))
 
-        fp = _progress_fingerprint(next_snapshot)
+        src_total = sum(max(0.0, float(s.get("energy", 0))) for s in next_snapshot.get("sources", []))
+        if src_total < self.prev_src_total:
+            d_harv = self.prev_src_total - src_total
+            self.harvest_cum += d_harv
+            main_r += c.w_harvest_bonus * d_harv
+        self.prev_src_total = src_total
+        uid = next_snapshot.get("userId", "")
+        my_creeps_now = sum(1 for c in next_snapshot.get("creeps", []) if c.get("user") == uid)
+        if my_creeps_now > self.max_creeps_seen:
+            self.max_creeps_seen = my_creeps_now
+
+        fp = _progress_fingerprint(next_snapshot, self.harvest_cum, self.max_creeps_seen)
         if fp > self.best_fingerprint + 1e-6:
             self.best_fingerprint = fp
             self.ticks_since_progress = 0
@@ -344,7 +394,7 @@ class RewardTracker:
 
         # 3. 势能塑形项：gamma * Phi(S_{t+1}) - Phi(S_t)
         next_phi = compute_potential(next_snapshot, c)
-        shaping_r = c.shaping_scale * (c.gamma * next_phi - self.prev_phi)
+        shaping_r = c.shaping_scale * (c.shaping_gamma * next_phi - self.prev_phi)
         self.prev_phi = next_phi
 
         total_r = main_r + shaping_r

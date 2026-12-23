@@ -172,7 +172,7 @@ def test_counterexample_2_body_seq_and_extreme_masks_no_nan(energy: int):
     act = model.act_single_tick(snap, obs, masks, state, device, temperature=0.8)
 
     for cid, ca in act.creeps.items():
-        assert bool(masks.creep_move[cid][ca.move_dir])
+        assert bool(masks.creep_move_target[cid][ca.move_target])
         assert bool(masks.creep_work[cid][ca.work_op])
         if ca.target_idx is not None:
             assert bool(masks.creep_target[cid][ca.work_op, ca.target_idx])
@@ -207,10 +207,10 @@ def test_counterexample_3_bc_loss_finite_and_fp16_size():
         "prev_slot": torch.full((bsz, seq_len, n_max), -1, dtype=torch.long),
         "my_creep_mask": torch.zeros(bsz, seq_len, n_max, dtype=torch.bool),
         "globals": torch.randn(bsz, seq_len, global_feature_dim()),
-        "mc_mv_tgt": torch.full((bsz, seq_len, n_max), -1, dtype=torch.long),
-        "mc_mv_mask": torch.zeros(bsz, seq_len, n_max, 9, dtype=torch.bool),
+        "mc_mt_tgt": torch.full((bsz, seq_len, n_max), -1, dtype=torch.long),
+        "mc_mt_mask": torch.zeros(bsz, seq_len, n_max, 1 + n_max, dtype=torch.bool),
         "mc_wk_tgt": torch.full((bsz, seq_len, n_max), -1, dtype=torch.long),
-        "mc_wk_mask": torch.zeros(bsz, seq_len, n_max, 12, dtype=torch.bool),
+        "mc_wk_mask": torch.zeros(bsz, seq_len, n_max, 14, dtype=torch.bool),
         "mc_pt_tgt": torch.full((bsz, seq_len, n_max), -1, dtype=torch.long),
         "mc_pt_mask": torch.zeros(bsz, seq_len, n_max, n_max, dtype=torch.bool),
         "ms_slot_mask": torch.zeros(bsz, seq_len, n_max, dtype=torch.bool),
@@ -242,8 +242,8 @@ def test_counterexample_3_bc_loss_finite_and_fp16_size():
     # 故意注入一个掩码外非法标签（btype_tgt=1 但 btype_mask[1]=False），校验安全跳过不炸梯度。
     batch["entity_mask"][:, :, 0] = True
     batch["my_creep_mask"][:, :, 0] = True
-    batch["mc_mv_tgt"][:, :, 0] = 0
-    batch["mc_mv_mask"][:, :, 0, 0] = True
+    batch["mc_mt_tgt"][:, :, 0] = 0
+    batch["mc_mt_mask"][:, :, 0, 0] = True
     batch["btype_tgt"][0, 0] = 1
     batch["btype_mask"][:, :, 0] = True
     batch["rm_mask"][:, :, 0] = True

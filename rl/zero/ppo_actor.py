@@ -150,14 +150,14 @@ class ZeroActorCritic(nn.Module):
 
         # 1. Creeps
         hc = self.policy.heads.creep_fuse(torch.cat([e_out, new_rh.unsqueeze(1).expand(bsz, n_slots, -1), new_ch], dim=-1))
-        mv_m = torch.from_numpy(obs_np["mc_mv_mask"]).to(device=device, dtype=torch.bool)
+        mv_m = torch.from_numpy(obs_np["mc_mt_mask"]).to(device=device, dtype=torch.bool)
         wk_m = torch.from_numpy(obs_np["mc_wk_mask"]).to(device=device, dtype=torch.bool)
         pt_m_all = torch.from_numpy(obs_np["mc_pt_mask"]).to(device=device, dtype=torch.bool)
-        mv_l = self.policy.heads.creep_move(hc)
+        mv_l = self.policy.heads.move_target_logits(hc, keys)
         wk_l = self.policy.heads.creep_work(hc)
-        mv_a = sample_masked_cat(mv_l, mv_m, temps.temp("move_dir"))
+        mv_a = sample_masked_cat(mv_l, mv_m, temps.temp("move_target"))
         wk_a = sample_masked_cat(wk_l, wk_m, temps.temp("work_op"))
-        mv_lp, _, mv_act, _ = masked_cat_eval(mv_l, mv_m, mv_a, mcm, temps.temp("move_dir"))
+        mv_lp, _, mv_act, _ = masked_cat_eval(mv_l, mv_m, mv_a, mcm, temps.temp("move_target"))
         wk_lp, _, wk_act, _ = masked_cat_eval(wk_l, wk_m, wk_a, mcm, temps.temp("work_op"))
 
         s_ar = torch.arange(n_slots, device=device).view(1, n_slots)
@@ -257,7 +257,7 @@ class ZeroActorCritic(nn.Module):
         rm_lp, _, rm_act, _ = masked_cat_eval(rm_l, rm_m, rm_a, room_v, temps.temp("remove_ptr"))
 
         act_out = {
-            "mc_mv": mv_a.cpu().numpy().astype(np.int16),
+            "mc_mt": mv_a.cpu().numpy().astype(np.int16),
             "mc_wk": wk_a.cpu().numpy().astype(np.int16),
             "mc_pt": pt_a.cpu().numpy().astype(np.int16),
             "sp_op": sop_a.cpu().numpy().astype(np.int16),
@@ -277,8 +277,8 @@ class ZeroActorCritic(nn.Module):
             "sp_pt_mask": sel_spt_m.cpu().numpy(),
             "tw_pt_mask": sel_tpt_m.cpu().numpy(),
             "bxy_mask": sel_bxy_m.cpu().numpy(),
-            "lp_move_dir": mv_lp.cpu().numpy().astype(np.float32),
-            "act_move_dir": mv_act.cpu().numpy(),
+            "lp_move_target": mv_lp.cpu().numpy().astype(np.float32),
+            "act_move_target": mv_act.cpu().numpy(),
             "lp_work_op": wk_lp.cpu().numpy().astype(np.float32),
             "act_work_op": wk_act.cpu().numpy(),
             "lp_creep_ptr": pt_lp.cpu().numpy().astype(np.float32),

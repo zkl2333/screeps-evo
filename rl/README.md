@@ -4,6 +4,8 @@
 
 基于本地 `krebs` 引擎的无头桥接底座，包含确定性观测编码、全物理合法动作屏蔽、100% 逐帧回放等价校验、现役 Bot RCL 3 竞速基准评测工具，以及 M1 离线行为克隆（Behavior Cloning）网络、M4 MPS 截断 BPTT 训练器、D4 八对称空间增强与自包含中文回放战报生成器（架构规范唯一真源见 [DESIGN.md](DESIGN.md)）。
 
+> **当前架构原则（事项 #938 方案 A）**：Screeps 官方原生 API 全部合法可用（不含人工手写矿工/升级工脚本），按 RCL 发育阶段逐步解锁动作头。移动采用「神经网络选目标指针 `move_target`（`0=stay`，`1..N` 实体目标）+ 原生 `PathFinder` 寻路小盒执行步进」，训练先跑 RCL 1→2 开局课程切片（截断至 RCL 2 后 +300 tick），盲测 `1001..1016` 严格冻结。
+
 ## 目录结构
 
 - `crates/zero-sim/` — 自包含 Rust CLI 桥接引擎，封装 `.krebs/crates/engine`（录制老师模式额外使用 `.krebs/crates/runtime`）：
@@ -11,6 +13,8 @@
   - `record-teacher`（模式 A，V8 录制）— 运行现役机器人（`dist/main.js`），逐 `tick` 导出房间快照 $S_t$ 与原生 `UserIntents`（玩家意图）。
   - `gym-pipe`（模式 B，免 V8 直连）— **完全不启动 V8**，通过标准输入输出 JSONL 管道接收外部 `UserIntents`，送入完全相同的 `P1..P6` 物理结算管线。
 - `zero/` — 单一真源 Python 核心模块：
+  - `pathfinder.py` — 原生 `PathFinder` 目标级移动执行小盒（A* 纯函数核 + 显式 `PathCache` + MECE 状态机 + 静态地形 BFS 步数网格）。
+  - `move_labels.py` — 从既有老师 `.npz` 轨迹按 `ent_prev` 身份链反推未来工作交互目标，生成目标级移动监督标签。
   - `schema.py` — 官方 16 种可建建筑（`spawn` 母巢、`extension` 扩展、`road` 道路、`constructedWall` 建筑墙壁、`rampart` 城墙、`container` 容器、`tower` 塔、`storage` 仓库、`Link` 等）、8 种身体部位、动作枚举、造价与 RCL 1～8 配额表。
   - `obs.py` — 将房间状态确定性编码为 `29 × 50 × 50` `float32` 空间网格、`N_max × D_e` 实体表与全局标量特征（已修复中立道路/容器/建筑墙壁未计入剩余配额的问题）。
   - `mask.py` / `mask_room.py` — 纯函数计算全部动作头的布尔合法掩码（含唯一母巢防自杀硬锁）。
@@ -22,7 +26,7 @@
 - `scripts/` — `verify_replay.py`（逐帧回放校验）、`eval_teacher.py`（现役老师基准）、`record_dataset.py`（录制并打包 `seed < 500` 老师通关轨迹）、`train_bc.py`（M4 MPS 截断 BPTT 训练与 `val` 选优）、`build_report.py`（冻结盲测评估与 HTML 战报生成）。
 - `checkpoints/m1_bc_best.pt` — 当前 `val (501..508)` 最优精简 `fp16` 权重（`3.55 MB`，仅放行此唯一最优文件供后续热启动）。
 - `data/benchmarks/rcl3_teacher_baseline.json` — 冻结的 64/8/16 种子池元数据与现役老师基准成绩（大体积轨迹 `data/traces/` 与训练过程产物 `data/runs/` 均被 `.gitignore` 忽略）。
-- `tests/` — 覆盖词表与观测、防自杀反例、D4 对称等变性、提速零同步/数值等价、模型/个体 `GRU` 生命周期/掩码自回归边界、伪冲线拦截、老师动作对齐审计与多图逐帧回放的 33 项核心 `pytest` 测试，以及 `test_paths.py` 的 12 项 monorepo 路径解析测试（合计 45 项）。
+- `tests/` — 覆盖词表与观测、防自杀反例、D4 对称等变、目标级移动标签与 `PathFinder` 状态机反例、提速零同步、模型/个体 `GRU` 生命周期/掩码自回归边界、伪冲线拦截、老师动作对齐审计与多图逐帧回放及 monorepo 路径解析。
 
 ## 环境准备与构建
 
@@ -62,10 +66,22 @@ uv run python -m scripts.eval_teacher --workers 2 --max-ticks 10000 --post-rcl3-
 # M1：录制并打包训练集通关轨迹（严格 seed < 500，默认 52 局，--extra-count 可从 65..256 扩录）
 uv run python -m scripts.record_dataset --workers 6 --extra-start 65 --extra-count 60 --keep-replay-seeds 2,3,14
 
-# M1：在 Apple M4 MPS 上训练离线行为克隆（仅依据 val 501..508 闭环成绩选优）
-uv run python -m scripts.train_bc --device mps --seq-len 32 --stride 16 --batch-size 8 --epochs 6 \
-  --max-steps-per-epoch 150 --lr 2e-4 --eval-every 3 --eval-workers 8 \
-  --move-active-boost 1.25 --work-active-boost 1.5 --prefetch 2
+# 阶段 1（Gate 1）：RCL 1→2 课程行为克隆（目标级 move_target + 原生 PathFinder 执行层，达标自动早停）
+uv run python -m scripts.train_bc --device mps --rcl2-curriculum --rcl2-post-ticks 300 \
+  --seq-len 24 --stride 12 --batch-size 12 --epochs 14 --max-steps-per-epoch 120 \
+  --eval-every 1 --eval-max-ticks 2500 --eval-workers 8 --augment-d4 \
+  --early-stop-gate1 --gate1-min-pass 6 --gate1-min-cume 200 \
+  --run-dir data/runs/pf_rcl2 --best-out data/runs/pf_rcl2/best_fp16.pt
+
+# 阶段 2（Gate 2，过 Gate 1 后）：解冻全 10000 tick 轨迹（可叠加 RCL1→2 课程权重热续训）冲刺 RCL 3
+uv run python -m scripts.train_bc --device mps --resume data/runs/pf_rcl2/best_fp16.pt \
+  --seq-len 32 --stride 16 --batch-size 8 --epochs 8 --max-steps-per-epoch 200 \
+  --eval-every 2 --eval-max-ticks 10000 --eval-workers 8 --augment-d4 \
+  --run-dir data/runs/pf_rcl3 --best-out data/runs/pf_rcl3/best_fp16.pt
+
+# 逐图物理诊断（严格拒绝 seed >= 1001）
+uv run python -m scripts.diagnose_policy --ckpt data/runs/pf_rcl2/best_fp16.pt \
+  --seeds 501,502,503,504,505,506,507,508 --max-ticks 2500 --workers 8
 
 # M1：待 val (501..508) 稳定跑通 RCL 3 后，再执行唯一一次冻结盲测终考与中文回放战报生成
 uv run python -m scripts.build_report --ckpt checkpoints/m1_bc_best.pt \
@@ -73,6 +89,11 @@ uv run python -m scripts.build_report --ckpt checkpoints/m1_bc_best.pt \
 ```
 
 ## M1 离线行为克隆当前实测进展（`test 1001..1016` 严格冻结未拆封）
+
+### 方案 A（#938 目标级 `move_target` + 原生 `PathFinder`）Gate 1 实测记录
+
+- 架构与单测：`pytest` 全量 53 项通过；反推非零目标抽样 A* 可达率 1600/1600；`zero-sim` 闭环执行层测试可稳定绕墙采矿并升级控制器。
+- Gate 1（RCL 1→2 课程切片 `t_rcl2+300`、共 15 个 epoch 短训）未过红线：`val (501..508)` 全部 `maxRcl=1`、`cumE=0`（旧基线同样为 0/8）。按 1 小时硬止损闸停止扩训并做逐图物理诊断：训练标签非 `stay` 占 42.6%，但闭环中模型 `move_target=0`（stay）占绝大多数、`work_op=noop` 超 96%，并出现无 `MOVE` 身体（如 `work+work`）与未被老师监督的 `suicide`/`dismantle` 误触发。寻路执行层本身零 `unreachable`、零撞墙，瓶颈在政策侧闭环泛化与未训练动作头偏置。后续改进须先验证：对无监督 `work_op`（`dismantle`/`suicide`）默认掩码关闭或加强负样本约束、对孵化身体施加含 `MOVE` 的合法性/训练强化、以及目标指针闭环状态对齐（如目标级 DAgger）。
 
 - 训练集：94 局通过稳态校验的现役老师通关轨迹（严格 `seed < 500`，累计 `719,708 tick`，`211.53 MB`，`99.998%` 掩码兼容率）。
 - 已实装两项关键根治修复：① **分头温度解码**（将 `spawn_op`/`build_type` 触发温度与 `body_temperature`/`build_xy_temperature` 条件参数温度解耦，默认 `0.0` 贪心）；② **整局跨窗传递 GRU 记忆（Stateful TBPTT）**（`keep_first_prev=True` 保留续窗首帧 `prev_slot`、`StatefulStreamBatcher` B 路连续流与单局固定 D4 `sym_id`、`reset_mask` 零残留隔离）。

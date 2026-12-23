@@ -190,7 +190,7 @@ def _audit_creep_intents(
             ok = d is not None and bool(mv_mask[d])
             report.record("creep.move", ok, None if ok else {"tick": tick, "id": obj_id, "dir": d, "pos": [cobj["x"], cobj["y"]], "fatigue": cobj.get("fatigue", 0)})
             if d is not None:
-                ca.move_dir = d
+                ca.raw_move_dir = d
         elif name in WORK_OP_TO_IDX and name != "noop":
             wi = WORK_OP_TO_IDX[name]
             if name == "drop":

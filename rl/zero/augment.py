@@ -96,12 +96,7 @@ def apply_d4_to_chunk(chunk: dict[str, np.ndarray], sym: int) -> dict[str, np.nd
     ents[..., _ENT_Y_COL] = np.where(em, ny.astype(np.float32) / norm, 0.0)
     out["entities"] = ents
 
-    # 3. creep 移动方向目标与掩码
-    mv_fwd = MOVE_DIR_FWD[sym]
-    mv_inv = MOVE_DIR_INV[sym]
-    mv_t = chunk["mc_mv_tgt"]
-    out["mc_mv_tgt"] = np.where(mv_t >= 0, mv_fwd[np.clip(mv_t, 0, NUM_MOVE_DIRS - 1)], -1)
-    out["mc_mv_mask"] = np.ascontiguousarray(chunk["mc_mv_mask"][..., mv_inv])
+    # 3. creep 目标级移动指针为实体槽位下标（0=stay，k=槽位 k-1），D4 几何变换下天然不变
 
     # 4. 母巢孵化方向目标与掩码
     sp_fwd = SPAWN_DIR_FWD[sym]

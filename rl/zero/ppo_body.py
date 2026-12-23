@@ -19,7 +19,7 @@ from zero.schema import (
 
 # 13 个 PPO 复合动作子头名称（固定顺序）。
 PPO_HEAD_NAMES: tuple[str, ...] = (
-    "move_dir",
+    "move_target",
     "work_op",
     "creep_ptr",
     "spawn_op",
@@ -56,7 +56,7 @@ class HeadTemps:
 
     def temp(self, name: str) -> float:
         t_map = {
-            "move_dir": self.move,
+            "move_target": self.move,
             "work_op": self.work,
             "creep_ptr": self.creep_ptr,
             "spawn_op": self.spawn_op,

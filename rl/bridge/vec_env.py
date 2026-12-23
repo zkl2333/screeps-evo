@@ -24,13 +24,13 @@ from bridge.codec import (
 from bridge.env import ZeroSimPipe
 from zero.mask import ActionMasks, compute_action_masks
 from zero.obs import EncodedObs, encode_observation
+from zero.pathfinder import PathCache
 from zero.reward import RewardConfig, RewardTracker
 from zero.schema import (
     CONTROLLER_STRUCTURES,
     MAX_TICKS,
     N_MAX_ENTITIES,
     NUM_BUILD_TYPES,
-    NUM_MOVE_DIRS,
     NUM_SPAWN_DIRS,
     NUM_SPAWN_OPS,
     NUM_TOWER_OPS,
@@ -61,10 +61,10 @@ def pack_obs_and_masks(
     prev_slot = np.full((n_slots,), -1, dtype=np.int16)
     my_creep_mask = np.zeros((n_slots,), dtype=bool)
 
-    mc_mv_mask = np.zeros((n_slots, NUM_MOVE_DIRS), dtype=bool)
+    mc_mt_mask = np.zeros((n_slots, 1 + n_slots), dtype=bool)
     mc_wk_mask = np.zeros((n_slots, NUM_WORK_OPS), dtype=bool)
     mc_pt_mask = np.zeros((n_slots, NUM_WORK_OPS, n_slots), dtype=bool)
-    mc_mv_mask[:, 0] = True
+    mc_mt_mask[:, 0] = True
     mc_wk_mask[:, 0] = True
 
     sp_idx = np.full((MAX_SPAWN_SLOTS,), -1, dtype=np.int16)
@@ -93,8 +93,8 @@ def pack_obs_and_masks(
             oid = str(obj["id"])
             my_creep_mask[i] = True
             prev_slot[i] = prev_ent_id_to_idx.get(oid, -1)
-            if oid in masks.creep_move:
-                mc_mv_mask[i] = masks.creep_move[oid]
+            if oid in masks.creep_move_target:
+                mc_mt_mask[i] = masks.creep_move_target[oid]
                 mc_wk_mask[i] = masks.creep_work[oid]
                 mc_pt_mask[i] = masks.creep_target[oid]
 
@@ -139,7 +139,7 @@ def pack_obs_and_masks(
         "globals": obs.globals,
         "prev_slot": prev_slot,
         "my_creep_mask": my_creep_mask,
-        "mc_mv_mask": mc_mv_mask,
+        "mc_mt_mask": mc_mt_mask,
         "mc_wk_mask": mc_wk_mask,
         "mc_pt_mask": mc_pt_mask,
         "sp_idx": sp_idx,
@@ -173,7 +173,7 @@ def _unpack_action_to_structured(
     user_id: str,
 ) -> StructuredActions:
     actions = StructuredActions()
-    mc_mv = packed_act["mc_mv"]
+    mc_mt = packed_act["mc_mt"]
     mc_wk = packed_act["mc_wk"]
     mc_pt = packed_act["mc_pt"]
     for i, meta in enumerate(obs.entity_meta):
@@ -181,7 +181,7 @@ def _unpack_action_to_structured(
             cid = str(meta["obj"]["id"])
             wk = int(mc_wk[i])
             tg: int | None = int(mc_pt[i]) if (0 <= wk < len(WORK_OPS) and WORK_OPS[wk] in WORK_OP_RANGE and int(mc_pt[i]) >= 0) else None
-            actions.creeps[cid] = CreepAction(move_dir=int(mc_mv[i]), work_op=wk, target_idx=tg)
+            actions.creeps[cid] = CreepAction(move_target=int(mc_mt[i]), work_op=wk, target_idx=tg)
 
     sp_op = packed_act["sp_op"]
     sp_dir = packed_act["sp_dir"]
@@ -265,6 +265,7 @@ def _worker_main(
     cur_packed: dict[str, np.ndarray] = {}
     prev_id_to_idx: dict[str, int] = {}
     terrain = ""
+    path_cache = PathCache("0" * 2500)
     ep_max_rcl = 1
     ep_spawn_creates = 0
     ep_build_sites = 0
@@ -289,6 +290,7 @@ def _worker_main(
         terrain = pipe.terrain
         cur_snap = pipe.last_reset["snapshot"]
         tracker.reset(cur_snap)
+        path_cache.__init__(terrain)
         prev_id_to_idx = {}
         cur_obs = encode_observation(cur_snap, terrain)
         masks = compute_action_masks(cur_snap, terrain, cur_obs)
@@ -329,7 +331,7 @@ def _worker_main(
                 if actions.build_type > 0:
                     ep_build_sites += 1
 
-                intents = decode_actions_to_intents(actions, cur_snap, cur_obs, creep_name_fn=_next_name)
+                intents = decode_actions_to_intents(actions, cur_snap, cur_obs, creep_name_fn=_next_name, path_cache=path_cache)
                 resp = pipe.step(intents, strip_non_physical=True)
                 next_snap = resp["snapshot"]
                 ctrl = next_snap.get("controller") or {}

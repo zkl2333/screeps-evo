@@ -8,7 +8,10 @@ from typing import Any
 
 import numpy as np
 
+from zero.pathfinder import BFS_NORM_STEPS, cached_bfs_grids
 from zero.schema import (
+    BFS_ENTITY_COL_START,
+    BFS_ENTITY_FEATURE_DIM,
     BODY_PART_TO_IDX,
     CREEP_LIFE_TIME,
     ENTITY_KIND_TO_IDX,
@@ -223,6 +226,21 @@ def encode_observation(
     entity_meta: list[dict[str, Any]] = []
 
     items = _build_entity_list(snapshot, user_id)[:n_max]
+    sources_xy = tuple((int(s["x"]), int(s["y"])) for s in snapshot.get("sources", []))
+    ctrl_xy_bfs = (int(ctrl["x"]), int(ctrl["y"])) if isinstance(ctrl, dict) and "x" in ctrl else None
+    spawns_xy = tuple(
+        (int(s["x"]), int(s["y"]))
+        for s in snapshot.get("structures", [])
+        if s.get("type") == "spawn" and s.get("user") == user_id
+    )
+    if not spawns_xy:
+        spawns_xy = tuple(
+            (int(s["x"]), int(s["y"]))
+            for s in snapshot.get("structures", [])
+            if s.get("type") == "spawn"
+        )
+    bfs_grids = cached_bfs_grids(terrain_str, sources_xy, ctrl_xy_bfs, spawns_xy)
+
     for i, item in enumerate(items):
         kind = item["kind"]
         obj = item["obj"]
@@ -289,6 +307,11 @@ def encode_observation(
             alive, active = _count_body(obj.get("body", []))
             vec[off + 3 : off + 3 + NUM_BODY_PARTS] = alive / 50.0
             vec[off + 3 + NUM_BODY_PARTS : off + 3 + 2 * NUM_BODY_PARTS] = active / 50.0
+
+        ex, ey = int(obj.get("x", 0)), int(obj.get("y", 0))
+        ex_c, ey_c = min(max(ex, 0), ROOM_SIZE - 1), min(max(ey, 0), ROOM_SIZE - 1)
+        for gi in range(BFS_ENTITY_FEATURE_DIM):
+            vec[BFS_ENTITY_COL_START + gi] = float(bfs_grids[gi][ey_c, ex_c]) / BFS_NORM_STEPS
 
     # 全局标量特征
     d_g = global_feature_dim()

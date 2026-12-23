@@ -23,7 +23,8 @@ COSMETIC_ROOM_INTENTS: frozenset[str] = NON_PHYSICAL_ROOM_INTENTS
 
 @dataclass
 class CreepAction:
-    move_dir: int = 0
+    move_target: int = 0  # 0=stay（原地不动），1..N=obs 实体表槽位+1
+    raw_move_dir: int = 0  # 仅供老师轨迹打包/审计记录原始方向，不进模型动作空间
     work_op: int = 0
     target_idx: int | None = None
 
@@ -109,29 +110,69 @@ def decode_actions_to_intents(
     snapshot: dict[str, Any],
     obs: EncodedObs,
     creep_name_fn: Any | None = None,
+    path_cache: Any | None = None,
 ) -> dict[str, Any]:
-    """将结构化模型动作解码回 `krebs` 原生房间 `UserIntents`。"""
+    """将结构化模型动作解码回 `krebs` 原生房间 `UserIntents`。
+
+    `move_target` 通过调用方显式传入的 `PathCache`（`zero.pathfinder.PathCache`）翻译为标准
+    `move: {direction}`；`move_target > 0` 时必须显式提供 `path_cache`（不藏隐式全局寻路缓存）。
+    """
+    from zero.pathfinder import obstacle_and_road_sets, resolve_arrive_range
+
     room_name = snapshot.get("room", "")
     intents: dict[str, Any] = {}
+    creep_by_id = {str(c["id"]): c for c in snapshot.get("creeps", [])}
+    tick_now = int(snapshot.get("tick", 0))
+    blocked_xy, road_xy = obstacle_and_road_sets(snapshot) if path_cache is not None else (set(), set())
 
     for cid, ca in actions.creeps.items():
         obj_i: dict[str, Any] = {}
-        if 1 <= ca.move_dir <= 8:
-            obj_i["move"] = {"direction": int(ca.move_dir)}
+        cobj = creep_by_id.get(cid)
+        if ca.move_target == 0:
+            if path_cache is not None:
+                path_cache.forget(cid)
+        elif 1 <= ca.move_target <= len(obs.entity_meta):
+            if path_cache is None:
+                raise ValueError("move_target > 0 requires explicit PathCache instance")
+            tmeta = obs.entity_meta[ca.move_target - 1]
+            tobj = tmeta["obj"]
+            goal_xy = (int(tobj.get("x", 0)), int(tobj.get("y", 0)))
+            goal_id = str(tobj.get("id", ca.move_target))
+            arrive_range = resolve_arrive_range(ca.work_op, tmeta["kind"], str(tobj.get("type", tobj.get("structureType", ""))))
+            if cobj is not None and not cobj.get("spawning", False) and int(cobj.get("fatigue", 0)) == 0:
+                others = {
+                    (int(o["x"]), int(o["y"]))
+                    for oid, o in creep_by_id.items()
+                    if oid != cid and not o.get("spawning", False)
+                }
+                d = path_cache.direction(
+                    cid,
+                    (int(cobj["x"]), int(cobj["y"])),
+                    goal_id,
+                    goal_xy,
+                    arrive_range,
+                    blocked_xy,
+                    others,
+                    tick=tick_now,
+                    road_xy=road_xy,
+                )
+                if 1 <= d <= 8:
+                    obj_i["move"] = {"direction": int(d)}
         if 1 <= ca.work_op < len(WORK_OPS):
             op_name = WORK_OPS[ca.work_op]
             if op_name == "drop":
-                cobj = next((c for c in snapshot.get("creeps", []) if str(c["id"]) == cid), None)
                 amt = int(cobj.get("energy", 0)) if cobj else 0
                 if amt > 0:
                     obj_i["drop"] = {"amount": amt, "resourceType": "energy"}
+            elif op_name == "suicide":
+                if cobj is not None and not cobj.get("spawning", False):
+                    obj_i["suicide"] = {}
             elif op_name == "upgradeController":
                 if ca.target_idx is not None and 0 <= ca.target_idx < len(obs.entity_ids):
                     obj_i["upgradeController"] = {"id": obs.entity_ids[ca.target_idx]}
             elif op_name in ("transfer", "withdraw"):
                 if ca.target_idx is not None and 0 <= ca.target_idx < len(obs.entity_ids):
                     tid = obs.entity_ids[ca.target_idx]
-                    cobj = next((c for c in snapshot.get("creeps", []) if str(c["id"]) == cid), None)
                     tmeta = obs.entity_meta[ca.target_idx]["obj"] if ca.target_idx < len(obs.entity_meta) else {}
                     if cobj is not None:
                         if op_name == "transfer":

@@ -159,8 +159,9 @@ def _run_ppo_update(
     bsz, t_len = data["advantages"].shape
     adv_all = data["advantages"].astype(np.float32)
     adv_std_raw = float(adv_all.std())
-    if actor_enabled and adv_norm and adv_std_raw > 1e-6:
-        adv_all = (adv_all - float(adv_all.mean())) / (adv_std_raw + 1e-8)
+    if actor_enabled and adv_norm:
+        from zero.ppo_buffer import normalize_advantages
+        adv_all = normalize_advantages(adv_all, float(getattr(cfg, "adv_std_floor", 0.2)))
 
     pg_l, vf_l, ent_l, kl_l, akl_l, cf_l = [], [], [], [], [], []
     epochs = cfg.update_epochs if actor_enabled else max(2, cfg.update_epochs)

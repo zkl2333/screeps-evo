@@ -54,10 +54,12 @@ def test_d4_real_chunk_alignment_and_mask_consistency():
         # 2. 实体特征 x/49, y/49 列精确对齐（sym=0 保留 npz fp16 打包精度，容差 1e-3）。
         assert np.allclose(aug["entities"][t_idx, s_idx, 28], nx / float(ROOM_SIZE - 1), atol=1e-3)
         assert np.allclose(aug["entities"][t_idx, s_idx, 29], ny / float(ROOM_SIZE - 1), atol=1e-3)
-        # 3. 移动方向目标在变换后掩码内仍为 True。
-        mv_t = aug["mc_mv_tgt"]
-        mv_v = mv_t >= 0
-        assert np.all(aug["mc_mv_mask"][mv_v, mv_t[mv_v]])
+        # 3. 目标级移动指针与掩码在 D4 下严格不变且合法。
+        assert np.array_equal(aug["mc_mt_tgt"], raw["mc_mt_tgt"])
+        assert np.array_equal(aug["mc_mt_mask"], raw["mc_mt_mask"])
+        mt_t = aug["mc_mt_tgt"]
+        mt_v = mt_t >= 0
+        assert np.all(aug["mc_mt_mask"][mt_v, mt_t[mt_v]])
         # 4. 孵化方向目标在变换后掩码内仍为 True。
         sd_t = aug["ms_dir_tgt"]
         sd_v = sd_t >= 0

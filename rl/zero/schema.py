@@ -125,7 +125,7 @@ OFFSET_TO_DIR: dict[tuple[int, int], int] = {off: d for d, off in enumerate(DIR_
 NUM_MOVE_DIRS: int = 9  # 0..8
 NUM_SPAWN_DIRS: int = 8  # 1..8 mapped to indices 0..7
 
-# creep 工作/交互动作枚举（12 选 1）。
+# creep 工作/交互动作枚举（尾部追加 dismantle/suicide，保持历史 0..11 下标与旧打包位掩码完全兼容）。
 WORK_OPS: tuple[str, ...] = (
     "noop",
     "harvest",
@@ -139,9 +139,11 @@ WORK_OPS: tuple[str, ...] = (
     "attack",
     "rangedAttack",
     "heal",
+    "dismantle",
+    "suicide",
 )
 WORK_OP_TO_IDX: dict[str, int] = {name: idx for idx, name in enumerate(WORK_OPS)}
-NUM_WORK_OPS: int = len(WORK_OPS)  # 12
+NUM_WORK_OPS: int = len(WORK_OPS)  # 14
 
 # 各工作动作要求的切比雪夫距离上限。
 WORK_OP_RANGE: dict[str, int] = {
@@ -150,6 +152,7 @@ WORK_OP_RANGE: dict[str, int] = {
     "withdraw": 1,
     "transfer": 1,
     "attack": 1,
+    "dismantle": 1,
     "build": 3,
     "upgradeController": 3,
     "repair": 3,
@@ -268,6 +271,10 @@ def structure_has_construction_cost(structure_type: str) -> bool:
     return structure_type in STRUCTURE_TO_IDX
 
 
+BFS_ENTITY_FEATURE_DIM: int = 3
+BFS_ENTITY_COL_START: int = NUM_ENTITY_KINDS + NUM_STRUCTURES + 3 + 2 + 4 + 3 + 3 + 2 * NUM_BODY_PARTS
+
+
 def entity_feature_dim() -> int:
     """固定实体特征宽度 D_e：
     - 实体大类 one-hot（9）
@@ -279,9 +286,10 @@ def entity_feature_dim() -> int:
     - TTL 归一化、fatigue（疲劳值）归一化、孵化中标记（3）
     - 8 种身体部位存活数 / 50（8）
     - 8 种身体部位未受损有效数 / 50（8）
-    合计 = 56。
+    - 静态地形 8 连通 BFS 真实步数距离 / 50：最近能量源、控制器、母巢（3）
+    合计 = 59（历史 .npz 前 56 维保持不变，末 3 维由统一地形函数现算）。
     """
-    return NUM_ENTITY_KINDS + NUM_STRUCTURES + 3 + 2 + 4 + 3 + 3 + 2 * NUM_BODY_PARTS
+    return BFS_ENTITY_COL_START + BFS_ENTITY_FEATURE_DIM
 
 
 def global_feature_dim() -> int:

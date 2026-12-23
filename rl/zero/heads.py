@@ -18,7 +18,6 @@ from zero.schema import (
     BODYPART_COST,
     MAX_CREEP_SIZE,
     NUM_BUILD_TYPES,
-    NUM_MOVE_DIRS,
     NUM_SPAWN_DIRS,
     NUM_SPAWN_OPS,
     NUM_STRUCTURES,
@@ -311,7 +310,8 @@ class ZeroActionHeads(nn.Module):
             nn.LayerNorm(ent_dim),
             nn.SiLU(),
         )
-        self.creep_move = nn.Linear(ent_dim, NUM_MOVE_DIRS)
+        self.creep_move_noop = nn.Linear(ent_dim, 1)
+        self.creep_move_ptr = ConditionalPointerHead(ent_dim, ptr_dim, num_ops=0, proj_dim=ptr_dim)
         self.creep_work = nn.Linear(ent_dim, NUM_WORK_OPS)
         self.creep_ptr = ConditionalPointerHead(ent_dim, ptr_dim, num_ops=NUM_WORK_OPS, op_emb_dim=24, proj_dim=ptr_dim)
 
@@ -339,6 +339,12 @@ class ZeroActionHeads(nn.Module):
 
     def encode_keys(self, e_out: torch.Tensor) -> torch.Tensor:
         return self.key_proj(e_out)
+
+    def move_target_logits(self, h_creep: torch.Tensor, keys: torch.Tensor) -> torch.Tensor:
+        """目标级移动头 logits：下标 0 为 stay(原地不动)，1..N 为实体表槽位 0..N-1（返回宽度 N+1）。"""
+        noop = self.creep_move_noop(h_creep)
+        ptr = self.creep_move_ptr(h_creep, keys)
+        return torch.cat([noop, ptr], dim=-1)
 
     def link_logits(self, h_struct: torch.Tensor, keys: torch.Tensor) -> torch.Tensor:
         """返回 Link 动作 logits (..., 1 + N)，下标 0 为不传能。"""

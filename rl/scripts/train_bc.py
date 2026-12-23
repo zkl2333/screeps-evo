@@ -15,10 +15,11 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from bridge.paths import repo_root
+from bridge.paths import packed_traces_dir, repo_root
 from zero.dataset import (
     SequenceChunkDataset,
     StatefulStreamBatcher,
+    apply_rcl2_curriculum,
     ThreadPrefetchLoader,
     load_shards_from_dir,
 )
@@ -50,11 +51,14 @@ def _load_val_seeds(baseline_path: Path) -> list[int]:
     return seeds
 
 
-def _val_score_key(summary: dict[str, Any]) -> tuple[int, float, float]:
+def _val_score_key(summary: dict[str, Any]) -> tuple[int, int, int, int, float, float]:
     passed = int(summary["steadyPassed"])
+    g1 = int(summary.get("gate1Rcl2Count", 0))
+    rcl2 = int(summary.get("reachedRcl2", 0))
+    rcl3 = int(summary.get("reachedRcl3", 0))
     med = float(summary["tRcl3Median"]) if summary["tRcl3Median"] is not None else 1e9
     mean_e = float(summary.get("meanEndCumEnergy", 0.0))
-    return (passed, -med, mean_e)
+    return (passed, g1, rcl2, rcl3, mean_e, -med)
 
 
 def _set_seed(seed: int) -> None:
@@ -66,6 +70,11 @@ def _set_seed(seed: int) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="在 Apple M4 MPS 上训练 M1 行为克隆模型。")
     parser.add_argument("--data-dir", default="data/traces/packed")
+    parser.add_argument("--rcl2-curriculum", action="store_true", help="仅截取 tick 0 到 RCL2 达标后 post-ticks 的课程切片训练。")
+    parser.add_argument("--rcl2-post-ticks", type=int, default=300)
+    parser.add_argument("--early-stop-gate1", action="store_true", help="val 上 RCL2>=200cumE 地图数达到 gate1-min-pass 时提前结束 BC。")
+    parser.add_argument("--gate1-min-pass", type=int, default=6)
+    parser.add_argument("--gate1-min-cume", type=float, default=200.0)
     parser.add_argument("--baseline", default="data/benchmarks/rcl3_teacher_baseline.json")
     parser.add_argument("--run-dir", default="data/runs/m1_bc")
     parser.add_argument("--best-out", default="checkpoints/m1_bc_best.pt")
@@ -83,7 +92,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--resume", default="", help="可选：从已有权重热启动继续微调。")
     parser.add_argument("--oversample-build", type=int, default=4)
-    parser.add_argument("--oversample-spawn", type=int, default=0)
+    parser.add_argument("--oversample-spawn", type=int, default=4)
     parser.add_argument("--oversample-remove", type=int, default=6)
     parser.add_argument("--oversample-start", type=int, default=12)
     parser.add_argument("--spawn-boost", type=float, default=3.0)
@@ -91,7 +100,7 @@ def main() -> None:
     parser.add_argument("--remove-boost", type=float, default=4.0)
     parser.add_argument("--move-active-boost", type=float, default=1.0)
     parser.add_argument("--work-active-boost", type=float, default=1.0)
-    parser.add_argument("--move-dir-weight", type=float, default=2.0)
+    parser.add_argument("--move-target-weight", type=float, default=2.0)
     parser.add_argument("--work-op-weight", type=float, default=1.5)
     parser.add_argument("--spawn-body-weight", type=float, default=3.0)
     parser.add_argument("--augment-d4", action="store_true", help="启用 D4 八对称空间增强（将房间几何多样性放大 8 倍）。")
@@ -116,10 +125,18 @@ def main() -> None:
     use_amp = (device.type == "mps") and (not args.no_amp)
     print(f"Device: {device} (mps_available={torch.backends.mps.is_available()}, amp_bf16={use_amp})", file=sys.stderr)
     t_load = time.perf_counter()
-    shards = load_shards_from_dir(root / args.data_dir, max_seed_exclusive=500)
+    data_dir = Path(args.data_dir)
+    if not data_dir.is_absolute():
+        data_dir = root / data_dir
+    if not list(data_dir.glob("seed_*.npz")):
+        data_dir = packed_traces_dir()
+    shards = load_shards_from_dir(data_dir, max_seed_exclusive=500)
     if not shards:
         raise SystemExit(f"未在 {root / args.data_dir} 找到训练分片，请先运行 scripts/record_dataset.py")
     val_seeds = _load_val_seeds(root / args.baseline)
+    if args.rcl2_curriculum:
+        apply_rcl2_curriculum(shards, post_ticks=args.rcl2_post_ticks)
+        print(f"RCL 1->2 curriculum enabled: median end_tick={sorted(s.end_tick for s in shards)[len(shards)//2]} min={min(s.end_tick for s in shards)} max={max(s.end_tick for s in shards)}", file=sys.stderr)
 
     stream_batcher: StatefulStreamBatcher | None = None
     loader: DataLoader[dict[str, torch.Tensor]] | None = None
@@ -173,7 +190,7 @@ def main() -> None:
     print(f"Model params: {n_params:,} (~{n_params * 2 / 1e6:.2f} MB fp16)", file=sys.stderr)
 
     weights = BCLossWeights(
-        move_dir=args.move_dir_weight,
+        move_target=args.move_target_weight,
         move_active_boost=args.move_active_boost,
         work_op=args.work_op_weight,
         work_active_boost=args.work_active_boost,
@@ -195,7 +212,7 @@ def main() -> None:
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
     history: list[dict[str, Any]] = []
-    best_key = (-1, -1e9, -1e9)
+    best_key = (-1, -1, -1, -1, -1e9, -1e9)
     best_ckpt_path = run_dir / "best_train.pt"
     best_meta: dict[str, Any] = {}
     global_step = 0
@@ -259,7 +276,7 @@ def main() -> None:
         print(
             f"[ep {epoch:02d}/{args.epochs}] steps={ep_steps} lr={cur_lr:.2e} "
             f"wall={ep_wall:.1f}s ({ep_steps * args.batch_size * args.seq_len / max(0.1, ep_wall):.0f} frames/s) "
-            f"loss={avg_metrics.get('total')} mv={avg_metrics.get('move_dir')} wk={avg_metrics.get('work_op')} "
+            f"loss={avg_metrics.get('total')} mv={avg_metrics.get('move_target')} wk={avg_metrics.get('work_op')} "
             f"sp={avg_metrics.get('spawn_op')} bd={avg_metrics.get('spawn_body')} "
             f"bt={avg_metrics.get('build_type')} bxy={avg_metrics.get('build_xy')} "
             f"skipped={skip_totals}",
@@ -300,11 +317,16 @@ def main() -> None:
             tot_sr = sum(r["actionCounts"]["spawnRecycle"] for r in val_rows)
             tot_bd = sum(r["actionCounts"]["buildSite"] for r in val_rows)
             max_rcl = max(int(r.get("maxRcl", 1)) for r in val_rows)
+            g1_n = sum(
+                1 for r in val_rows
+                if int(r.get("maxRcl", 1)) >= 2 and float(r.get("endCumulativeEnergy", 0)) >= args.gate1_min_cume
+            )
+            val_sum["gate1Rcl2Count"] = g1_n
+            compact = [(r["seed"], r["maxRcl"], r.get("tRcl2"), r.get("endCumulativeEnergy"), r.get("creepsEverAdjacentToSource")) for r in val_rows]
             print(
-                f"  -> [val @{epoch:02d}] pass={val_sum['steadyPassed']}/{val_sum['count']} "
+                f"  -> [val @{epoch:02d}] pass={val_sum['steadyPassed']}/{val_sum['count']} gate1={g1_n}/8 "
                 f"maxRcl={max_rcl} medT={val_sum['tRcl3Median']} meanEndE={val_sum['meanEndCumEnergy']} "
-                f"spC={tot_sc} spRec={tot_sr} bd={tot_bd} "
-                f"firstSpE={first_ens[:4]} meanSpE={[round(x) for x in spawn_ens[:4]]} eval={ev_wall}s",
+                f"spC={tot_sc} spRec={tot_sr} bd={tot_bd} compact(s,rcl,t2,cumE,adj)={compact} eval={ev_wall}s",
                 file=sys.stderr,
             )
             rec["valSummary"] = val_sum
@@ -329,6 +351,11 @@ def main() -> None:
                 save_training_checkpoint(model, str(best_ckpt_path), meta=best_meta)
                 size_b = export_fp16_checkpoint(model, str(best_out), meta=best_meta)
                 print(f"  *** New best val checkpoint! Saved {best_out} ({size_b / 1e6:.2f} MB fp16)", file=sys.stderr)
+            if args.early_stop_gate1 and g1_n >= args.gate1_min_pass:
+                print(f"GATE1_PASSED early stop at epoch={epoch}: gate1={g1_n}/8 >= {args.gate1_min_pass}", file=sys.stderr)
+                history.append(rec)
+                (run_dir / "history.json").write_text(json.dumps(history, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                break
 
         history.append(rec)
         (run_dir / "history.json").write_text(json.dumps(history, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

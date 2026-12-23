@@ -15,7 +15,7 @@ from zero.schema import CONTROLLER_STRUCTURES, ROOM_SIZE, SPAWN_OP_TO_IDX
 
 # 固定 10 个动作头与总损失的 1D 张量槽位顺序（每步仅做 1 次 .detach().cpu() 批量读回）。
 LOSS_NAMES: tuple[str, ...] = (
-    "move_dir",
+    "move_target",
     "work_op",
     "creep_target",
     "spawn_op",
@@ -41,7 +41,7 @@ _MAX_LINKS = CONTROLLER_STRUCTURES["link"][8]    # 6
 class BCLossWeights:
     """各动作头损失权重（重点强化导航与条件子头，对触发头保持温和权重防早产）。"""
 
-    move_dir: float = 2.0
+    move_target: float = 2.0
     move_active_boost: float = 1.0       # 针对非 stay 移动动作（1..8）的温和加权，抑制不确定时塌缩成 stay
     work_op: float = 1.5
     work_active_boost: float = 1.0       # 针对非 noop 工作动作的温和加权
@@ -180,21 +180,21 @@ def compute_bc_loss(
     keys_flat = model.heads.encode_keys(e_flat_f)
 
     # --- 1. creep 分支（全槽位密集计算，零 nonzero 同步） ---
-    mc_mv_tgt = batch["mc_mv_tgt"].to(device=device, dtype=torch.long).reshape(bt, n_slots)
+    mc_mt_tgt = batch["mc_mt_tgt"].to(device=device, dtype=torch.long).reshape(bt, n_slots)
     mc_wk_tgt = batch["mc_wk_tgt"].to(device=device, dtype=torch.long).reshape(bt, n_slots)
     mc_pt_tgt = batch["mc_pt_tgt"].to(device=device, dtype=torch.long).reshape(bt, n_slots)
     mc_base_v = step_ent_v & my_creep_m.reshape(bt, n_slots)
-    mc_mv_v = mc_base_v & (mc_mv_tgt >= 0)
+    mc_mt_v = mc_base_v & (mc_mt_tgt >= 0)
     mc_wk_v = mc_base_v & (mc_wk_tgt >= 0)
     mc_pt_v = mc_base_v & (mc_pt_tgt >= 0) & (mc_wk_tgt >= 0)
 
     room_exp = room_h_flat.unsqueeze(1).expand(bt, n_slots, -1)
     hc_all = model.heads.creep_fuse(torch.cat([e_flat_f, room_exp, creep_h_flat], dim=-1))
-    mv_m = batch["mc_mv_mask"].to(device=device, dtype=torch.bool).reshape(bt, n_slots, -1)
+    mt_m = batch["mc_mt_mask"].to(device=device, dtype=torch.bool).reshape(bt, n_slots, -1)
     wk_m = batch["mc_wk_mask"].to(device=device, dtype=torch.bool).reshape(bt, n_slots, -1)
     l_mv, sk_mv = _weighted_masked_ce(
-        model.heads.creep_move(hc_all), mv_m, mc_mv_tgt, valid=mc_mv_v,
-        pos_cond=(mc_mv_tgt > 0), pos_weight=w.move_active_boost,
+        model.heads.move_target_logits(hc_all, keys_flat), mt_m, mc_mt_tgt, valid=mc_mt_v,
+        pos_cond=(mc_mt_tgt > 0), pos_weight=w.move_active_boost,
     )
     l_wk, sk_wk = _weighted_masked_ce(
         model.heads.creep_work(hc_all), wk_m, mc_wk_tgt, valid=mc_wk_v,
@@ -292,7 +292,7 @@ def compute_bc_loss(
     )
 
     total = (
-        w.move_dir * l_mv
+        w.move_target * l_mv
         + w.work_op * l_wk
         + w.creep_target * l_cp
         + w.spawn_op * l_sop

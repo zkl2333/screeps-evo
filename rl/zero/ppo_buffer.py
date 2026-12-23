@@ -41,6 +41,13 @@ def compute_gae(
     return adv, adv + values
 
 
+def normalize_advantages(adv: np.ndarray, std_floor: float = 0.2) -> np.ndarray:
+    """去均值后除以 max(std, std_floor)，避免把近零残差噪声放大为单位方差假优势。"""
+    a = adv.astype(np.float32)
+    std = float(a.std())
+    return (a - float(a.mean())) / max(std, float(std_floor))
+
+
 class RolloutBuffer:
     """存储 (T, B, ...) 在线采样轨迹与隐状态起点，供 TBPTT 严格等值重算。"""
 
@@ -71,7 +78,7 @@ class RolloutBuffer:
     ) -> None:
         keep_keys = (
             "spatial", "entities", "entity_mask", "entity_xy", "globals", "prev_slot",
-            "my_creep_mask", "mc_mv_mask", "mc_wk_mask", "sp_idx", "sp_valid",
+            "my_creep_mask", "mc_mt_mask", "mc_wk_mask", "sp_idx", "sp_valid",
             "sp_op_mask", "sp_dir_mask", "spawn_energy", "tw_idx", "tw_valid",
             "tw_op_mask", "lk_idx", "lk_valid", "lk_mask", "btype_mask", "rm_mask",
         )
@@ -121,13 +128,15 @@ class PPOConfig:
     vf_coef: float = 0.5
     vf_clip_eps: float = 0.0
     ent_coef: float = 0.01
-    kl_bc_coef: float = 0.05
-    max_grad_norm: float = 0.5
+    kl_bc_coef: float = 0.01
+    max_grad_norm: float = 1.0
     gamma: float = 0.999
     gae_lambda: float = 0.95
     chunk_len: int = 32
-    update_epochs: int = 2
+    update_epochs: int = 4
     target_kl: float = 0.05
+    detach_critic_trunk: bool = True
+    adv_std_floor: float = 0.3
 
 
 @dataclass

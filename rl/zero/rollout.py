@@ -12,6 +12,7 @@ import torch
 from bridge.codec import decode_actions_to_intents
 from bridge.env import ZeroSimPipe
 from zero.mask import compute_action_masks
+from zero.pathfinder import PathCache
 from zero.model import ScreepsZeroNet
 from zero.obs import encode_observation
 from zero.schema import (
@@ -115,8 +116,14 @@ def evaluate_single_seed(
 
     with ZeroSimPipe(seed=seed, max_ticks=max_ticks, post_rcl3_ticks=post_rcl3_ticks) as pipe:
         terrain = pipe.terrain
+        path_cache = PathCache(terrain)
+        source_e_spent = 0
+        harvested_creep_e = 0
+        pos_changes = 0
+        adjacent_creep_ids: set[str] = set()
         room_name = pipe.room
         snap = pipe.last_reset["snapshot"]
+        prev_src_e = sum(int(s.get("energy", 0)) for s in snap.get("sources", []))
         sources_cnt = int(pipe.last_reset.get("sources", len(snap.get("sources", []))))
         done = False
 
@@ -157,9 +164,30 @@ def evaluate_single_seed(
                 if ta.tower_op > 0:
                     action_counts["towerAct"] += 1
 
-            intents = decode_actions_to_intents(actions, snap, obs, creep_name_fn=_next_creep_name)
+            for c in snap.get("creeps", []):
+                if c.get("user") == snap.get("userId"):
+                    cid0 = str(c["id"])
+                    cx0, cy0 = int(c["x"]), int(c["y"])
+                    for s0 in snap.get("sources", []):
+                        if max(abs(cx0 - int(s0["x"])), abs(cy0 - int(s0["y"]))) <= 1:
+                            adjacent_creep_ids.add(cid0)
+            prev_cpos = {str(c["id"]): (int(c["x"]), int(c["y"]), int(c.get("energy", 0))) for c in snap.get("creeps", [])}
+            intents = decode_actions_to_intents(actions, snap, obs, creep_name_fn=_next_creep_name, path_cache=path_cache)
             resp = pipe.step(intents, strip_non_physical=True)
             snap = resp["snapshot"]
+            new_src_e = sum(int(s.get("energy", 0)) for s in snap.get("sources", []))
+            if new_src_e < prev_src_e:
+                source_e_spent += prev_src_e - new_src_e
+            prev_src_e = new_src_e
+            for c in snap.get("creeps", []):
+                cid0 = str(c["id"])
+                if cid0 in prev_cpos:
+                    px, py, pe = prev_cpos[cid0]
+                    if (int(c["x"]), int(c["y"])) != (px, py):
+                        pos_changes += 1
+                    de = int(c.get("energy", 0)) - pe
+                    if de > 0:
+                        harvested_creep_e += de
             done = bool(resp["done"])
             passed = bool(resp["passed"])
             if resp.get("tRcl3") is not None and t_rcl3 is None:
@@ -199,6 +227,12 @@ def evaluate_single_seed(
         "endCtrlLevel": end_lvl,
         "endCtrlProgress": end_prog,
         "endCumulativeEnergy": end_cum,
+        "cumE": end_cum,
+        "sourceEnergySpent": source_e_spent,
+        "harvestedCreepEnergy": harvested_creep_e,
+        "posChanges": pos_changes,
+        "creepsEverAdjacentToSource": len(adjacent_creep_ids),
+        "pathStats": dict(path_cache.stats),
         "aliveWorkPartsEnd": int(end_snap.get("aliveWorkParts", 0)),
         "actionCounts": action_counts,
         "firstSpawnEnergy": first_spawn_energy,
@@ -286,6 +320,7 @@ def summarize_eval(rows: list[dict[str, Any]]) -> dict[str, Any]:
     times = [int(r["tRcl3"]) for r in passed if r.get("tRcl3") is not None]
     return {
         "count": total,
+        "reachedRcl2": sum(1 for r in rows if int(r.get("maxRcl", 1)) >= 2),
         "reachedRcl3": sum(1 for r in rows if r.get("tRcl3") is not None),
         "steadyPassed": len(passed),
         "passRate": round(len(passed) / total, 4) if total else 0.0,

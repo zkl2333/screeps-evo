@@ -313,14 +313,14 @@ def test_anti_reward_hacking_loops_and_positive_chain():
 
 
 def test_bc_anchor_kl_zero_and_finite_grads():
-    """反例 3：从 m1_bc_best.pt 热启动时，KL(pi_theta || pi_BC) == 0 (< 1e-6) 且全参数梯度有限。"""
-    ckpt_path = repo_root() / "checkpoints" / "m1_bc_best.pt"
-    if not ckpt_path.exists():
-        pytest.skip("缺少 checkpoints/m1_bc_best.pt")
+    """反例 3：同权初始化 BC anchor 与策略时，KL(pi_theta || pi_BC) == 0 (< 1e-6) 且全参数梯度有限。"""
+    from zero.model import ScreepsZeroNet
 
     device = torch.device("cpu")
-    policy, _ = load_model_from_checkpoint(str(ckpt_path), device)
-    bc_anchor, _ = load_model_from_checkpoint(str(ckpt_path), device)
+    torch.manual_seed(123)
+    policy = ScreepsZeroNet(dropout=0.0).to(device)
+    bc_anchor = ScreepsZeroNet(dropout=0.0).to(device)
+    bc_anchor.load_state_dict(policy.state_dict(), strict=True)
     ac = ZeroActorCritic(policy=policy)
     ac.disable_dropout()
     ac.eval()
@@ -330,13 +330,12 @@ def test_bc_anchor_kl_zero_and_finite_grads():
 
     temps = HeadTemps()
     obs_np = _make_synthetic_obs_batch(bsz=2, seed=21)
-    # 制造大量单候选强制掩码、无塔、无 Link、母巢孵化中状态
     obs_np["tw_valid"][1] = False
     obs_np["lk_valid"][:] = False
     obs_np["sp_op_mask"][1, 0, :] = False
     obs_np["sp_op_mask"][1, 0, 0] = True
-    obs_np["mc_mv_mask"][0, :, :] = False
-    obs_np["mc_mv_mask"][0, :, 0] = True
+    obs_np["mc_mt_mask"][0, :, :] = False
+    obs_np["mc_mt_mask"][0, :, 0] = True
 
     buf = RolloutBuffer(rollout_len=2, num_envs=2)
     rh, ch = ac.init_hidden(2, N_MAX_ENTITIES, device)

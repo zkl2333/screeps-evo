@@ -42,9 +42,10 @@ from zero.schema import (
 @dataclass
 class ActionMasks:
     # 每个己方活跃 creep（按 creep 对象 ID 索引）
-    creep_move: dict[str, np.ndarray]          # (9,) bool
-    creep_work: dict[str, np.ndarray]          # (12,) bool
-    creep_target: dict[str, np.ndarray]        # (12, N) bool
+    creep_move: dict[str, np.ndarray]          # (9,) bool（原生方向掩码，供老师意图审计/打包）
+    creep_move_target: dict[str, np.ndarray]   # (1 + N,) bool（0=stay，1..N=实体槽位+1）
+    creep_work: dict[str, np.ndarray]          # (14,) bool
+    creep_target: dict[str, np.ndarray]        # (14, N) bool
 
     # 每个己方母巢（按母巢对象 ID 索引）
     spawn_op: dict[str, np.ndarray]            # (4,) bool
@@ -165,6 +166,7 @@ def compute_action_masks(
 
     # --- 1. Creeps ---
     creep_move: dict[str, np.ndarray] = {}
+    creep_move_target: dict[str, np.ndarray] = {}
     creep_work: dict[str, np.ndarray] = {}
     creep_target: dict[str, np.ndarray] = {}
 
@@ -177,12 +179,17 @@ def compute_action_masks(
         wk = np.zeros((NUM_WORK_OPS,), dtype=bool)
         wk[0] = True
         tg = np.zeros((NUM_WORK_OPS, n_slots), dtype=bool)
+        mt = np.zeros((1 + n_slots,), dtype=bool)
+        mt[0] = True
 
         if c.get("spawning", False):
             creep_move[cid] = mv
+            creep_move_target[cid] = mt
             creep_work[cid] = wk
             creep_target[cid] = tg
             continue
+
+        own_slot = obs.entity_id_to_idx.get(cid)
 
         cx, cy = int(c["x"]), int(c["y"])
         fatigue = int(c.get("fatigue", 0))
@@ -198,6 +205,10 @@ def compute_action_masks(
         has_heal = parts.get("heal", 0) > 0
 
         if fatigue <= 0 and has_move:
+            if own_slot is not None:
+                mt[1:] = obs.entity_mask
+                mt[0] = True
+                mt[1 + own_slot] = False
             for d in range(1, NUM_MOVE_DIRS):
                 dx, dy = DIR_OFFSETS[d]
                 if not _tile_blocked_for_creep(cx + dx, cy + dy, terrain, structs_at, user_id):
@@ -265,6 +276,10 @@ def compute_action_masks(
                         if obj.get("user") in (None, user_id) or obj.get("type") in ("road", "container", "constructedWall"):
                             tg[WORK_OP_TO_IDX["repair"], i] = True
 
+            if dist <= WORK_OP_RANGE["dismantle"] and has_work and kind == "structure":
+                if int(obj.get("hits", 0)) > 0 and obj.get("type") != "road":
+                    tg[WORK_OP_TO_IDX["dismantle"], i] = True
+
             if dist <= WORK_OP_RANGE["attack"] and has_attack:
                 if kind in ("creep", "structure") and obj.get("user") != user_id and obj.get("type") != "controller":
                     if kind == "creep" or int(obj.get("hits", 0)) > 0:
@@ -284,12 +299,15 @@ def compute_action_masks(
         if has_heal and int(c.get("hits", 0)) < int(c.get("hitsMax", 0)) and cid in obs.entity_id_to_idx:
             tg[WORK_OP_TO_IDX["heal"], obs.entity_id_to_idx[cid]] = True
 
+        wk[WORK_OP_TO_IDX["suicide"]] = True
+
         for op_name in WORK_OP_RANGE:
             op_idx = WORK_OP_TO_IDX[op_name]
             if tg[op_idx].any():
                 wk[op_idx] = True
 
         creep_move[cid] = mv
+        creep_move_target[cid] = mt
         creep_work[cid] = wk
         creep_target[cid] = tg
 
@@ -399,6 +417,7 @@ def compute_action_masks(
 
     return ActionMasks(
         creep_move=creep_move,
+        creep_move_target=creep_move_target,
         creep_work=creep_work,
         creep_target=creep_target,
         spawn_op=spawn_op,

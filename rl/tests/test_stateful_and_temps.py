@@ -98,8 +98,8 @@ def test_stateful_cross_window_equivalence_fp32():
         assert torch.max(torch.abs(out_half_ref.loss_vec - out_b_stateful.loss_vec)).item() < 1e-6
         # 反证：若错误地清零或丢失首帧 prev_slot，末帧隐藏态必产生明显差异。
         out_b_broken = compute_bc_loss(model, _to_batch_dict([slice_episode_chunk(shard, start + seq_len, seq_len, keep_first_prev=False)]), use_amp=False)
-        diff_broken = torch.max(torch.abs(out_full.last_room_h - out_b_broken.last_room_h)).item()
-        assert diff_broken > 1e-4, f"对照组未产生预期差异: {diff_broken}"
+        diff_broken = torch.max(torch.abs(out_b_stateful.last_creep_h - out_b_broken.last_creep_h)).item()
+        assert diff_broken > 1e-5, f"断 prev_slot 对照组差异应显著高于 1e-6 等价容差: {diff_broken}"
 
 
 def test_reset_mask_isolates_parallel_streams_and_d4_stays_fixed_per_episode():

@@ -158,7 +158,7 @@ class PolicyState:
 
 
 class ScreepsZeroNet(nn.Module):
-    """端到端全裸原生 API 策略网络（不含任何寻路缓存或老师 Memory 特征）。"""
+    """端到端原生 API 策略网络：输出目标级移动指针、工作指针与建筑控制头（寻路缓存显式外置，不含老师 Memory 特征）。"""
 
     def __init__(
         self,
@@ -243,7 +243,7 @@ class ScreepsZeroNet(nn.Module):
         local_feat = f_map[b_idx, :, ys, xs]  # (B, N, C_map)
 
         ent_in = self.ent_proj(torch.cat([entities, local_feat], dim=-1))
-        # 构造纯几何相对位置特征 (dx, dy, 切比雪夫距, 距离<=1, 距离<=3)，零寻路提示。
+        # 构造纯几何相对位置特征 (dx, dy, 切比雪夫距, 距离<=1, 距离<=3)。
         xf = xs.to(dtype=entities.dtype)
         yf = ys.to(dtype=entities.dtype)
         dx = xf.unsqueeze(1) - xf.unsqueeze(2)  # (B, N, N)：target - source
@@ -376,13 +376,13 @@ class ScreepsZeroNet(nn.Module):
         t_body = float(body_temperature)
         t_build_xy = float(build_xy_temperature)
 
-        # 1. 每个己方活跃 creep
-        for cid, mv_np in masks.creep_move.items():
+        # 1. 每个己方活跃 creep（目标级移动指针 + 工作动作指针）
+        for cid, mt_np in masks.creep_move_target.items():
             idx = obs.entity_id_to_idx.get(cid)
             if idx is None:
                 continue
             hc = self.heads.creep_fuse(torch.cat([e0[idx], rh0, new_creep_h[0, idx]], dim=-1))
-            mv = sample_from_logits(self.heads.creep_move(hc), numpy_mask_to_torch(mv_np, device), temperature)
+            mt = sample_from_logits(self.heads.move_target_logits(hc, keys), numpy_mask_to_torch(mt_np, device), temperature)
             wk = sample_from_logits(self.heads.creep_work(hc), numpy_mask_to_torch(masks.creep_work[cid], device), temperature)
             tg_idx: int | None = None
             if work_op_needs_target(wk):
@@ -393,7 +393,7 @@ class ScreepsZeroNet(nn.Module):
                     tg_idx = sample_from_logits(ptr_logits, tg_mask, temperature)
                 else:
                     wk = 0
-            actions.creeps[cid] = CreepAction(move_dir=mv, work_op=wk, target_idx=tg_idx)
+            actions.creeps[cid] = CreepAction(move_target=mt, work_op=wk, target_idx=tg_idx)
 
         # 2. 每座己方母巢（触发温度与身体/方向/指针条件温度解耦，防残废体与误回收目标偏移）
         for sid, sop_np in masks.spawn_op.items():

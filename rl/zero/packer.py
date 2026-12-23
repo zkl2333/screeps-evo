@@ -228,7 +228,7 @@ def pack_trace_to_npz(trace_path: str | Path, out_path: str | Path) -> dict[str,
                 if slot is None:
                     continue
                 ca = act.creeps.get(cid)
-                mv_t = int(ca.move_dir) if ca is not None else 0
+                mv_t = int(ca.raw_move_dir) if ca is not None else 0
                 if not (0 <= mv_t < NUM_MOVE_DIRS and bool(mv_m[mv_t])):
                     mv_t = -1
                     bump_skip("creep_move")

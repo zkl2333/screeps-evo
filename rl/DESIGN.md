@@ -10,8 +10,10 @@
 
 1. **唯一游戏目标（Speedrun 竞速）**：在相同地图种子下，用最少 `tick` 将首房控制器升至目标等级（第一关为 **`1x1` 单房 RCL 3**，第二关扩展至 **`3x3` 九宫格 RCL 5**），并通过冲线后的「不断粮稳态校验」。
 2. **唯一老师（现役 `screeps-bot`）**：不编写任何人工规则新老师或简化脚本老师；第一阶段模仿学习（行为克隆，Behavior Cloning）的全部示范数据均由现役 `screeps-bot`（`dist/main.js`）在本地 `krebs` 引擎中原封不动实跑生成。
-3. **全裸原生 API（零拐杖）**：
-   - **零寻路算法**：不调 `PathFinder`、不喂最短路方向提示，每个己方 `creep` 每 `tick` 直接输出 8 方向裸移动（或原地不动）；
+3. **全官方原生 API 合法可用、按发育阶段分批解锁（零手写角色脚本）**：
+   - **开放原生 `PathFinder` 寻路执行层 + 目标级移动决策**：废除早期「禁用寻路、死守 8 方向 `move`」的人为限制。Screeps 官方原生 API 在单房内全部合法可用（不含任何人工手写矿工/升级工角色脚本），按 RCL 发育阶段逐步解锁动作头，避免给当前发育阶段塞无用空头浪费算力；
+   - **AI 选目标，原生寻路小盒走位**：神经网络为每只 `creep` 输出目标移动指针 `move_target`（`0=stay`，`1..N` 指向实体表中的源/控制器/母巢/扩展/容器/工地/掉落物等实体）并同时决定 `work_op` 与工作目标指针；独立执行模块（`zero/pathfinder.py`，纯函数 A* 核 + 显式 `PathCache`）按官方通行代价（道路 1、平地 2、沼泽 10、天然墙与 `OBSTACLE_STRUCTURES` 禁行、其他 `creep` 软避让）计算下一步并翻译为标准原生 `UserIntents` 中的 `move: {direction}`；
+   - **观测几何先验零老师信息**：实体特征末尾附带纯静态地形 8 连通 BFS 步数距离（到最近能量源、控制器、母巢，每局仅算一次，不含任何老师策略信息）；
    - **零固定兵种与配方池**：母巢（`spawn`）不选预设兵种，直接按剩余可用能量逐个自由拼装身体部位（全 8 种官方部位词表）并自主选择出生朝向；
    - **零角色状态机与建筑模板**：不读取老师的 `Memory` 与 `role` 标签，不内置基地蓝图，所有分工、让路、采运衔接、扩展/容器/塔选址与挡路拆建全部由神经网络端到端涌现。
 
@@ -98,13 +100,14 @@ World (tick t) ─┤                                 ├─► 写入紧凑二�
 纳入房内所有可交互对象（己方/非己方 `creep`、全部 16 类建筑、工地、地面掉落资源堆、墓碑、废墟、能量源、控制器），每个实体拼接自身属性向量与所在格 `(x, y)` 的 CNN 空间特征：
 - 通用属性：实体大类与 16 种建筑子类型 one-hot、敌我归属、归一化坐标 `(x/49, y/49)`、生命值比例、当前能量与容量（`log1p` 及满载率）、冷却 `cooldown`（用于 `Link` 等）、母巢孵化剩余比例。
 - `creep` 专属属性：`TTL/1500`、`fatigue` 归一化、8 种官方身体部位各自存活数与未受损有效数（`/50`）。
+- 通用追加 3 列静态 BFS 距离特征（宽度 `D_e=59`；历史 `.npz` 前 56 列原样保留，末 3 列由 `obs.py` 与 `dataset.py` 共用同一 `bfs_step_distance_grids` 现算）：到最近能量源、控制器、母巢的真实地形步数 `/50`，让策略一眼识别就近目标。
 
 ### 4.3 全局标量与双层 `GRU` 短期记忆（替代 `Memory` 记事本）
 
 - **全局标量**：当前 `tick / 10000`、RCL 1～8 one-hot、控制器升级进度比例、`energyAvailable` 与 `energyCapacityAvailable`、存活 `creep` 数、在建工地数、16 种建筑在当前 RCL 下的剩余可建配额（由官方公开配额表扣减场上已有建筑+工地实时算出）。
 - **双层循环记忆**：
   1. **房间全局 `GRU`（256 维）**：跟踪房间宏观发育阶段；
-  2. **每个己方 `creep` 绑定个体 `GRU`（64 维，按引擎 `object_id` 跨 `tick` 持续，出生置零、死亡释放）**：让无寻路缓存、无角色标签的单个 `creep` 记住自己跨 `tick` 的移动与作业意图，消除墙角往返抽搐。
+  2. **每个己方 `creep` 绑定个体 `GRU`（64 维，按引擎 `object_id` 跨 `tick` 持续，出生置零、死亡释放）**：让无角色标签的单个 `creep` 记住自己跨 `tick` 的目标意图与作业进度，消除墙角往返抽搐。
 
 ---
 
@@ -112,15 +115,30 @@ World (tick t) ─┤                                 ├─► 写入紧凑二�
 
 所有物理不合法选项在采样前直接将 logit 置为 `-inf`；RCL 1～5 期间资源参数统一锁定为 `RESOURCE_ENERGY`（RCL 6+ 专属的 40+ 种化合物反应 `LabHead`、终端跨房与市场 `TerminalHead`、工厂与 `Power Creep` 留待 RCL 8 阶段以外挂动作头接入，不污染前期动作空间）。
 
-### 5.1 每个己方活跃 `creep`（并行输出 3 个子头）
+### 5.1 每个己方活跃 `creep`（目标级移动 + 工作动作 + 工作指针，3 个子头）
 
-1. **裸移动头 `move_dir`（9 选 1）**：`0=不动`，`1..8` 对应官方 8 方向。
-   - *合法屏蔽*：`fatigue > 0` 时仅允许 `0=不动`；越界格、天然墙壁格、不可站立的无城墙建筑格直接屏蔽。
-2. **工作/交互动作头 `work_op`（12 选 1，一步预留基础战斗位）**：
-   `[无动作, harvest, pickup, withdraw, transfer, build, upgradeController, repair, drop, attack, rangedAttack, heal]`
-   - *合法屏蔽*：按 `creep` 有效身体部位（如无 `WORK` 屏蔽采/建/升/修，无攻击/治疗部位自动屏蔽后 3 项）、当前携带能量与剩余容量，以及是否存在距离合法的候选目标实时屏蔽。
-3. **目标指针头 `target_ptr`（指向实体表 `0 .. N-1`）**：
-   - *合法屏蔽*：严格按官方切比雪夫距离与目标状态过滤（`harvest / pickup / withdraw / transfer / attack` 距离 `<= 1`；`build / upgradeController / repair / rangedAttack / heal` 距离 `<= 3`）。
+1. **目标级移动指针头 `move_target`（`1 + N` 选 1）**：`0 = stay`（原地不动），`1..N` 指向实体表槽位 `0..N-1`。
+   - *合法屏蔽*：`spawning` 或 `fatigue > 0` 或无有效 `MOVE` 部位时仅放行 `0`；其余时刻放行全部有效非自身实体槽位。指针以实体槽位为下标、D4 增强不改变实体顺序，故标签与掩码对 D4 天然不变（无需方向置换表）。
+   - *原生 `PathFinder` 执行小盒（`zero/pathfinder.py`）*：到达范围由本 tick `work_op` 决定（`harvest/transfer/pickup/withdraw/dismantle` 为 `range=1`，`build/upgradeController/repair` 为 `range=3`，`noop` 时控制器/工地取 `3` 其余取 `1`），已在范围内返回 `stay(0)` 并在同 tick 照常输出 `work_op` 交互意图（引擎在同一 tick 先结算移动再结算工作动作）。
+   - *MECE 移动执行状态机*：
+     | 编号 | 状态 | 触发条件 | 输出与缓存动作 |
+     |---|---|---|---|
+     | S0 | `stay` 无目标/目标消失 | `goal_xy` 或 `goal_id` 为空、`arrive_range<=0`（上层目标槽位无效） | 清除该 `creep` 缓存，返回 `0` |
+     | S1 | `已达交互范围` | `chebyshev(creep, goal) <= arrive_range` | 清除旧路径，返回 `0`，上层输出工作动作 |
+     | S2 | `不可达冷却` | 上次 A* 无解且 `tick < retry_tick` 且目标未变 | 返回 `0`，防死循环与每 tick 空跑 A* |
+     | S3 | `已有缓存有效` | 目标 `id` 与坐标均未变、路径非空、下一格可通行且无其他 `creep` 占用 | 弹出已到站位并复用缓存下一步方向 |
+     | S4 | `目标切换/堵路/缓存耗尽重算` | 目标切换、下一格遇障碍/被其他 `creep` 堵住或缓存耗尽 | 立即 A* 重算（其他 `creep` 格加软避让惩罚），更新路径缓存；无路进入 S2 返回 `0` |
+2. **工作/交互动作头 `work_op`（14 选 1）**：
+   `[noop, harvest, pickup, withdraw, transfer, build, upgradeController, repair, drop, attack, rangedAttack, heal, dismantle, suicide]`（尾部追加 `dismantle`/`suicide`，旧 0..11 下标与打包位掩码完全不变）。
+   - *合法屏蔽*：按 `creep` 有效身体部位、携带能量/容量及距离合法候选目标实时屏蔽；`suicide` 对所有非孵化中己方 `creep` 开放，输出 `{"suicide": {}}`。
+   - *演进预留位*：RCL 3+ 的防御塔联动已由 `tower` 头覆盖；跨房战斗、RCL 6～8 的 `Lab`/终端/工厂/强化与 `powerCreep` 原生接口在文档层保留后续按 RCL 解锁位，不给当前单房模型塞无用空头。
+3. **工作目标指针头 `target_ptr`（指向实体表 `0 .. N-1`）**：
+   - *合法屏蔽*：严格按官方切比雪夫距离与目标状态过滤（`harvest / pickup / withdraw / transfer / attack / dismantle` 距离 `<= 1`；`build / upgradeController / repair / rangedAttack / heal` 距离 `<= 3`）。
+
+### 5.1.1 目标级移动监督与 RCL 1→2 课程
+
+- **确定性未来目标反推（`zero/move_labels.py`，无需重录老师）**：沿 `ent_prev` 身份链向前查找同一 `creep` 接下来 80 tick 内的首个有效工作交互（`harvest/transfer/withdraw/pickup/build/upgradeController/repair/dismantle` 且目标指针合法）的目标实体 `(x, y, 类型签名)`，映射回当前帧实体表槽位；已在交互范围内标 `0`，未在范围内且当前帧存在该实体则标 `槽位+1`，否则 `-1` 忽略监督。这样把老师 `Memory` 分工造成的分歧显式化为逐实体目标指针，消除相反方向平均成 `stay` 的问题。
+- **RCL 1→2 课程切片（`apply_rcl2_curriculum`）**：把每局有效长度截断到 `首个 RCL 2 tick + post_ticks(300)`，并对前 256 tick 开局窗与孵化窗过采样，根治全轨迹 `<0.8%` 开局稀释；盲测 `1001..1016` 100% 冻结，所有选择仅用 `val (501..508)`。
 
 ### 5.2 每座己方母巢 `spawn`（自由拼装身体 + 出生方向 + 贴身续命/回收）
 

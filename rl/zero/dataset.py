@@ -13,12 +13,17 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from zero.augment import apply_d4_to_chunk
+from zero.move_labels import compute_move_target_labels
 from zero.packer import (
     ROLE_MY_CREEP,
     unpack_bytes_mask,
     unpack_uint_mask,
 )
+from zero.pathfinder import BFS_NORM_STEPS, bfs_step_distance_grids
 from zero.schema import (
+    BFS_ENTITY_COL_START,
+    BFS_ENTITY_FEATURE_DIM,
+    ENTITY_KIND_TO_IDX,
     MAX_CREEP_SIZE,
     N_MAX_ENTITIES,
     NUM_BUILD_TYPES,
@@ -43,6 +48,13 @@ class EpisodeShard:
     seed: int
     num_ticks: int
     data: dict[str, np.ndarray]
+    end_tick: int = 0
+
+    def __post_init__(self) -> None:
+        if self.end_tick <= 0:
+            self.end_tick = int(self.num_ticks)
+        self._move_labels: np.ndarray | None = None
+        self._bfs_grids: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
 
     @classmethod
     def load(cls, path: Path) -> EpisodeShard:
@@ -55,10 +67,36 @@ class EpisodeShard:
             data=data,
         )
 
+    @property
+    def move_target_labels(self) -> np.ndarray:
+        if self._move_labels is None:
+            self._move_labels = compute_move_target_labels(self.data)
+        return self._move_labels
+
+    def bfs_grids(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """惰性计算整局静态地形 BFS 步数网格（源/控制器/母巢坐标取第 0 帧实体表，天然墙取静态通道）。"""
+        if self._bfs_grids is None:
+            d = self.data
+            wall = np.asarray(d["terrain_static"])[2] > 0.5
+            e0, e1 = int(d["ent_ptr"][0]), int(d["ent_ptr"][1])
+            xy = np.asarray(d["ent_xy"])[e0:e1]
+            feat = np.asarray(d["ent_feat"])[e0:e1]
+            kind_idx = feat[:, : len(ENTITY_KIND_TO_IDX)].argmax(axis=-1) if len(xy) else np.empty(0, dtype=int)
+            src_k = ENTITY_KIND_TO_IDX["source"]
+            ctrl_k = ENTITY_KIND_TO_IDX["controller"]
+            srcs = [(int(xy[i, 0]), int(xy[i, 1])) for i in range(len(xy)) if kind_idx[i] == src_k]
+            ctrl_rows = [i for i in range(len(xy)) if kind_idx[i] == ctrl_k]
+            ctrl_xy = (int(xy[ctrl_rows[0], 0]), int(xy[ctrl_rows[0], 1])) if ctrl_rows else None
+            from zero.schema import NUM_ENTITY_KINDS, STRUCTURE_TO_IDX
+            sp_col = NUM_ENTITY_KINDS + STRUCTURE_TO_IDX["spawn"]
+            spawns = [(int(xy[i, 0]), int(xy[i, 1])) for i in range(len(xy)) if feat[i, sp_col] > 0.5]
+            self._bfs_grids = bfs_step_distance_grids(wall, srcs, ctrl_xy, spawns)
+        return self._bfs_grids
+
     def event_counts_for_window(self, start: int, seq_len: int) -> tuple[int, int, int, int]:
         """返回窗口 `[start, start+seq_len)` 内的 (工地数, 孵化数, 拆撤数, 塔动作数)。"""
         d = self.data
-        end = min(self.num_ticks, start + seq_len)
+        end = min(self.end_tick, start + seq_len)
         n_build = int((d["btype_tgt"][start:end] > 0).sum())
         n_rm = int((d["rm_tgt"][start:end] > 0).sum())
         s0, s1 = int(d["ms_ptr"][start]), int(d["ms_ptr"][end])
@@ -91,7 +129,7 @@ def slice_episode_chunk(
     否则强制将首帧 `prev_slot[0, :]` 置 `-1` 防止跨局或无记忆窗口串台。
     """
     d = shard.data
-    end = min(shard.num_ticks, start + seq_len)
+    end = min(shard.end_tick, start + seq_len)
     t_eff = max(0, end - start)
     n_max = N_MAX_ENTITIES
     d_e = entity_feature_dim()
@@ -106,8 +144,9 @@ def slice_episode_chunk(
     globals_arr = np.zeros((seq_len, d_g), dtype=np.float32)
     step_valid = np.zeros((seq_len,), dtype=bool)
 
-    mc_mv_tgt = np.full((seq_len, n_max), -1, dtype=np.int64)
-    mc_mv_mask = np.zeros((seq_len, n_max, NUM_MOVE_DIRS), dtype=bool)
+    mc_mt_tgt = np.full((seq_len, n_max), -1, dtype=np.int64)
+    mc_mt_mask = np.zeros((seq_len, n_max, 1 + n_max), dtype=bool)
+    mc_mt_mask[:, :, 0] = True
     mc_wk_tgt = np.full((seq_len, n_max), -1, dtype=np.int64)
     mc_wk_mask = np.zeros((seq_len, n_max, NUM_WORK_OPS), dtype=bool)
     mc_pt_tgt = np.full((seq_len, n_max), -1, dtype=np.int64)
@@ -167,7 +206,8 @@ def slice_episode_chunk(
             dt_k = dt_e[keep]
             sl_k = slot_e[keep]
             idx_k = np.arange(e0, e1, dtype=np.int64)[keep]
-            entities[dt_k, sl_k] = d["ent_feat"][idx_k].astype(np.float32)
+            src_cols = min(d["ent_feat"].shape[1], BFS_ENTITY_COL_START)
+            entities[dt_k, sl_k, :src_cols] = d["ent_feat"][idx_k, :src_cols].astype(np.float32)
             entity_mask[dt_k, sl_k] = True
             entity_xy[dt_k, sl_k] = d["ent_xy"][idx_k].astype(np.int64)
             my_creep_mask[dt_k, sl_k] = (d["ent_role"][idx_k] & ROLE_MY_CREEP) != 0
@@ -180,12 +220,21 @@ def slice_episode_chunk(
                     pv = d["ent_prev"][idx_k[non_first]].astype(np.int64)
                     prev_slot[dt_k[non_first], sl_k[non_first]] = np.where((pv >= 0) & (pv < n_max), pv, -1)
 
-        # 3. creep 整窗批量解包。
+        # 3b. 静态 BFS 步数特征（末 3 列统一现算，兼容历史 56 列 ent_feat）。
+        if np.any(entity_mask[:t_eff]):
+            grids = shard.bfs_grids()
+            xs_b = np.clip(entity_xy[:t_eff, :, 0], 0, ROOM_SIZE - 1)
+            ys_b = np.clip(entity_xy[:t_eff, :, 1], 0, ROOM_SIZE - 1)
+            bvals = np.stack([grids[g][ys_b, xs_b] for g in range(BFS_ENTITY_FEATURE_DIM)], axis=-1) / BFS_NORM_STEPS
+            entities[:t_eff, :, BFS_ENTITY_COL_START:] = bvals * entity_mask[:t_eff, :, None].astype(np.float32)
+
+        # 3. creep 整窗批量解包（目标级移动指针 + 工作动作指针）。
         c0, c1, dt_c = _window_dt(d["mc_ptr"], start, end)
+        can_mv = np.zeros((seq_len, n_max), dtype=bool)
         if c1 > c0:
             sl_c = d["mc_slot"][c0:c1].astype(np.int64)
-            mc_mv_tgt[dt_c, sl_c] = d["mc_mv_tgt"][c0:c1].astype(np.int64)
-            mc_mv_mask[dt_c, sl_c] = unpack_uint_mask(d["mc_mv_mask"][c0:c1], NUM_MOVE_DIRS)
+            mv_u = unpack_uint_mask(d["mc_mv_mask"][c0:c1], NUM_MOVE_DIRS)
+            can_mv[dt_c, sl_c] = mv_u[:, 1:].any(axis=1)
             mc_wk_tgt[dt_c, sl_c] = d["mc_wk_tgt"][c0:c1].astype(np.int64)
             mc_wk_mask[dt_c, sl_c] = unpack_uint_mask(d["mc_wk_mask"][c0:c1], NUM_WORK_OPS)
             pt_rows = d["mc_pt_row"][c0:c1]
@@ -251,6 +300,17 @@ def slice_episode_chunk(
         rm_tgt[:t_eff] = d["rm_tgt"][start:end].astype(np.int64)
         rm_mask[:t_eff] = unpack_bytes_mask(d["rm_mask"][start:end], 1 + n_max)
 
+        # 目标级移动监督：不能移动（无 MOVE 或 fatigue>0 或孵化中）时掩码仅放行 stay(0)，非零目标改标 stay。
+        lbl = shard.move_target_labels[start:end].astype(np.int64)
+        allow_ptr = (can_mv[:t_eff] & my_creep_mask[:t_eff])[:, :, None]
+        mc_mt_mask[:t_eff, :, 1:] = entity_mask[:t_eff][:, None, :] & (~np.eye(n_max, dtype=bool))[None]
+        mc_mt_mask[:t_eff, :, 1:] &= allow_ptr
+        mc_mt_tgt[:t_eff] = np.where(
+            my_creep_mask[:t_eff] & (lbl >= 0),
+            np.where(can_mv[:t_eff] & (lbl > 0), lbl, 0),
+            -1,
+        )
+
     return {
         "step_valid": step_valid,
         "spatial": spatial,
@@ -260,8 +320,8 @@ def slice_episode_chunk(
         "prev_slot": prev_slot,
         "my_creep_mask": my_creep_mask,
         "globals": globals_arr,
-        "mc_mv_tgt": mc_mv_tgt,
-        "mc_mv_mask": mc_mv_mask,
+        "mc_mt_tgt": mc_mt_tgt,
+        "mc_mt_mask": mc_mt_mask,
         "mc_wk_tgt": mc_wk_tgt,
         "mc_wk_mask": mc_wk_mask,
         "mc_pt_tgt": mc_pt_tgt,
@@ -317,12 +377,12 @@ class SequenceChunkDataset(Dataset[dict[str, torch.Tensor]]):
         self.event_stats = {"build_win": 0, "spawn_win": 0, "remove_win": 0, "tower_win": 0, "start_win": 0}
 
         for ei, sh in enumerate(shards):
-            max_start = max(1, sh.num_ticks - seq_len + 1)
+            max_start = max(1, sh.end_tick - seq_len + 1)
             for st in range(0, max_start, stride):
                 item = (ei, st)
                 self.base_windows.append(item)
                 self.indices.append(item)
-                if st == 0 and oversample_start > 0:
+                if st < 256 and oversample_start > 0:
                     self.event_stats["start_win"] += 1
                     self.indices.extend([item] * oversample_start)
                 nb, ns, nr, nt = sh.event_counts_for_window(st, seq_len)
@@ -445,7 +505,7 @@ class StatefulStreamBatcher:
         resets = np.zeros((self.batch_size,), dtype=bool)
         for b in range(self.batch_size):
             sh = self.shards[self._stream_ep[b]]
-            if self._stream_cur[b] >= sh.num_ticks:
+            if self._stream_cur[b] >= sh.end_tick:
                 self._assign_next_episode(b)
                 sh = self.shards[self._stream_ep[b]]
             st = self._stream_cur[b]
@@ -456,7 +516,7 @@ class StatefulStreamBatcher:
                 arrs = apply_d4_to_chunk(arrs, self._stream_sym[b])
             chunks.append(arrs)
             self._stream_cur[b] = st + self.seq_len
-            self._stream_need_reset[b] = (self._stream_cur[b] >= sh.num_ticks)
+            self._stream_need_reset[b] = (self._stream_cur[b] >= sh.end_tick)
         out = {k: torch.from_numpy(np.stack([c[k] for c in chunks], axis=0)) for k in chunks[0]}
         out["reset_mask"] = torch.from_numpy(resets)
         return out
@@ -464,6 +524,16 @@ class StatefulStreamBatcher:
     def __iter__(self) -> Iterator[dict[str, torch.Tensor]]:
         while True:
             yield self.next_batch()
+
+
+def apply_rcl2_curriculum(shards: list[EpisodeShard], post_ticks: int = 300) -> list[EpisodeShard]:
+    """把训练分片有效长度截断到 `首个 RCL 2 tick + post_ticks`（不拷贝底层 CSR 数组）。"""
+    for sh in shards:
+        g = np.asarray(sh.data["globals"])
+        rows = np.nonzero(g[:, 2] > 0.5)[0]
+        t_rcl2 = int(rows[0]) if rows.size else int(sh.num_ticks)
+        sh.end_tick = max(1, min(int(sh.num_ticks), t_rcl2 + int(post_ticks)))
+    return shards
 
 
 def load_shards_from_dir(packed_dir: str | Path, max_seed_exclusive: int = 500) -> list[EpisodeShard]:
