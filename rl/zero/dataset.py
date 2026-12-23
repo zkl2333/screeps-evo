@@ -23,7 +23,6 @@ from zero.pathfinder import BFS_NORM_STEPS, bfs_step_distance_grids
 from zero.schema import (
     BFS_ENTITY_COL_START,
     BFS_ENTITY_FEATURE_DIM,
-    BODY_PART_TO_IDX,
     ENTITY_KIND_TO_IDX,
     MAX_CREEP_SIZE,
     N_MAX_ENTITIES,
@@ -33,7 +32,6 @@ from zero.schema import (
     NUM_SPAWN_OPS,
     NUM_TOWER_OPS,
     NUM_WORK_OPS,
-    NUM_BODY_PARTS,
     ROOM_SIZE,
     SPAWN_OP_TO_IDX,
     SPATIAL_CHANNELS,

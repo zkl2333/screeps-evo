@@ -12,7 +12,7 @@ from zero.obs import EncodedObs, parse_terrain_codes
 from zero.schema import (
     ENTITY_KIND_TO_IDX,
     NUM_ENTITY_KINDS,
-    STRUCTURE_TO_IDX,
+    NUM_STRUCTURES,
     BODY_PARTS,
     BODYPART_COST,
     CREEP_LIFE_TIME,
@@ -38,6 +38,7 @@ from zero.schema import (
     WORK_OP_RANGE,
     WORK_OP_TO_IDX,
     chebyshev,
+    structure_has_construction_cost,
     creep_body_cost,
 )
 
@@ -280,7 +281,7 @@ def compute_action_masks(
                             tg[WORK_OP_TO_IDX["repair"], i] = True
 
             if dist <= WORK_OP_RANGE["dismantle"] and has_work and kind == "structure":
-                if int(obj.get("hits", 0)) > 0 and obj.get("type") != "road":
+                if int(obj.get("hits", 0)) > 0 and structure_has_construction_cost(str(obj.get("type", ""))):
                     tg[WORK_OP_TO_IDX["dismantle"], i] = True
 
             if dist <= WORK_OP_RANGE["attack"] and has_attack:
@@ -447,8 +448,8 @@ def backfill_legacy_work_masks(
     """离线 `.npz` 解包辅助：给旧 12 位 `mc_wk_mask` 按官方物理规则补齐 `dismantle`/`suicide` 两位。
 
     纯输入→输出原位更新切片掩码，不修改在线 `compute_action_masks` 与 `compute_body_step_mask` 的任何物理规则。
-    与 `compute_action_masks` 的非孵化分支一致：suicide 对所有非孵化活跃己方 creep 放行；dismantle 对有活跃 WORK
-    且切比雪夫 <=1 存在非道路、hits>0 建筑放行。
+    与 `compute_action_masks` 的非孵化分支一致：suicide 对所有非孵化活跃己方 creep 放行；dismantle 对非孵化、
+    有活跃 WORK 且切比雪夫 <=1 存在可建造类型（structure_has_construction_cost）且 hits>0 建筑放行。
     """
     from zero.schema import (
         ACTIVE_WORK_COUNT_COL,
@@ -460,8 +461,8 @@ def backfill_legacy_work_masks(
     act = active_slots[:t_eff]
     ent_m = entity_mask[:t_eff]
     is_struct = entities[:t_eff, :, ENTITY_KIND_TO_IDX["structure"]] > 0.5
-    is_road = entities[:t_eff, :, NUM_ENTITY_KINDS + STRUCTURE_TO_IDX["road"]] > 0.5
-    dm_tgt = is_struct & (entities[:t_eff, :, HITS_RATIO_COL] > 0.0) & (~is_road) & ent_m
+    has_struct_type = entities[:t_eff, :, NUM_ENTITY_KINDS : NUM_ENTITY_KINDS + NUM_STRUCTURES].max(axis=-1) > 0.5
+    dm_tgt = is_struct & has_struct_type & (entities[:t_eff, :, HITS_RATIO_COL] > 0.0) & ent_m
     if bool(dm_tgt.any()) and bool(act.any()):
         xs = entity_xy[:t_eff, :, 0]
         ys = entity_xy[:t_eff, :, 1]
@@ -472,5 +473,5 @@ def backfill_legacy_work_masks(
         has_dm_near = np.zeros((t_eff, m.shape[1]), dtype=bool)
     has_work = entities[:t_eff, :, ACTIVE_WORK_COUNT_COL] > 0.0
     m[:, :, WORK_OP_TO_IDX["suicide"]] |= act & my_creep_mask[:t_eff] & (entities[:t_eff, :, SPAWNING_FLAG_COL] < 0.5)
-    m[:, :, WORK_OP_TO_IDX["dismantle"]] |= act & has_work & has_dm_near
-
+    non_spawning = (entities[:t_eff, :, SPAWNING_FLAG_COL] < 0.5) & my_creep_mask[:t_eff]
+    m[:, :, WORK_OP_TO_IDX["dismantle"]] |= act & non_spawning & has_work & has_dm_near

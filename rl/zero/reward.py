@@ -57,7 +57,8 @@ class RewardConfig:
     shaping_gamma: float = 1.0               # 势能差分本身不折扣（避免 (1-γ)Φ 持有漏损吞掉进步奖励）
     # 主目标项
     tick_penalty: float = -0.004
-    w_harvest_bonus: float = 0.003          # 按源能量实际减少量发放采能主奖励（受源再生物理约束，不可刷取）
+    w_harvest_bonus: float = 0.003          # 按源能量实际减少量发放采能主奖励
+    harvest_bonus_cap: float = 20_000.0       # 可计分采能量硬上限（能量点；默认 20,000 * 0.003 = 60，严格低于冲线主奖励 90）
     ctrl_energy_scale: float = 90.0          # 覆盖完整 RCL2→RCL3 距离线性主奖励，总额封顶 +90（单调 max_seen 防重复）
     ctrl_energy_target: float = 45_200.0
     rcl2_bonus: float = 2.5                  # 每局首次达到 RCL2 一次性里程碑（降级重升不重复发放）
@@ -229,8 +230,8 @@ def compute_potential(snapshot: dict[str, Any], cfg: RewardConfig | None = None)
     return float(energy_phi + geo_src + geo_sink)
 
 
-def _progress_fingerprint(snapshot: dict[str, Any], harvest_cum: float = 0.0, max_creeps: int = 0) -> float:
-    """用于训练期无进展早停检测的经济总进度指标（含累计采能与存活峰值，不进入奖励公式）。"""
+def _progress_fingerprint(snapshot: dict[str, Any], max_creeps: int = 0) -> float:
+    """训练期无进展早停进度指标（控制器累计能量/工地进度/关键建筑/存活峰值；剔除可刷的累计采能）。"""
     ctrl = snapshot.get("controller") or {}
     ctrl_cum = cumulative_controller_energy(int(ctrl.get("level", 1)), int(ctrl.get("progress", 0)))
     user_id = snapshot.get("userId", "")
@@ -244,7 +245,7 @@ def _progress_fingerprint(snapshot: dict[str, Any], harvest_cum: float = 0.0, ma
         for s in snapshot.get("structures", [])
         if s.get("user") == user_id and s.get("type") in ("extension", "container", "tower", "storage", "link")
     )
-    return float(ctrl_cum) + site_p + built_n * 1000.0 + float(harvest_cum) + float(max_creeps) * 100.0
+    return float(ctrl_cum) + site_p + built_n * 1000.0 + float(max_creeps) * 100.0
 
 
 @dataclass
@@ -273,6 +274,7 @@ class RewardTracker:
         self.rcl3_awarded: bool = False
         self.prev_src_total: float = 0.0
         self.harvest_cum: float = 0.0
+        self.harvest_bonus_energy_given: float = 0.0
         self.max_creeps_seen: int = 0
         self.best_fingerprint: float = 0.0
         self.ticks_since_progress: int = 0
@@ -294,9 +296,10 @@ class RewardTracker:
         self.rcl3_awarded = rcl_init >= 3
         self.prev_src_total = sum(max(0.0, float(s.get("energy", 0))) for s in init_snapshot.get("sources", []))
         self.harvest_cum = 0.0
+        self.harvest_bonus_energy_given = 0.0
         uid = init_snapshot.get("userId", "")
         self.max_creeps_seen = sum(1 for c in init_snapshot.get("creeps", []) if c.get("user") == uid)
-        self.best_fingerprint = _progress_fingerprint(init_snapshot, self.harvest_cum, self.max_creeps_seen)
+        self.best_fingerprint = _progress_fingerprint(init_snapshot, self.max_creeps_seen)
         self.ticks_since_progress = 0
         self.t_rcl3 = None
         self.ep_return = 0.0
@@ -344,14 +347,18 @@ class RewardTracker:
         if src_total < self.prev_src_total:
             d_harv = self.prev_src_total - src_total
             self.harvest_cum += d_harv
-            main_r += c.w_harvest_bonus * d_harv
+            room_e = max(0.0, c.harvest_bonus_cap - self.harvest_bonus_energy_given)
+            credited = min(d_harv, room_e)
+            if credited > 0.0:
+                self.harvest_bonus_energy_given += credited
+                main_r += c.w_harvest_bonus * credited
         self.prev_src_total = src_total
         uid = next_snapshot.get("userId", "")
         my_creeps_now = sum(1 for c in next_snapshot.get("creeps", []) if c.get("user") == uid)
         if my_creeps_now > self.max_creeps_seen:
             self.max_creeps_seen = my_creeps_now
 
-        fp = _progress_fingerprint(next_snapshot, self.harvest_cum, self.max_creeps_seen)
+        fp = _progress_fingerprint(next_snapshot, self.max_creeps_seen)
         if fp > self.best_fingerprint + 1e-6:
             self.best_fingerprint = fp
             self.ticks_since_progress = 0

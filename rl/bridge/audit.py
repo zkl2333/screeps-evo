@@ -197,6 +197,10 @@ def _audit_creep_intents(
                 ok = bool(wk_mask[wi])
                 report.record("creep.drop", ok, None if ok else {"tick": tick, "id": obj_id, "energy": cobj.get("energy", 0)})
                 ca.work_op = wi
+            elif name == "suicide":
+                ok = bool(wk_mask[wi])
+                report.record("creep.suicide", ok, None if ok else {"tick": tick, "id": obj_id})
+                ca.work_op = wi
             else:
                 tid = str(payload.get("id", "")) if isinstance(payload, dict) else ""
                 eidx = obs.entity_id_to_idx.get(tid)

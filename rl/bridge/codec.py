@@ -123,7 +123,7 @@ def decode_actions_to_intents(
     intents: dict[str, Any] = {}
     creep_by_id = {str(c["id"]): c for c in snapshot.get("creeps", [])}
     tick_now = int(snapshot.get("tick", 0))
-    blocked_xy, road_xy = obstacle_and_road_sets(snapshot) if path_cache is not None else (set(), set())
+    blocked_xy, road_xy = obstacle_and_road_sets(snapshot, str(snapshot.get('userId', ''))) if path_cache is not None else (set(), set())
 
     for cid, ca in actions.creeps.items():
         obj_i: dict[str, Any] = {}

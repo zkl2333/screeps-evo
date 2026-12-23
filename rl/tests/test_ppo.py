@@ -313,14 +313,14 @@ def test_anti_reward_hacking_loops_and_positive_chain():
 
 
 def test_bc_anchor_kl_zero_and_finite_grads():
-    """反例 3：同权初始化 BC anchor 与策略时，KL(pi_theta || pi_BC) == 0 (< 1e-6) 且全参数梯度有限。"""
-    from zero.model import ScreepsZeroNet
+    """反例 3：从 checkpoints/m1_bc_best.pt 热启动时，KL(pi_theta || pi_BC) == 0 (< 1e-6) 且全参数梯度有限。"""
+    ckpt_path = repo_root() / "checkpoints" / "m1_bc_best.pt"
+    if not ckpt_path.exists():
+        pytest.skip("缺少 checkpoints/m1_bc_best.pt")
 
     device = torch.device("cpu")
-    torch.manual_seed(123)
-    policy = ScreepsZeroNet(dropout=0.0).to(device)
-    bc_anchor = ScreepsZeroNet(dropout=0.0).to(device)
-    bc_anchor.load_state_dict(policy.state_dict(), strict=True)
+    policy, _ = load_model_from_checkpoint(str(ckpt_path), device)
+    bc_anchor, _ = load_model_from_checkpoint(str(ckpt_path), device)
     ac = ZeroActorCritic(policy=policy)
     ac.disable_dropout()
     ac.eval()

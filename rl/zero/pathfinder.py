@@ -22,7 +22,6 @@ from zero.schema import (
     WORK_OPS,
     WORK_OP_RANGE,
     OBSTACLE_STRUCTURES,
-    chebyshev,
 )
 
 ROAD_COST: float = 1.0
@@ -55,8 +54,13 @@ def resolve_arrive_range(work_op_idx: int, target_kind: str, target_struct_type:
     return 1
 
 
-def obstacle_and_road_sets(snapshot: dict[str, Any]) -> tuple[set[tuple[int, int]], set[tuple[int, int]]]:
-    """从房间快照提取静态/建筑禁行格（含 source/controller 格自身）与道路格（代价 1）。"""
+def obstacle_and_road_sets(snapshot: dict[str, Any], user_id: str | None = None) -> tuple[set[tuple[int, int]], set[tuple[int, int]]]:
+    """从房间快照提取禁行格与道路格（道路代价 1），规则对齐 krebs movement.rs 与 mask.py。
+
+    包含：天然不可走建筑、非公共且非己方 rampart（城墙）、己方障碍类型工地、源/控制器/矿点格。
+    """
+    if user_id is None:
+        user_id = str(snapshot.get("userId", ""))
     blocked: set[tuple[int, int]] = set()
     roads: set[tuple[int, int]] = set()
     for s in snapshot.get("structures", []):
@@ -66,6 +70,11 @@ def obstacle_and_road_sets(snapshot: dict[str, Any]) -> tuple[set[tuple[int, int
             roads.add(xy)
         if st in OBSTACLE_STRUCTURES and st not in WALKABLE_STRUCTURES:
             blocked.add(xy)
+        elif st == "rampart" and not s.get("isPublic", False) and s.get("user") != user_id:
+            blocked.add(xy)
+    for cs in snapshot.get("constructionSites", []):
+        if cs.get("user") == user_id and str(cs.get("structureType", "")) in OBSTACLE_STRUCTURES:
+            blocked.add((int(cs["x"]), int(cs["y"])))
     for key in ("sources", "controller", "minerals"):
         val = snapshot.get(key)
         items = val if isinstance(val, list) else ([val] if isinstance(val, dict) and val.get("id") else [])
@@ -193,7 +202,7 @@ class PathCache:
     - S2 `不可达冷却内`（缓存标记 retry_tick 未到且目标未变）：返回 0 防每 tick 空跑 A*；
     - S3 `已有缓存有效`（目标 id 与坐标均未变、路径非空、下一格可通行且无其他 creep 占用）：
         弹出已到站位并复用缓存下一步方向；
-    - S4 `目标切换 / 堵路 / 缓存耗尽重算`（目标 id 或坐标变化、下一格遇建筑障碍或被其他 creep 堵住）：
+    - S4 `目标切换 / 堵路 / 缓存耗尽重算`（目标 id 或坐标变化、下一格遇建筑障碍/被其他 creep 堵住、或上 tick 发移动但本 tick 坐标未推进）：
         立即执行 A*（其他 creep 格附加软避让惩罚）重算并缓存新路径；无路可走进入 S2 返回 0。
     """
 
@@ -203,7 +212,7 @@ class PathCache:
         self.entries: dict[str, dict[str, Any]] = {}
         self.stats: dict[str, int] = {
             "stay_none": 0, "stay_range": 0, "unreachable": 0, "cache_hit": 0,
-            "repath": 0, "target_switch": 0, "blocked_repath": 0,
+            "repath": 0, "target_switch": 0, "blocked_repath": 0, "stuck_repath": 0,
         }
 
     def forget(self, creep_id: str) -> None:
@@ -249,8 +258,13 @@ class PathCache:
                 self.stats["stay_none"] += 1
                 return 0
 
+        # 上 tick 发出非零移动但坐标未推进（且本次调用非 fatigue>0，fatigue>0 在 codec 已拦截）：强制失效缓存走 S4
+        stuck_failed_move = ent is not None and bool(ent["path"]) and ent.get("last_move_from") == pos
+        if stuck_failed_move:
+            self.stats["stuck_repath"] += 1
+
         # S3：已有缓存有效复用
-        if ent is not None and ent["path"] and ent["goal_id"] == goal_id and ent["goal_xy"] == goal_t:
+        if not stuck_failed_move and ent is not None and ent["path"] and ent["goal_id"] == goal_id and ent["goal_xy"] == goal_t:
             path: list[tuple[int, int]] = ent["path"]
             while path and path[0] == pos:
                 path.pop(0)
@@ -262,6 +276,7 @@ class PathCache:
                     self.stats["cache_hit"] += 1
                     d = OFFSET_TO_DIR.get((nx - cx, ny - cy), 0)
                     if d > 0:
+                        ent["last_move_from"] = pos
                         return d
             # 目标未变但缓存路径断掉或被挡：落入 S4 重算
             self.stats["blocked_repath"] += 1
@@ -272,13 +287,17 @@ class PathCache:
         self.stats["repath"] += 1
         new_path = find_path_steps(pos, goal_t, rng, self.base_cost, blocked_xy, other_creep_xy, road_xy)
         if not new_path:
-            self.entries[creep_id] = {"goal_id": goal_id, "goal_xy": goal_t, "path": [], "retry_tick": int(tick) + 10}
+            self.entries[creep_id] = {"goal_id": goal_id, "goal_xy": goal_t, "path": [], "retry_tick": int(tick) + 10, "last_move_from": None}
             self.stats["unreachable"] += 1
             return 0
-        self.entries[creep_id] = {"goal_id": goal_id, "goal_xy": goal_t, "path": list(new_path), "retry_tick": 0}
         nx, ny = new_path[0]
-        if not (0 <= nx < ROOM_SIZE and 0 <= ny < ROOM_SIZE):
-            return 0
-        if (nx, ny) == pos and len(new_path) > 1:
-            nx, ny = new_path[1]
-        return int(OFFSET_TO_DIR.get((nx - cx, ny - cy), 0))
+        d_out = 0
+        if 0 <= nx < ROOM_SIZE and 0 <= ny < ROOM_SIZE:
+            if (nx, ny) == pos and len(new_path) > 1:
+                nx, ny = new_path[1]
+            d_out = int(OFFSET_TO_DIR.get((nx - cx, ny - cy), 0))
+        self.entries[creep_id] = {
+            "goal_id": goal_id, "goal_xy": goal_t, "path": list(new_path), "retry_tick": 0,
+            "last_move_from": pos if d_out > 0 else None,
+        }
+        return d_out
