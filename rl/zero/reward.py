@@ -63,7 +63,7 @@ class RewardConfig:
     tick_penalty: float = -0.005
     w_harvest_bonus: float = 0.00005         # 采能仅为过程手段：小额奖励，绝不盖过控制器推进
     harvest_bonus_cap: float = 4_000.0       # 全局采能奖励总额上限 0.2（原上限 60 会导致纯采矿正回报）
-    ctrl_energy_scale: float = 45.0          # 控制器累计能量主奖励（单调 max_seen 防重复）
+    ctrl_energy_scale: float = 68.0          # 控制器累计能量主奖励（单调 max_seen 防重复）
     ctrl_energy_target: float = 45_200.0
     rcl2_bonus: float = 3.0                  # 每局首次达到 RCL2 一次性里程碑（降级重升不重复发放）
     rcl3_bonus: float = 10.0                 # 每局首次达到 RCL3 一次性里程碑
@@ -74,14 +74,16 @@ class RewardConfig:
     failure_penalty: float = -30.0           # 真失败终局（失全部母巢等无恢复能力）负惩罚
     stagnation_penalty: float = -8.0         # 停滞早停负惩罚（且禁止 GAE 自举）
 
-    # 有界状态势能系数（能量转化守恒：身体单位势能低于母巢能量单位势能，防孵兵凭空生势）
+    # 有界状态势能系数：严格递增能量阶梯 drop < store < creep < spawn < useful_body，
+    # 全能体按真实部件造价计势、残缺可动体单价低于母巢能量、无 MOVE 或纯 MOVE 体势能为零
     w_drop_energy: float = 0.0002
-    w_creep_energy: float = 0.0010
     w_store_energy: float = 0.0004
-    w_spawn_energy: float = 0.0012
+    w_creep_energy: float = 0.0006
+    w_spawn_energy: float = 0.0008
     w_site_progress: float = 0.0013
     w_built_struct: float = 0.0022
-    w_useful_body: float = 0.0008
+    w_useful_body: float = 0.0014
+    w_partial_body: float = 0.0006
     useful_body_cap: float = 5000.0
     shaping_scale: float = 1.0
 
@@ -179,7 +181,8 @@ def compute_potential(snapshot: dict[str, Any], cfg: RewardConfig | None = None)
     ctrl_xy = (int(ctrl["x"]), int(ctrl["y"])) if ctrl.get("user") == user_id and "x" in ctrl else None
 
     creep_e = 0.0
-    body_val = 0.0
+    full_body_val = 0.0
+    partial_body_val = 0.0
     geo_src = 0.0
     geo_sink = 0.0
     for cr in snapshot.get("creeps", []):
@@ -188,11 +191,15 @@ def compute_potential(snapshot: dict[str, Any], cfg: RewardConfig | None = None)
         wk, ca, mv = _active_part_counts(cr)
         if not cr.get("spawning", False):
             creep_e += max(0.0, float(cr.get("energy", 0)))
-        body_val += (
+        part_val = (
             wk * _USEFUL_BODY_PART_VALUE["work"]
             + ca * _USEFUL_BODY_PART_VALUE["carry"]
             + mv * _USEFUL_BODY_PART_VALUE["move"]
         )
+        if wk > 0 and ca > 0 and mv > 0:
+            full_body_val += part_val
+        elif mv > 0 and (wk > 0 or ca > 0):
+            partial_body_val += part_val
         if cr.get("spawning", False):
             continue
         en = max(0.0, float(cr.get("energy", 0)))
@@ -220,7 +227,8 @@ def compute_potential(snapshot: dict[str, Any], cfg: RewardConfig | None = None)
                 eff_d = max(0.0, float(d_min - 1))
                 geo_sink += max(0.0, 1.0 - eff_d / 49.0) * c.w_geo_sink
 
-    body_val = min(body_val, c.useful_body_cap)
+    full_body_val = min(full_body_val, c.useful_body_cap)
+    partial_body_val = min(partial_body_val, c.useful_body_cap)
     geo_src = min(geo_src, c.w_geo_src_cap)
     geo_sink = min(geo_sink, c.w_geo_sink_cap)
 
@@ -231,7 +239,8 @@ def compute_potential(snapshot: dict[str, Any], cfg: RewardConfig | None = None)
         + c.w_spawn_energy * spawn_e
         + c.w_site_progress * site_prog
         + c.w_built_struct * built_val
-        + c.w_useful_body * body_val
+        + c.w_useful_body * full_body_val
+        + c.w_partial_body * partial_body_val
     )
     return float(energy_phi + geo_src + geo_sink)
 
