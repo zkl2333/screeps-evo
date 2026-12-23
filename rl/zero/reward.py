@@ -5,7 +5,9 @@ MECE 并行槽位生命周期状态（互斥且穷尽）：
 - RUNNING_POST_RCL3_STEADY_WINDOW: 已达 RCL 3，正在跑 +300 tick 不断粮稳态校验窗口
 - TERMINATED_STEADY_PASS: 真正终局（通过稳态校验），GAE 严禁 bootstrap (next_non_terminal=0)
 - TERMINATED_FAKE_RCL3: 真正终局（伪冲线断粮失败），GAE 严禁 bootstrap (next_non_terminal=0)
-- TRUNCATED_HORIZON: 时间上限或训练无进展早停截断（非死亡终局），GAE 必须用 V(S_next) bootstrap
+- TERMINATED_FAILURE: 真正终局（RCL 3 前失去全部母巢/无恢复能力），GAE 严禁 bootstrap 且扣负终局惩罚
+- TERMINATED_STAGNATION: 真正终局（训练无进展停滞早停），GAE 严禁 bootstrap 且扣停滞惩罚
+- TRUNCATED_HORIZON: 仅时间上限 max_ticks 到达导致的截断，GAE 用 V(S_next) bootstrap
 """
 
 from __future__ import annotations
@@ -28,6 +30,8 @@ class EpisodePhase(str, Enum):
     RUNNING_POST_RCL3_STEADY_WINDOW = "RUNNING_POST_RCL3_STEADY_WINDOW"
     TERMINATED_STEADY_PASS = "TERMINATED_STEADY_PASS"
     TERMINATED_FAKE_RCL3 = "TERMINATED_FAKE_RCL3"
+    TERMINATED_FAILURE = "TERMINATED_FAILURE"
+    TERMINATED_STAGNATION = "TERMINATED_STAGNATION"
     TRUNCATED_HORIZON = "TRUNCATED_HORIZON"
 
 
@@ -54,36 +58,38 @@ class RewardConfig:
     """对齐 DESIGN.md §6.2 主目标与有界纯状态势能塑形（纯状态函数差分保证循环折扣收益非正）。"""
 
     gamma: float = 0.999
-    shaping_gamma: float = 1.0               # 势能差分本身不折扣（避免 (1-γ)Φ 持有漏损吞掉进步奖励）
+    shaping_gamma: float = 0.999              # 与折扣因子一致的标准 PBRS：gamma * Phi(S') - Phi(S)
     # 主目标项
-    tick_penalty: float = -0.004
-    w_harvest_bonus: float = 0.003          # 按源能量实际减少量发放采能主奖励
-    harvest_bonus_cap: float = 20_000.0       # 可计分采能量硬上限（能量点；默认 20,000 * 0.003 = 60，严格低于冲线主奖励 90）
-    ctrl_energy_scale: float = 90.0          # 覆盖完整 RCL2→RCL3 距离线性主奖励，总额封顶 +90（单调 max_seen 防重复）
+    tick_penalty: float = -0.005
+    w_harvest_bonus: float = 0.00005         # 采能仅为过程手段：小额奖励，绝不盖过控制器推进
+    harvest_bonus_cap: float = 4_000.0       # 全局采能奖励总额上限 0.2（原上限 60 会导致纯采矿正回报）
+    ctrl_energy_scale: float = 45.0          # 控制器累计能量主奖励（单调 max_seen 防重复）
     ctrl_energy_target: float = 45_200.0
-    rcl2_bonus: float = 2.5                  # 每局首次达到 RCL2 一次性里程碑（降级重升不重复发放）
-    rcl3_bonus: float = 5.0                  # 每局首次达到 RCL3 一次性里程碑
-    steady_pass_base: float = 20.0
+    rcl2_bonus: float = 3.0                  # 每局首次达到 RCL2 一次性里程碑（降级重升不重复发放）
+    rcl3_bonus: float = 10.0                 # 每局首次达到 RCL3 一次性里程碑
+    steady_pass_base: float = 30.0
     steady_pass_speed_scale: float = 0.005   # +0.005 * (10000 - T_RCL3)
     steady_pass_ref_ticks: int = MAX_TICKS
-    fake_rcl3_penalty: float = -5.0
+    fake_rcl3_penalty: float = -12.0
+    failure_penalty: float = -30.0           # 真失败终局（失全部母巢等无恢复能力）负惩罚
+    stagnation_penalty: float = -8.0         # 停滞早停负惩罚（且禁止 GAE 自举）
 
-    # 有界状态势能系数（阶梯：drop < store < creep < spawn_e < body，creep < site_prog < built_struct）
+    # 有界状态势能系数（能量转化守恒：身体单位势能低于母巢能量单位势能，防孵兵凭空生势）
     w_drop_energy: float = 0.0002
     w_creep_energy: float = 0.0010
     w_store_energy: float = 0.0004
     w_spawn_energy: float = 0.0012
     w_site_progress: float = 0.0013
-    w_built_struct: float = 0.0018
-    w_useful_body: float = 0.0014
+    w_built_struct: float = 0.0022
+    w_useful_body: float = 0.0008
     useful_body_cap: float = 5000.0
     shaping_scale: float = 1.0
 
-    # 纯坐标切比雪夫几何接近势能（覆盖矿工/掉落堆/纯搬运者，作业距离内饱和）
-    w_geo_src: float = 0.4
-    w_geo_src_cap: float = 16.0
-    w_geo_sink: float = 0.5
-    w_geo_sink_cap: float = 16.0
+    # 纯坐标切比雪夫几何接近势能（有界温和）
+    w_geo_src: float = 0.2
+    w_geo_src_cap: float = 6.0
+    w_geo_sink: float = 0.2
+    w_geo_sink_cap: float = 6.0
 
     stagnation_ticks: int = 0
 
@@ -268,6 +274,7 @@ class RewardTracker:
         self.cfg = cfg or RewardConfig()
         self.phase: EpisodePhase = EpisodePhase.RUNNING_PRE_RCL3
         self.prev_phi: float = 0.0
+        self.had_spawn: bool = False
         self.max_seen_ctrl_cum: int = 0
         self.ctrl_reward_given: float = 0.0
         self.rcl2_awarded: bool = False
@@ -285,6 +292,10 @@ class RewardTracker:
 
     def reset(self, init_snapshot: dict[str, Any]) -> None:
         self.phase = EpisodePhase.RUNNING_PRE_RCL3
+        uid0 = init_snapshot.get("userId", "")
+        self.had_spawn = any(
+            s.get("type") == "spawn" and s.get("user") == uid0 for s in init_snapshot.get("structures", [])
+        )
         self.prev_phi = compute_potential(init_snapshot, self.cfg)
         ctrl = init_snapshot.get("controller") or {}
         self.max_seen_ctrl_cum = cumulative_controller_energy(
@@ -368,40 +379,54 @@ class RewardTracker:
         terminated = False
         truncated = False
         stagnated = False
-        if env_done:
-            if self.t_rcl3 is not None:
-                if env_passed:
-                    self.phase = EpisodePhase.TERMINATED_STEADY_PASS
-                    terminated = True
-                    main_r += c.steady_pass_base + c.steady_pass_speed_scale * max(
-                        0.0, float(c.steady_pass_ref_ticks - self.t_rcl3)
-                    )
-                elif env_steady_evaluated is not False:
-                    self.phase = EpisodePhase.TERMINATED_FAKE_RCL3
-                    terminated = True
-                    main_r += c.fake_rcl3_penalty
-                else:
-                    self.phase = EpisodePhase.TRUNCATED_HORIZON
-                    truncated = True
+        my_spawns_now = sum(
+            1 for s in next_snapshot.get("structures", [])
+            if s.get("type") == "spawn" and s.get("user") == uid
+        )
+        if my_spawns_now > 0:
+            self.had_spawn = True
+        room_lost = self.had_spawn and my_spawns_now == 0 and self.t_rcl3 is None
+
+        if env_done and self.t_rcl3 is not None:
+            if env_passed:
+                self.phase = EpisodePhase.TERMINATED_STEADY_PASS
+                terminated = True
+                main_r += c.steady_pass_base + c.steady_pass_speed_scale * max(
+                    0.0, float(c.steady_pass_ref_ticks - self.t_rcl3)
+                )
+            elif env_steady_evaluated is not False:
+                self.phase = EpisodePhase.TERMINATED_FAKE_RCL3
+                terminated = True
+                main_r += c.fake_rcl3_penalty
             else:
                 self.phase = EpisodePhase.TRUNCATED_HORIZON
                 truncated = True
+        elif room_lost:
+            self.phase = EpisodePhase.TERMINATED_FAILURE
+            terminated = True
+            main_r += c.failure_penalty
+        elif env_done:
+            # 仅时间到达 max_ticks 上限才允许 TRUNCATED_HORIZON
+            self.phase = EpisodePhase.TRUNCATED_HORIZON
+            truncated = True
         elif (
             c.stagnation_ticks > 0
             and self.t_rcl3 is None
             and self.ticks_since_progress >= c.stagnation_ticks
         ):
-            self.phase = EpisodePhase.TRUNCATED_HORIZON
-            truncated = True
+            self.phase = EpisodePhase.TERMINATED_STAGNATION
+            terminated = True
             stagnated = True
+            main_r += c.stagnation_penalty
         elif self.t_rcl3 is not None:
             self.phase = EpisodePhase.RUNNING_POST_RCL3_STEADY_WINDOW
         else:
             self.phase = EpisodePhase.RUNNING_PRE_RCL3
 
-        # 3. 势能塑形项：gamma * Phi(S_{t+1}) - Phi(S_t)
+        # 3. 势能塑形项：标准 PBRS (gamma * Phi(S_{t+1}) - Phi(S_t))；真终局终端势能归零防正势能自举/泄漏
         next_phi = compute_potential(next_snapshot, c)
-        shaping_r = c.shaping_scale * (c.shaping_gamma * next_phi - self.prev_phi)
+        phi_next_eff = 0.0 if terminated else next_phi
+        shaping_r = c.shaping_scale * (c.shaping_gamma * phi_next_eff - self.prev_phi)
         self.prev_phi = next_phi
 
         total_r = main_r + shaping_r

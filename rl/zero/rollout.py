@@ -109,6 +109,7 @@ def evaluate_single_seed(
     sources_cnt = 0
     steady_info: dict[str, Any] | None = None
     passed = False
+    built_ext_max = 0
     end_snap: dict[str, Any] = {}
 
     def _next_creep_name(sid: str) -> str:
@@ -204,6 +205,9 @@ def evaluate_single_seed(
             lvl = int(ctrl.get("level", 1))
             if lvl > max_rcl:
                 max_rcl = lvl
+            ext_now = sum(1 for st in snap.get("structures", []) if st.get("type") == "extension" and st.get("user") == snap.get("userId"))
+            if ext_now > built_ext_max:
+                built_ext_max = ext_now
             if t_rcl2 is None and lvl >= 2:
                 t_rcl2 = int(snap.get("tick", 0))
 
@@ -239,6 +243,7 @@ def evaluate_single_seed(
         "creepsEverAdjacentToSource": len(adjacent_creep_ids),
         "pathStats": dict(path_cache.stats),
         "aliveWorkPartsEnd": int(end_snap.get("aliveWorkParts", 0)),
+        "builtExtensions": int(built_ext_max),
         "endCreepCount": sum(1 for c in end_snap.get("creeps", []) if c.get("user") == end_snap.get("userId")),
         "actionCounts": action_counts,
         "firstSpawnEnergy": first_spawn_energy,

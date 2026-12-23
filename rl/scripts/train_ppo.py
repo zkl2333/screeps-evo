@@ -336,7 +336,11 @@ def main() -> None:
         ck = torch.load(root / args.resume, map_location="cpu", weights_only=False)
         ac.load_state_dict(ck["ac_state"])
         start_iter = int(ck.get("iter", 0)) + 1
-        best_key = tuple(ck.get("best_key", best_key))
+        raw_bk = ck.get("best_key", best_key)
+        if isinstance(raw_bk, (list, tuple)) and len(raw_bk) == 5:
+            best_key = (int(raw_bk[0]), int(raw_bk[1]), float(raw_bk[2]), int(raw_bk[3]), float(raw_bk[4]))
+        else:
+            print(f"Ignoring legacy best_key of unexpected shape: {raw_bk!r}", file=sys.stderr)
         print(f"Resumed from {args.resume} at iter {start_iter}", file=sys.stderr)
 
     print(

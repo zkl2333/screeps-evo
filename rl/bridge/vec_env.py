@@ -171,17 +171,30 @@ def _unpack_action_to_structured(
     lk_idx: np.ndarray,
     lk_valid: np.ndarray,
     user_id: str,
+    packed_mask: dict[str, np.ndarray] | None = None,
 ) -> StructuredActions:
     actions = StructuredActions()
     mc_mt = packed_act["mc_mt"]
     mc_wk = packed_act["mc_wk"]
     mc_pt = packed_act["mc_pt"]
+    n_slots = obs.entities.shape[0]
     for i, meta in enumerate(obs.entity_meta):
         if meta["kind"] == "creep" and meta["obj"].get("user") == user_id:
             cid = str(meta["obj"]["id"])
             wk = int(mc_wk[i])
-            tg: int | None = int(mc_pt[i]) if (0 <= wk < len(WORK_OPS) and WORK_OPS[wk] in WORK_OP_RANGE and int(mc_pt[i]) >= 0) else None
-            actions.creeps[cid] = CreepAction(move_target=int(mc_mt[i]), work_op=wk, target_idx=tg)
+            mt = int(mc_mt[i])
+            pt = int(mc_pt[i])
+            tg: int | None = pt if (0 <= wk < len(WORK_OPS) and WORK_OPS[wk] in WORK_OP_RANGE and 0 <= pt < n_slots) else None
+            if packed_mask is not None and i < packed_mask["mc_wk_mask"].shape[0]:
+                if wk < 0 or wk >= packed_mask["mc_wk_mask"].shape[1] or not bool(packed_mask["mc_wk_mask"][i, wk]):
+                    wk, tg = 0, None
+                elif WORK_OPS[wk] in WORK_OP_RANGE and (tg is None or not bool(packed_mask["mc_pt_mask"][i, wk, tg])):
+                    wk, tg = 0, None
+                if mt < 0 or mt >= packed_mask["mc_mt_mask"].shape[1] or not bool(packed_mask["mc_mt_mask"][i, mt]):
+                    mt = 0
+            elif tg is None and wk > 0 and WORK_OPS[wk] in WORK_OP_RANGE:
+                wk = 0
+            actions.creeps[cid] = CreepAction(move_target=mt if mt >= 0 else 0, work_op=wk, target_idx=tg)
 
     sp_op = packed_act["sp_op"]
     sp_dir = packed_act["sp_dir"]
@@ -237,11 +250,21 @@ def _unpack_action_to_structured(
 
     bt = int(packed_act["btype"])
     bxy = int(packed_act["bxy"])
+    if packed_mask is not None:
+        if bt < 0 or bt >= packed_mask["btype_mask"].shape[0] or not bool(packed_mask["btype_mask"][bt]):
+            bt, bxy = 0, -1
+        elif bt > 0:
+            if bxy < 0 or bxy >= ROOM_SIZE * ROOM_SIZE or not bool(packed_mask["bxy_mask_all"][bt, bxy]):
+                bt, bxy = 0, -1
     if bt > 0 and bxy >= 0:
         by, bx = divmod(bxy, ROOM_SIZE)
         actions.build_type = bt
         actions.build_xy = (int(bx), int(by))
-    actions.remove_ptr = int(packed_act["rm_ptr"])
+    rm_ptr = int(packed_act["rm_ptr"])
+    if packed_mask is not None:
+        if rm_ptr < 0 or rm_ptr >= packed_mask["rm_mask"].shape[0] or not bool(packed_mask["rm_mask"][rm_ptr]):
+            rm_ptr = 0
+    actions.remove_ptr = max(0, rm_ptr)
     return actions
 
 
@@ -322,6 +345,7 @@ def _worker_main(
                     cur_packed["lk_idx"],
                     cur_packed["lk_valid"],
                     cur_snap.get("userId", ""),
+                    cur_packed,
                 )
                 for sa in actions.spawns.values():
                     if sa.spawn_op == SPAWN_OP_TO_IDX["createCreep"]:

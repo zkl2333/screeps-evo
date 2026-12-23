@@ -179,7 +179,7 @@ def test_reward_harvest_bonus_capped_and_stagnation_triggers():
         info = tracker.step(snap, env_done=False, env_passed=False)
         if t <= 5 and info.main_reward > cfg.tick_penalty:
             early_bonus_seen = True
-        if info.stagnated and info.truncated:
+        if info.stagnated and info.terminated and not info.truncated:
             stagnated_seen = True
             last_info = info
             break

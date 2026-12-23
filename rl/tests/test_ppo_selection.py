@@ -41,9 +41,10 @@ def test_summarize_eval_reports_mean_dismantle_and_rcl_counts():
 
 def test_val_score_key_prioritizes_rcl3_over_passed_and_mean_energy():
     mod = _load_train_ppo()
-    # 1 个 RCL3 但稳态未全过，应胜过 0 个 RCL3 但 8/8 稳态通过且均能量更高。
-    s_rcl3 = summarize_eval([_row(501, 3, 4000, True, 5000)] + [_row(502 + i, 1, None, True, 500) for i in range(7)])
-    s_base = summarize_eval([_row(501 + i, 2, None, True, 50000) for i in range(8)])
+    # RCL 1/2 物理上不可能通过 RCL 3 稳态校验，passed 必须为 False。
+    # 1 个 RCL3 但稳态未全过，应胜过 0 个 RCL3 但均能量更高（假稳态 passed=True）的基线。
+    s_rcl3 = summarize_eval([_row(501, 3, 4000, True, 5000)] + [_row(502 + i, 1, None, False, 500) for i in range(7)])
+    s_base = summarize_eval([_row(501 + i, 2, None, False, 50000) for i in range(8)])
     assert mod._val_score_key(s_rcl3) > mod._val_score_key(s_base)
 
     # reachedRcl3 数量优先于更早的 tRcl3Median（保持 steadyPassed 相同）。
@@ -56,6 +57,25 @@ def test_val_score_key_prioritizes_rcl3_over_passed_and_mean_energy():
     s_rcl2 = summarize_eval([_row(501, 2, None, False, 1000)])
     s_cum = summarize_eval([_row(501, 1, None, False, 99999)])
     assert mod._val_score_key(s_rcl2) > mod._val_score_key(s_cum)
+
+    # 完整物理口径排序：真稳态 RCL 3 > 裸 RCL 3（未过稳态） > 更快冲线中位用时 > RCL 2 推进 > 均能量。
+    s_steady = summarize_eval([_row(501, 3, 5000, True, 1000)])
+    s_bare_rcl3 = summarize_eval([_row(501, 3, 2000, False, 90000)])
+    s_rcl3_slow = summarize_eval([_row(501, 3, 7000, False, 50000)])
+    s_rcl2_hi_e = summarize_eval([_row(501, 2, None, False, 99999)])
+    s_rcl1_hi_e = summarize_eval([_row(501, 1, None, False, 99999)])
+    k_steady = mod._val_score_key(s_steady)
+    k_bare = mod._val_score_key(s_bare_rcl3)
+    k_slow = mod._val_score_key(s_rcl3_slow)
+    k_rcl2 = mod._val_score_key(s_rcl2_hi_e)
+    k_rcl1 = mod._val_score_key(s_rcl1_hi_e)
+    assert k_steady > k_bare
+    assert k_bare > k_slow  # 同为裸 RCL 3 时 tRcl3 更快者胜
+    # 裸 RCL 3 数量多于稳态/均能量维度上的劣势时优先 RCL 3 数与用时
+    s_2fast = summarize_eval([_row(501, 3, 2000, False, 100), _row(502, 3, 2000, False, 100)])
+    s_1slow = summarize_eval([_row(501, 3, 7000, False, 99999), _row(502, 2, None, False, 99999)])
+    assert mod._val_score_key(s_2fast) > mod._val_score_key(s_1slow)
+    assert k_rcl2 > k_rcl1  # 均无 RCL3 时 RCL 2 推进优先于高均能量 RCL 1
 
 
 def test_format_eval_row_extracts_expected_public_fields():

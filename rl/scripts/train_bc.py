@@ -87,7 +87,12 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--eval-every", type=int, default=2)
-    parser.add_argument("--eval-workers", type=int, default=8)
+    parser.add_argument("--eval-workers", type=int, default=4)
+    parser.add_argument("--only-seed", type=int, default=None, help="仅使用指定训练种子（必须 <500）做单图训练。")
+    parser.add_argument("--no-val", action="store_true", help="跳过 val 评测选优（不触碰验证集），按训练损失保存权重。")
+    parser.add_argument("--phase-balanced", action="store_true", help="启用阶段与施工均衡采样。")
+    parser.add_argument("--rcl1-ratio", type=float, default=0.35)
+    parser.add_argument("--build-ratio", type=float, default=0.15)
     parser.add_argument("--eval-max-ticks", type=int, default=10_000)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--resume", default="", help="可选：从已有权重热启动继续微调。")
@@ -133,7 +138,13 @@ def main() -> None:
     shards = load_shards_from_dir(data_dir, max_seed_exclusive=500)
     if not shards:
         raise SystemExit(f"未在 {root / args.data_dir} 找到训练分片，请先运行 scripts/record_dataset.py")
-    val_seeds = _load_val_seeds(root / args.baseline)
+    if args.only_seed is not None:
+        if not (0 < args.only_seed < 500):
+            raise SystemExit(f"--only-seed 必须满足 0 < seed < 500，收到 {args.only_seed}")
+        shards = [s for s in shards if s.seed == args.only_seed]
+        if not shards:
+            raise SystemExit(f"打包数据中未找到训练种子 {args.only_seed}")
+    val_seeds: list[int] = [] if args.no_val else _load_val_seeds(root / args.baseline)
     if args.rcl2_curriculum:
         apply_rcl2_curriculum(shards, post_ticks=args.rcl2_post_ticks)
         print(f"RCL 1->2 curriculum enabled: median end_tick={sorted(s.end_tick for s in shards)[len(shards)//2]} min={min(s.end_tick for s in shards)} max={max(s.end_tick for s in shards)}", file=sys.stderr)
@@ -162,6 +173,9 @@ def main() -> None:
             oversample_remove=args.oversample_remove,
             oversample_start=args.oversample_start,
             augment_d4=args.augment_d4,
+            phase_balanced=args.phase_balanced,
+            rcl1_ratio=args.rcl1_ratio,
+            build_ratio=args.build_ratio,
         )
         print(
             f"Loaded {len(shards)} train episodes ({sum(s.num_ticks for s in shards)} ticks) "
@@ -295,6 +309,22 @@ def main() -> None:
         ep_ckpt = run_dir / f"epoch_{epoch:02d}.pt"
         save_training_checkpoint(model, str(ep_ckpt), meta={"epoch": epoch, "nParams": n_params})
 
+        if args.no_val:
+            best_meta = {
+                "epoch": epoch,
+                "nParams": n_params,
+                "trainEpisodes": len(shards),
+                "onlySeed": args.only_seed,
+                "stateful": bool(args.stateful),
+                "trainLoss": avg_metrics,
+                "lossWeights": weights.__dict__,
+            }
+            save_training_checkpoint(model, str(best_ckpt_path), meta=best_meta)
+            export_fp16_checkpoint(model, str(best_out), meta=best_meta)
+            history.append(rec)
+            (run_dir / "history.json").write_text(json.dumps(history, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            continue
+
         if epoch % args.eval_every == 0 or epoch == args.epochs:
             ev_t0 = time.perf_counter()
             val_rows = evaluate_seeds_parallel(
@@ -361,6 +391,10 @@ def main() -> None:
         (run_dir / "history.json").write_text(json.dumps(history, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     # 可选：基于最优权重在 val 上执行分头温度扫描（固定 body=0.0, build_xy=0.0，严格不碰 test）。
+    if args.no_val:
+        print(f"Training complete (--no-val). Final checkpoint saved to {best_out}", file=sys.stderr)
+        return
+
     if args.sweep_temps and best_ckpt_path.exists():
         print("Sweeping decoupled temperatures on val (501..508) with body=0.0, build_xy=0.0...", file=sys.stderr)
         cand_temps = [

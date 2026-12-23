@@ -19,6 +19,7 @@ from zero.schema import (
     OFFSET_TO_DIR,
     ROOM_SIZE,
     WALKABLE_STRUCTURES,
+    ENERGY_STORAGE_STRUCTURES,
     WORK_OPS,
     WORK_OP_RANGE,
     OBSTACLE_STRUCTURES,
@@ -45,12 +46,18 @@ def terrain_cost_grid(terrain_str: str) -> np.ndarray:
 
 
 def resolve_arrive_range(work_op_idx: int, target_kind: str, target_struct_type: str = "") -> int:
-    """按本 tick `work_op` 与目标实体类型决定标准到达切比雪夫范围。"""
+    """按目标实体可交互类型决定标准到达切比雪夫范围（避免被独立预测的 work_op 距离错位影响）。"""
     op = WORK_OPS[work_op_idx] if 0 <= int(work_op_idx) < len(WORK_OPS) else "noop"
-    if op in WORK_OP_RANGE and op not in ("attack", "rangedAttack", "heal"):
+    if op in ("attack", "rangedAttack", "heal") and op in WORK_OP_RANGE:
         return int(WORK_OP_RANGE[op])
-    if target_kind == "controller" or target_kind == "constructionSite":
-        return 3
+    if target_kind in ("controller", "constructionSite"):
+        return int(WORK_OP_RANGE["upgradeController"] if target_kind == "controller" else WORK_OP_RANGE["build"])
+    if target_kind == "structure":
+        if target_struct_type in ENERGY_STORAGE_STRUCTURES or target_struct_type in ("extension", "container", "road"):
+            return 1
+        if target_struct_type in ("constructedWall", "rampart"):
+            return int(WORK_OP_RANGE["repair"])
+        return 1
     return 1
 
 

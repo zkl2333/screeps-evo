@@ -31,6 +31,19 @@ def _op_range_lut() -> np.ndarray:
     return lut
 
 
+def _trace_slot_back(t_ev: int, slot_ev: int, t_target: int, slot_prev: np.ndarray) -> int:
+    """沿跨帧 `ent_prev` 身份链把 `t_ev` 帧的槽位回溯到 `t_target` 帧的槽位（找不到返回 -1）。"""
+    if t_target < 0 or t_ev <= t_target or slot_ev < 0:
+        return -1
+    cur = int(slot_ev)
+    for t in range(int(t_ev), int(t_target), -1):
+        prev_slot = int(slot_prev[t, cur]) if 0 <= cur < slot_prev.shape[1] else -1
+        if prev_slot < 0 or prev_slot >= slot_prev.shape[1]:
+            return -1
+        cur = prev_slot
+    return cur
+
+
 def compute_move_target_labels(data: dict[str, np.ndarray]) -> np.ndarray:
     """返回 `(num_ticks, N_MAX_ENTITIES)` int16 标签：0=stay，1..N=实体槽位+1，-1=忽略监督。"""
     t_total = int(data["num_ticks"])
@@ -75,6 +88,9 @@ def compute_move_target_labels(data: dict[str, np.ndarray]) -> np.ndarray:
     mc_pt = np.full((t_total, n_max), -1, dtype=np.int16)
     mc_wk[mc_dt[m_ok], mc_sl[m_ok]] = np.asarray(data["mc_wk_tgt"])[m_ok]
     mc_pt[mc_dt[m_ok], mc_sl[m_ok]] = np.asarray(data["mc_pt_tgt"])[m_ok]
+    mc_mv = np.zeros((t_total, n_max), dtype=np.int16)
+    if "mc_mv_tgt" in data:
+        mc_mv[mc_dt[m_ok], mc_sl[m_ok]] = np.asarray(data["mc_mv_tgt"])[m_ok]
 
     # 构造跨帧 successor 图（node_id = t * N + slot），ent_prev 在 packer 中按 object_id 精确给出。
     if t_total > 1:
@@ -123,6 +139,7 @@ def compute_move_target_labels(data: dict[str, np.ndarray]) -> np.ndarray:
         length = len(chain)
         wk_ch = mc_wk[ts, ss].astype(np.int64)
         pt_ch = mc_pt[ts, ss].astype(np.int64)
+        mv_ch = mc_mv[ts, ss].astype(np.int64)
         is_ev = np.isin(wk_ch, seek_arr) & (pt_ch >= 0)
         ev_idx = np.flatnonzero(is_ev)
         if ev_idx.size == 0:
@@ -152,10 +169,12 @@ def compute_move_target_labels(data: dict[str, np.ndarray]) -> np.ndarray:
         for k, i_pos in enumerate(idxs.tolist()):
             t_i = int(ts[i_pos])
             s_i = int(ss[i_pos])
-            if bool(in_range[k]):
+            if bool(in_range[k]) and (int(mv_ch[i_pos]) == 0 or int(wk_ch[i_pos]) == int(fop[k])):
                 labels[t_i, s_i] = 0
                 continue
             tgt_slot = _lookup_slot(t_i, int(tx[k]), int(ty[k]), int(sig_t[k]))
+            if tgt_slot < 0:
+                tgt_slot = _trace_slot_back(int(t_ev[k]), int(slot_ev[k]), t_i, slot_prev)
             if tgt_slot >= 0 and tgt_slot != s_i:
                 labels[t_i, s_i] = np.int16(tgt_slot + 1)
             else:

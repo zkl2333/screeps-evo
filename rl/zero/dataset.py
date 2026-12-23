@@ -36,6 +36,7 @@ from zero.schema import (
     SPAWN_OP_TO_IDX,
     SPATIAL_CHANNELS,
     STRUCTURE_TO_IDX,
+    WORK_OP_TO_IDX,
     entity_feature_dim,
     global_feature_dim,
 )
@@ -374,14 +375,40 @@ class SequenceChunkDataset(Dataset[dict[str, torch.Tensor]]):
         oversample_remove: int = 6,
         oversample_start: int = 10,
         augment_d4: bool = False,
+        phase_balanced: bool = False,
+        rcl1_ratio: float = 0.35,
+        build_ratio: float = 0.15,
+        rcl2_general_ratio: float = 0.50,
+        sampler_seed: int = 42,
     ) -> None:
         self.shards = shards
         self.seq_len = seq_len
         self.stride = stride
         self.augment_d4 = augment_d4
+        self.phase_balanced = bool(phase_balanced)
+        self.phase_targets = (float(rcl1_ratio), float(build_ratio), float(rcl2_general_ratio))
         self.base_windows: list[tuple[int, int]] = []
         self.indices: list[tuple[int, int]] = []
         self.event_stats = {"build_win": 0, "spawn_win": 0, "remove_win": 0, "tower_win": 0, "start_win": 0}
+        self.phase_buckets: dict[str, list[int]] = {"rcl1": [], "rcl2_build": [], "rcl2_general": []}
+
+        if self.phase_balanced:
+            pool: list[tuple[int, int]] = []
+            for ei, sh in enumerate(shards):
+                t_rcl2 = rcl1_end_tick(sh.data)
+                for st, ph in classify_episode_windows(sh, self.seq_len, self.stride, t_rcl2):
+                    self.base_windows.append((ei, st))
+                    self.phase_buckets[ph].append(len(pool))
+                    pool.append((ei, st))
+            pos_indices = build_phase_balanced_indices(
+                self.phase_buckets, self.phase_targets, total_samples=max(len(pool), 1), seed=sampler_seed
+            )
+            self.indices = [pool[i] for i in pos_indices]
+            self.event_stats.update(
+                start_win=len(self.phase_buckets["rcl1"]),
+                build_win=len(self.phase_buckets["rcl2_build"]),
+            )
+            return
 
         for ei, sh in enumerate(shards):
             max_start = max(1, sh.end_tick - seq_len + 1)
@@ -531,6 +558,99 @@ class StatefulStreamBatcher:
     def __iter__(self) -> Iterator[dict[str, torch.Tensor]]:
         while True:
             yield self.next_batch()
+
+
+def rcl1_end_tick(data: dict[str, np.ndarray]) -> int:
+    """返回该分片真实 RCL 1→2 切换帧下标（首帧 RCL>=2 的 tick；未达 RCL2 返回 num_ticks）。"""
+    g = np.asarray(data["globals"])
+    rows = np.nonzero(g[:, 2] > 0.5)[0]
+    return int(rows[0]) if rows.size else int(data["num_ticks"])
+
+
+def classify_episode_windows(
+    sh: EpisodeShard,
+    seq_len: int,
+    stride: int,
+    t_rcl2: int | None = None,
+) -> list[tuple[int, str]]:
+    """将单局窗口 `[st, st+seq_len)` 划分为 `rcl1` / `rcl2_build` / `rcl2_general` 三类。
+
+    - `rcl1`：窗口起点严格在 RCL1→2 切换点之前；
+    - `rcl2_build`：窗口含放工地帧（`btype_tgt > 0`）或含活跃施工工作动作帧（`mc_wk_tgt == build` 且标签合法）；
+    - `rcl2_general`：其余 RCL2 阶段窗口。
+    """
+    cut = int(rcl1_end_tick(sh.data) if t_rcl2 is None else t_rcl2)
+    end_lim = int(sh.end_tick)
+    d = sh.data
+    build_op = WORK_OP_TO_IDX["build"]
+    out: list[tuple[int, str]] = []
+    for st in range(0, max(1, end_lim - seq_len + 1), stride):
+        if st < cut:
+            ph = "rcl1"
+        else:
+            win_end = min(end_lim, st + seq_len)
+            has_site = bool((d["btype_tgt"][st:win_end] > 0).any())
+            c0, c1 = int(d["mc_ptr"][st]), int(d["mc_ptr"][win_end])
+            wk = d["mc_wk_tgt"][c0:c1] if c1 > c0 else np.empty(0, dtype=np.int8)
+            has_build_work = bool((wk == build_op).any())
+            ph = "rcl2_build" if (has_site or has_build_work) else "rcl2_general"
+        out.append((int(st), ph))
+    return out
+
+
+def compute_phase_distribution(shards: list[EpisodeShard], seq_len: int = 32, stride: int = 16) -> dict[str, float | int]:
+    """统计窗口级与帧级阶段配比（纯函数，供数据体检与均衡配比打印）。"""
+    win_counts = {"rcl1": 0, "rcl2_build": 0, "rcl2_general": 0}
+    frame_rcl1 = frame_total = frame_build_op = 0
+    for sh in shards:
+        cut = rcl1_end_tick(sh.data)
+        t_eff = int(sh.end_tick)
+        frame_rcl1 += min(cut, t_eff)
+        frame_total += t_eff
+        frame_build_op += int((sh.data["btype_tgt"][:t_eff] > 0).sum())
+        for _, ph in classify_episode_windows(sh, seq_len, stride, cut):
+            win_counts[ph] += 1
+    tot_w = max(1, sum(win_counts.values()))
+    return {
+        "windows": win_counts,
+        "win_share_rcl1": win_counts["rcl1"] / tot_w,
+        "win_share_build": win_counts["rcl2_build"] / tot_w,
+        "win_share_rcl2_general": win_counts["rcl2_general"] / tot_w,
+        "frame_rcl1_share": frame_rcl1 / max(1, frame_total),
+        "frame_build_site_count": frame_build_op,
+    }
+
+
+def build_phase_balanced_indices(
+    buckets: dict[str, list[int]],
+    ratios: tuple[float, float, float],
+    total_samples: int,
+    seed: int = 42,
+) -> list[int]:
+    """按目标占比 (rcl1, build, general) 从索引桶确定性有放回抽样生成训练下标序列。"""
+    keys = ("rcl1", "rcl2_build", "rcl2_general")
+    non_empty = [k for k in keys if buckets.get(k)]
+    if not non_empty:
+        return []
+    r = np.asarray(ratios, dtype=np.float64)
+    r = np.clip(r, 0.0, None)
+    mask = np.asarray([1.0 if buckets.get(k) else 0.0 for k in keys])
+    w = r * mask
+    if w.sum() <= 0:
+        w = mask
+    w = w / w.sum()
+    rng = np.random.default_rng(seed)
+    out: list[int] = []
+    n_total = max(1, int(total_samples))
+    for key, share in zip(keys, w):
+        cnt = int(round(share * n_total))
+        b = buckets.get(key, [])
+        if not b or cnt <= 0:
+            continue
+        choice = rng.integers(0, len(b), size=cnt)
+        out.extend(int(b[int(i)]) for i in choice)
+    rng.shuffle(out)
+    return out
 
 
 def apply_rcl2_curriculum(shards: list[EpisodeShard], post_ticks: int = 300) -> list[EpisodeShard]:
