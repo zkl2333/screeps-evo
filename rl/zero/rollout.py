@@ -19,6 +19,7 @@ from zero.schema import (
     MAX_TICKS,
     POST_RCL3_TICKS,
     SPAWN_OP_TO_IDX,
+    WORK_OP_TO_IDX,
     cumulative_controller_energy,
 )
 
@@ -95,6 +96,7 @@ def evaluate_single_seed(
         "buildSite": 0,
         "remove": 0,
         "towerAct": 0,
+        "dismantle": 0,
     }
     first_spawn_energy: int | None = None
     spawn_energies: list[int] = []
@@ -156,6 +158,9 @@ def evaluate_single_seed(
                     action_counts["spawnRenew"] += 1
                 elif sa.spawn_op == SPAWN_OP_TO_IDX["recycleCreep"]:
                     action_counts["spawnRecycle"] += 1
+            for ca in actions.creeps.values():
+                if ca.work_op == WORK_OP_TO_IDX["dismantle"]:
+                    action_counts["dismantle"] += 1
             if actions.build_type > 0:
                 action_counts["buildSite"] += 1
             if actions.remove_ptr > 0:
@@ -234,6 +239,7 @@ def evaluate_single_seed(
         "creepsEverAdjacentToSource": len(adjacent_creep_ids),
         "pathStats": dict(path_cache.stats),
         "aliveWorkPartsEnd": int(end_snap.get("aliveWorkParts", 0)),
+        "endCreepCount": sum(1 for c in end_snap.get("creeps", []) if c.get("user") == end_snap.get("userId")),
         "actionCounts": action_counts,
         "firstSpawnEnergy": first_spawn_energy,
         "meanSpawnEnergy": round(statistics.mean(spawn_energies), 1) if spawn_energies else None,
@@ -329,4 +335,6 @@ def summarize_eval(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "tRcl3Min": min(times) if times else None,
         "tRcl3Max": max(times) if times else None,
         "meanEndCumEnergy": round(statistics.mean(int(r.get("endCumulativeEnergy", 0)) for r in rows), 1) if rows else 0.0,
+        "meanDismantle": round(statistics.mean(int(r.get("actionCounts", {}).get("dismantle", 0)) for r in rows), 2) if rows else 0.0,
+        "meanBuildSite": round(statistics.mean(int(r.get("actionCounts", {}).get("buildSite", 0)) for r in rows), 2) if rows else 0.0,
     }

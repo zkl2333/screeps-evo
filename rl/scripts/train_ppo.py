@@ -70,11 +70,30 @@ def _load_seed_pools(baseline_path: Path, use_packed_seeds: bool = True) -> tupl
     return train_list, val_seeds
 
 
-def _val_score_key(summary: dict[str, Any]) -> tuple[int, float, float]:
+def _val_score_key(summary: dict[str, Any]) -> tuple[int, int, float, int, float]:
     passed = int(summary["steadyPassed"])
+    rcl3 = int(summary.get("reachedRcl3", 0))
     med = float(summary["tRcl3Median"]) if summary["tRcl3Median"] is not None else 1e9
+    rcl2 = int(summary.get("reachedRcl2", 0))
     mean_e = float(summary.get("meanEndCumEnergy", 0.0))
-    return (passed, -med, mean_e)
+    return (passed, rcl3, -med, rcl2, mean_e)
+
+
+def _format_eval_row(row: dict[str, Any]) -> dict[str, Any]:
+    ac = row.get("actionCounts", {})
+    return {
+        "seed": row["seed"],
+        "maxRcl": row["maxRcl"],
+        "tRcl2": row.get("tRcl2"),
+        "tRcl3": row.get("tRcl3"),
+        "passed": bool(row.get("steadyPassed", row.get("passed", False))),
+        "cumE": row.get("endCumulativeEnergy", row.get("cumE", 0)),
+        "endCreep": row.get("endCreepCount"),
+        "spC": ac.get("spawnCreate", 0),
+        "rcC": ac.get("spawnRecycle", 0),
+        "bdC": ac.get("buildSite", 0),
+        "disC": ac.get("dismantle", 0),
+    }
 
 
 def _linear_anneal(start: float, end: float, cur: int, total: int) -> float:
@@ -225,9 +244,9 @@ def _eval_and_save(
     tmp_ckpt: Path,
     eval_workers: int,
     eval_temps: tuple[float, float, float, float, float],
-    best_key: tuple[int, float, float],
+    best_key: tuple[int, int, float, int, float],
     meta: dict[str, Any],
-) -> tuple[dict[str, Any], tuple[int, float, float], bool]:
+) -> tuple[dict[str, Any], tuple[int, int, float, int, float], bool]:
     t0 = time.perf_counter()
     export_fp16_checkpoint(ac.policy, str(tmp_ckpt), meta=meta)
     rows = evaluate_seeds_parallel(
@@ -239,15 +258,7 @@ def _eval_and_save(
     )
     summary = summarize_eval(rows)
     summary["wallSeconds"] = round(time.perf_counter() - t0, 2)
-    summary["rows"] = [
-        {
-            "seed": r["seed"], "maxRcl": r["maxRcl"], "tRcl3": r["tRcl3"],
-            "passed": r["steadyPassed"], "cumE": r["endCumulativeEnergy"],
-            "spC": r["actionCounts"]["spawnCreate"], "rcC": r["actionCounts"]["spawnRecycle"],
-            "bdC": r["actionCounts"]["buildSite"],
-        }
-        for r in rows
-    ]
+    summary["rows"] = [_format_eval_row(r) for r in rows]
     key = _val_score_key(summary)
     improved = key > best_key
     if improved:
@@ -286,8 +297,8 @@ def main() -> None:
     p.add_argument("--train-max-ticks", type=int, default=MAX_TICKS)
     p.add_argument("--shaping-scale", type=float, default=1.0)
     p.add_argument("--eval-every", type=int, default=20)
-    p.add_argument("--eval-workers", type=int, default=8)
-    p.add_argument("--eval-temps", default="0.0,0.35,0.35,0.0,0.0", help="all,spawn,build,body,bxy")
+    p.add_argument("--eval-workers", type=int, default=4)
+    p.add_argument("--eval-temps", default="0.0,0.0,0.0,0.0,0.0", help="all,spawn,build,body,bxy")
     p.add_argument("--rollout-temps", default="0.8,0.6,0.7,0.4,0.6", help="mv/wk/pt,spawn,build,body,bxy")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--bench-seconds", type=float, default=0.0)
@@ -320,7 +331,7 @@ def main() -> None:
     ac.disable_dropout()
     ac.eval()
     start_iter = 1
-    best_key: tuple[int, float, float] = (-1, -1e9, -1e9)
+    best_key: tuple[int, int, float, int, float] = (-1, -1, -1e9, -1, -1e9)
     if args.resume and (root / args.resume).exists():
         ck = torch.load(root / args.resume, map_location="cpu", weights_only=False)
         ac.load_state_dict(ck["ac_state"])
