@@ -8,13 +8,21 @@ from bridge.vec_env import MAX_LINK_SLOTS, MAX_SPAWN_SLOTS, MAX_TOWER_SLOTS
 from zero.heads import safe_masked_log_softmax
 from zero.model import ScreepsZeroNet
 from zero.ppo_actor import ZeroActorCritic
-from zero.ppo_body import HeadTemps, categorical_kl, masked_cat_eval
+from zero.ppo_body import PPO_HEAD_NAMES, HeadTemps, categorical_kl, masked_cat_eval
 from zero.ppo_buffer import PPOConfig, PPOLossStats, RolloutBuffer, compute_gae
 from zero.schema import MAX_CREEP_SIZE, ROOM_SIZE, SPAWN_OP_TO_IDX
 
-__all__ = ["DEFAULT_HEAD_WEIGHTS", "PPOConfig", "PPOLossStats", "RolloutBuffer", "compute_gae", "evaluate_ppo_chunk"]
+__all__ = [
+    "DEFAULT_ENTROPY_WEIGHTS",
+    "DEFAULT_HEAD_WEIGHTS",
+    "PPOConfig",
+    "PPOLossStats",
+    "RolloutBuffer",
+    "compute_gae",
+    "evaluate_ppo_chunk",
+]
 
-# 各动作子头在策略损失 / 熵正则中的相对权重（平衡高频 creep 与低频 spawn/build 决策）。
+# 各动作子头在策略损失 / KL 锚点中的相对权重（平衡高频 creep 与低频 spawn/build 决策）。
 DEFAULT_HEAD_WEIGHTS: dict[str, float] = {
     "move_target": 1.0,
     "work_op": 1.0,
@@ -28,6 +36,25 @@ DEFAULT_HEAD_WEIGHTS: dict[str, float] = {
     "link_target": 0.6,
     "build_type": 1.2,
     "build_xy": 1.0,
+    "remove_ptr": 0.8,
+}
+
+# 各动作子头在归一化熵正则中的独立权重（与 PG/KL 权重解耦）：
+# build_xy 熵权重严格为 0，杜绝切到非 noop build_type 白嫖 2500 格熵分的套利；
+# body_seq 熵权重压低到 0.1，防止强熵正则把已学出的健康身体拉回随机乱拼。
+DEFAULT_ENTROPY_WEIGHTS: dict[str, float] = {
+    "move_target": 1.0,
+    "work_op": 1.0,
+    "creep_ptr": 0.8,
+    "spawn_op": 1.0,
+    "spawn_dir": 0.6,
+    "body_seq": 0.1,
+    "spawn_ptr": 0.6,
+    "tower_op": 0.8,
+    "tower_ptr": 0.8,
+    "link_target": 0.6,
+    "build_type": 1.0,
+    "build_xy": 0.0,
     "remove_ptr": 0.8,
 }
 
@@ -113,10 +140,12 @@ def evaluate_ppo_chunk(
     actor_enabled: bool = True,
     head_weights: dict[str, float] | None = None,
     record_head_diffs: bool = False,
+    entropy_weights: dict[str, float] | None = None,
 ) -> PPOLossStats:
     """在 float32 下严格重算一个 (B, T_c) 序列块的全部复合动作 log_prob / V / KL / PPO loss。"""
     device = next(ac.parameters()).device
     hw = head_weights or DEFAULT_HEAD_WEIGHTS
+    ew = dict(DEFAULT_ENTROPY_WEIGHTS) if entropy_weights is None else {**DEFAULT_ENTROPY_WEIGHTS, **entropy_weights}
 
     sp = chunk["spatial"].to(device=device, dtype=torch.float32)
     en = chunk["entities"].to(device=device, dtype=torch.float32)
@@ -166,8 +195,11 @@ def evaluate_ppo_chunk(
     keys = ac.policy.heads.encode_keys(e_flat)
     adv_flat = adv_seq.reshape(bt)
     zero = vf_loss.new_zeros(())
-    pg_num = ent_num = kl_num = akl_num = clip_num = w_den = tot_cnt = max_err = zero
+    pg_num = ent_num = kl_num = akl_num = clip_num = w_den = ent_den = tot_cnt = max_err = zero
     head_diffs: dict[str, float] = {}
+    h_idx = {name: i for i, name in enumerate(PPO_HEAD_NAMES)}
+    h_ent_vals: list[torch.Tensor] = [zero for _ in PPO_HEAD_NAMES]
+    h_ent_cnts: list[torch.Tensor] = [zero for _ in PPO_HEAD_NAMES]
 
     def _accum(
         name: str,
@@ -179,7 +211,7 @@ def evaluate_ppo_chunk(
         mask: torch.Tensor | None,
         kl_direct: torch.Tensor | None = None,
     ) -> None:
-        nonlocal pg_num, ent_num, kl_num, akl_num, clip_num, w_den, tot_cnt, max_err
+        nonlocal pg_num, ent_num, kl_num, akl_num, clip_num, w_den, ent_den, tot_cnt, max_err
         old_lp = chunk[f"lp_{name}"].to(device=device, dtype=torch.float32).reshape(new_lp.shape)
         old_act = chunk[f"act_{name}"].to(device=device, dtype=torch.bool).reshape(active.shape)
         eff = active & old_act
@@ -197,12 +229,19 @@ def evaluate_ppo_chunk(
         # 训练路径默认零 .item() GPU->CPU 同步；仅在单测/诊断传 record_head_diffs=True 时逐头读回。
         has_t = cnt > 0
         w = float(hw.get(name, 1.0))
+        w_ent = float(ew.get(name, 1.0))
         w_eff = torch.where(has_t, pg_s.new_tensor(w), pg_s.new_tensor(0.0))
+        w_ent_eff = torch.where(has_t, ent_s.new_tensor(w_ent), ent_s.new_tensor(0.0))
         inv_c = 1.0 / cnt.clamp(min=1.0)
         pg_num = pg_num + w_eff * (pg_s * inv_c)
-        ent_num = ent_num + w_eff * (ent_s * inv_c)
+        ent_num = ent_num + w_ent_eff * (ent_s * inv_c)
         kl_num = kl_num + w_eff * (kl_s * inv_c)
         w_den = w_den + w_eff
+        ent_den = ent_den + w_ent_eff
+        hi = h_idx[name]
+        has_t_f = has_t.to(dtype=torch.float32)
+        h_ent_vals[hi] = h_ent_vals[hi] + (ent_s * inv_c) * has_t_f
+        h_ent_cnts[hi] = h_ent_cnts[hi] + has_t_f
         akl_num = akl_num + akl_s
         clip_num = clip_num + cl_s
         tot_cnt = tot_cnt + cnt
@@ -337,12 +376,13 @@ def evaluate_ppo_chunk(
 
     denom = w_den.clamp(min=1.0)
     pg_loss = pg_num / denom
-    entropy = ent_num / denom
+    entropy = ent_num / ent_den.clamp(min=1e-8)
     kl_bc = kl_num / denom
     approx_kl = akl_num / tot_cnt.clamp(min=1.0)
     clip_frac = clip_num / tot_cnt.clamp(min=1.0)
     total_loss = pg_loss + cfg.vf_coef * vf_loss - cfg.ent_coef * entropy + cfg.kl_bc_coef * kl_bc
+    head_ents = torch.stack(h_ent_vals) / torch.stack(h_ent_cnts).clamp(min=1.0)
     return PPOLossStats(
         total_loss, pg_loss, vf_loss, entropy, kl_bc, approx_kl, clip_frac, max_err,
-        head_diffs, last_rh, last_ch, bc_last_rh, bc_last_ch,
+        head_diffs, last_rh, last_ch, bc_last_rh, bc_last_ch, head_ents=head_ents,
     )

@@ -30,7 +30,8 @@ from zero.learner_bc import (
 )
 from zero.model import ScreepsZeroNet, count_parameters
 from zero.ppo_actor import HeadTemps, ZeroActorCritic
-from zero.ppo_loss import PPOConfig, RolloutBuffer, evaluate_ppo_chunk
+from zero.ppo_body import PPO_HEAD_NAMES
+from zero.ppo_loss import DEFAULT_ENTROPY_WEIGHTS, PPOConfig, RolloutBuffer, evaluate_ppo_chunk
 from zero.reward import RewardConfig
 from zero.rollout import evaluate_seeds_parallel, summarize_eval
 from zero.schema import MAX_TICKS, N_MAX_ENTITIES, POST_RCL3_TICKS
@@ -235,6 +236,7 @@ def _run_ppo_update(
     bc_anchor: ScreepsZeroNet | None = None,
     actor_enabled: bool = True,
     adv_norm: bool = True,
+    entropy_weights: dict[str, float] | None = None,
 ) -> dict[str, float]:
     bsz, t_len = data["advantages"].shape
     adv_all = data["advantages"].astype(np.float32)
@@ -243,7 +245,21 @@ def _run_ppo_update(
         from zero.ppo_buffer import normalize_advantages
         adv_all = normalize_advantages(adv_all, float(getattr(cfg, "adv_std_floor", 0.2)))
 
+    body_tok = data.get("sp_body_tok")
+    act_body = data.get("act_body_seq")
+    body_healthy = 0.0
+    if body_tok is not None and act_body is not None and bool(np.any(act_body)):
+        from zero.schema import BODY_PART_TO_IDX
+        bt_np = np.asarray(body_tok)
+        row_active = np.asarray(act_body, dtype=bool)
+        wk_c = (bt_np == (BODY_PART_TO_IDX["work"] + 1)) & row_active[..., None]
+        ca_c = (bt_np == (BODY_PART_TO_IDX["carry"] + 1)) & row_active[..., None]
+        mv_c = (bt_np == (BODY_PART_TO_IDX["move"] + 1)) & row_active[..., None]
+        healthy_rows = wk_c.any(axis=-1) & ca_c.any(axis=-1) & mv_c.any(axis=-1)
+        body_healthy = float(healthy_rows.sum() / max(1, int(row_active.sum())))
+
     pg_l, vf_l, ent_l, kl_l, akl_l, cf_l = [], [], [], [], [], []
+    hent_l: list[np.ndarray] = []
     epochs = cfg.update_epochs if actor_enabled else max(2, cfg.update_epochs)
     stop_early = False
     for ep in range(epochs):
@@ -261,6 +277,7 @@ def _run_ppo_update(
                 bc_anchor=bc_anchor if (actor_enabled and cfg.kl_bc_coef > 0.0) else None,
                 bc_init_room_h=bc_rh, bc_init_creep_h=bc_ch,
                 adv_override=adv_c, actor_enabled=actor_enabled,
+                entropy_weights=entropy_weights,
             )
             opt.zero_grad(set_to_none=True)
             stats.total_loss.backward()
@@ -273,6 +290,8 @@ def _run_ppo_update(
                 bc_rh = stats.bc_last_room_h
                 bc_ch = stats.bc_last_creep_h
 
+            if stats.head_ents is not None:
+                hent_l.append(stats.head_ents.detach().cpu().numpy())
             pg_l.append(float(stats.pg_loss.detach().cpu().item()))
             vf_l.append(float(stats.vf_loss.detach().cpu().item()))
             ent_l.append(float(stats.entropy.detach().cpu().item()))
@@ -286,7 +305,7 @@ def _run_ppo_update(
         if stop_early:
             break
 
-    return {
+    out_stats = {
         "pg": float(np.mean(pg_l)) if pg_l else 0.0,
         "vf": float(np.mean(vf_l)) if vf_l else 0.0,
         "ent": float(np.mean(ent_l)) if ent_l else 0.0,
@@ -295,7 +314,13 @@ def _run_ppo_update(
         "clip": float(np.mean(cf_l)) if cf_l else 0.0,
         "adv_std": adv_std_raw,
         "val_mean": float(data["old_values"].mean()),
+        "bodyHealthy": body_healthy,
     }
+    if hent_l:
+        h_mean = np.mean(np.stack(hent_l, axis=0), axis=0)
+        for i, name in enumerate(PPO_HEAD_NAMES):
+            out_stats[f"ent_{name}"] = float(h_mean[i])
+    return out_stats
 
 
 def _eval_and_save(
@@ -329,7 +354,37 @@ def _eval_and_save(
     return summary, best_key, improved
 
 
-def main() -> None:
+def parse_ent_weight_overrides(raw: str) -> dict[str, float]:
+    """解析分头熵权重覆盖（JSON dict 或 k=v,k=v），合并到 DEFAULT_ENTROPY_WEIGHTS 上。"""
+    text = (raw or "").strip()
+    if not text:
+        return dict(DEFAULT_ENTROPY_WEIGHTS)
+    out: dict[str, float] = {}
+    if text.startswith("{"):
+        obj = json.loads(text)
+        if not isinstance(obj, dict):
+            raise ValueError("--ent-weight-overrides JSON 必须是对象")
+        for k, v in obj.items():
+            out[str(k)] = float(v)
+    else:
+        for part in text.split(","):
+            tok = part.strip()
+            if not tok:
+                continue
+            if "=" not in tok:
+                raise ValueError(f"--ent-weight-overrides 片段 {tok!r} 缺少 '='")
+            k, v = tok.split("=", 1)
+            out[k.strip()] = float(v)
+    unknown = sorted(set(out) - set(PPO_HEAD_NAMES))
+    if unknown:
+        raise ValueError(f"--ent-weight-overrides 含未知动作头 {unknown}，合法头为 {list(PPO_HEAD_NAMES)}")
+    for k, v in out.items():
+        if not np.isfinite(v) or v < 0.0:
+            raise ValueError(f"--ent-weight-overrides[{k}]={v} 必须是非负有限数")
+    return {**DEFAULT_ENTROPY_WEIGHTS, **out}
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="M2 免 V8 并行在线 PPO 竞速训练器。")
     p.add_argument("--init-ckpt", default="checkpoints/m1_bc_best.pt")
     p.add_argument("--resume", default="", help="恢复 full latest_ppo.pt 状态。")
@@ -355,7 +410,8 @@ def main() -> None:
     p.add_argument("--target-kl", type=float, default=0.05)
     p.add_argument("--bc-aux-coef", type=float, default=0.0)
     p.add_argument("--bc-aux-every", type=int, default=2)
-    p.add_argument("--stagnation-ticks", type=int, default=1500)
+    p.add_argument("--stagnation-ticks", type=int, default=0, help="无进展早停 tick 阈值；0 表示关闭（短局默认关闭）。")
+    p.add_argument("--stagnation-penalty", type=float, default=-8.0, help="仅当 --stagnation-ticks > 0 时生效的停滞终局惩罚。")
     p.add_argument("--train-max-ticks", type=int, default=MAX_TICKS)
     p.add_argument("--eval-max-ticks", type=int, default=MAX_TICKS)
     p.add_argument("--train-seeds", default="", help="逗号分隔训练种子（0 < s < 500），留空用默认池。")
@@ -364,10 +420,16 @@ def main() -> None:
     p.add_argument("--eval-every", type=int, default=20)
     p.add_argument("--eval-workers", type=int, default=4)
     p.add_argument("--eval-temps", default="0.0,0.0,0.0,0.0,0.0", help="all,spawn,build,body,bxy")
-    p.add_argument("--rollout-temps", default="0.8,0.6,0.7,0.4,0.6", help="mv/wk/pt,spawn,build,body,bxy")
+    p.add_argument("--rollout-temps", default="0.8,0.6,0.7,0.25,0.6", help="mv/wk/pt,spawn,build,body,bxy")
+    p.add_argument("--body-temp", type=float, default=None, help="显式覆盖 body_seq 采样温度（rollout 与 TBPTT 共享）。")
+    p.add_argument("--ent-weight-overrides", default="", help="分头归一化熵权重覆盖，如 build_xy=0.0,body_seq=0.1 或 JSON。")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--bench-seconds", type=float, default=0.0)
-    args = p.parse_args()
+    return p
+
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
 
     _set_seed(args.seed)
     root = repo_root()
@@ -386,11 +448,17 @@ def main() -> None:
     val_seeds = custom_val or default_val
 
     rt = [float(x) for x in args.rollout_temps.split(",")]
+    assert len(rt) == 5, "--rollout-temps 需要 5 个逗号分隔浮点数：mv/wk/pt,spawn,build,body,bxy"
+    body_t = float(args.body_temp) if args.body_temp is not None else rt[3]
     temps = HeadTemps(
-        move=rt[0], work=rt[0], creep_ptr=rt[0], spawn_op=rt[1], spawn_dir=rt[3],
-        body=rt[3], spawn_ptr=rt[3], tower=rt[1], link=rt[1],
+        move=rt[0], work=rt[0], creep_ptr=rt[0], spawn_op=rt[1], spawn_dir=body_t,
+        body=body_t, spawn_ptr=body_t, tower=rt[1], link=rt[1],
         build_type=rt[2], build_xy=rt[4], remove=rt[2],
     )
+    try:
+        ent_weights = parse_ent_weight_overrides(args.ent_weight_overrides)
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise SystemExit(str(exc)) from exc
     eval_temps = tuple(float(x) for x in args.eval_temps.split(","))
     assert len(eval_temps) == 5
 
@@ -427,7 +495,11 @@ def main() -> None:
             bc_ds = SequenceChunkDataset(shards, seq_len=args.chunk_len, stride=args.chunk_len, oversample_build=2, oversample_spawn=2, oversample_remove=2)
             print(f"Loaded BC anchor aux dataset: {len(shards)} shards, {len(bc_ds)} windows (seed < 500)", file=sys.stderr)
 
-    reward_cfg = RewardConfig(stagnation_ticks=args.stagnation_ticks, shaping_scale=args.shaping_scale)
+    reward_cfg = RewardConfig(
+        stagnation_ticks=args.stagnation_ticks,
+        stagnation_penalty=args.stagnation_penalty,
+        shaping_scale=args.shaping_scale,
+    )
     actor_opt = torch.optim.AdamW(
         [
             {"params": list(ac.policy.parameters()), "lr": args.actor_lr, "weight_decay": 1e-5},
@@ -496,6 +568,7 @@ def main() -> None:
                 stats = _run_ppo_update(
                     ac, critic_opt if is_warmup else actor_opt, data, irh, ich, temps, cfg, device,
                     bc_anchor=None if is_warmup else bc_anchor, actor_enabled=not is_warmup,
+                    entropy_weights=ent_weights,
                 )
                 bc_aux_loss = 0.0
                 if not is_warmup and bc_ds is not None and args.bc_aux_coef > 0.0 and (it % args.bc_aux_every == 0):
@@ -515,9 +588,12 @@ def main() -> None:
                 ep_log = {}
                 if recent_eps:
                     window = recent_eps[-16:]
+                    rcl2_ticks = [float(e["tRcl2"]) for e in window if e.get("tRcl2") is not None]
                     ep_log = {
                         "nEp": len(eps),
                         "maxRcl": max(e["maxRcl"] for e in window),
+                        "nRcl2": sum(1 for e in window if int(e["maxRcl"]) >= 2),
+                        "meanTRcl2": round(float(np.mean(rcl2_ticks)), 1) if rcl2_ticks else None,
                         "meanCumE": round(float(np.mean([e["endCumEnergy"] for e in window])), 1),
                         "nPass": sum(1 for e in window if e["steadyPassed"]),
                         "meanSp": round(float(np.mean([e["spawnCreates"] for e in window])), 1),

@@ -292,6 +292,7 @@ def _worker_main(
     terrain = ""
     path_cache = PathCache("0" * 2500)
     ep_max_rcl = 1
+    ep_t_rcl2: int | None = None
     ep_spawn_creates = 0
     ep_build_sites = 0
     ep_recycles = 0
@@ -306,7 +307,7 @@ def _worker_main(
 
     def _reset_local(seed: int) -> dict[str, np.ndarray]:
         nonlocal pipe, cur_seed, cur_snap, cur_obs, cur_packed, prev_id_to_idx, terrain
-        nonlocal ep_max_rcl, ep_spawn_creates, ep_build_sites, ep_recycles
+        nonlocal ep_max_rcl, ep_t_rcl2, ep_spawn_creates, ep_build_sites, ep_recycles
         cur_seed = int(seed)
         if pipe is None:
             pipe = ZeroSimPipe(seed=cur_seed, max_ticks=max_ticks, post_rcl3_ticks=post_rcl3_ticks)
@@ -322,6 +323,7 @@ def _worker_main(
         cur_packed = pack_obs_and_masks(cur_snap, cur_obs, masks, prev_id_to_idx)
         prev_id_to_idx = dict(cur_obs.entity_id_to_idx)
         ep_max_rcl = 1
+        ep_t_rcl2 = None
         ep_spawn_creates = 0
         ep_build_sites = 0
         ep_recycles = 0
@@ -362,6 +364,8 @@ def _worker_main(
                 next_snap = resp["snapshot"]
                 ctrl = next_snap.get("controller") or {}
                 ep_max_rcl = max(ep_max_rcl, int(ctrl.get("level", 1)))
+                if ep_t_rcl2 is None and int(ctrl.get("level", 1)) >= 2:
+                    ep_t_rcl2 = int(next_snap.get("tick", 0))
                 env_done = bool(resp["done"])
                 env_passed = bool(resp["passed"])
                 env_t_rcl3 = resp.get("tRcl3")
@@ -388,6 +392,7 @@ def _worker_main(
                         "seed": cur_seed,
                         "endTick": end_tick,
                         "maxRcl": ep_max_rcl,
+                        "tRcl2": ep_t_rcl2,
                         "tRcl3": tracker.t_rcl3,
                         "steadyPassed": bool(env_passed and rinfo.terminated),
                         "stagnated": rinfo.stagnated,

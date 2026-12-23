@@ -154,3 +154,4 @@ class PPOLossStats:
     last_creep_h: torch.Tensor
     bc_last_room_h: torch.Tensor | None
     bc_last_creep_h: torch.Tensor | None
+    head_ents: torch.Tensor | None = None

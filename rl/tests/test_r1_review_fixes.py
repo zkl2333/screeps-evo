@@ -218,9 +218,8 @@ def test_default_checkpoint_loads_in_all_entrypoints():
     import inspect
     import scripts.train_ppo as tp
     import scripts.build_report as br
-    src_tp = inspect.getsource(tp.main)
+    assert tp.build_arg_parser().parse_args([]).init_ckpt == "checkpoints/m1_bc_best.pt"
     src_br = inspect.getsource(br.main)
-    assert '"--init-ckpt", default="checkpoints/m1_bc_best.pt"' in src_tp
     assert '"--ckpt", default="checkpoints/m1_bc_best.pt"' in src_br
 
     # 跑一次 ZeroActorCritic 前向确认 PPO 包装结构兼容

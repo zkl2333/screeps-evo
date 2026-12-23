@@ -46,7 +46,7 @@ class HeadTemps:
     creep_ptr: float = 0.8
     spawn_op: float = 0.6
     spawn_dir: float = 0.5
-    body: float = 0.4
+    body: float = 0.25
     spawn_ptr: float = 0.5
     tower: float = 0.6
     link: float = 0.6
@@ -80,16 +80,18 @@ def masked_cat_eval(
     valid: torch.Tensor,
     temp: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """在 float32 掩码分布下计算 (logp, entropy, active_mask, log_probs)。候选数 <= 1 时严格置零。"""
+    """在 float32 掩码分布下计算 (logp, 归一化熵 H/ln(K_valid), active_mask, log_probs)。候选数 <= 1 时严格置零。"""
     t_eff = max(1e-3, float(temp))
     mask_b = mask.to(dtype=torch.bool)
+    k_valid = mask_b.sum(dim=-1)
     log_p = safe_masked_log_softmax(logits.float() / t_eff, mask_b, dim=-1)
-    active = valid.to(dtype=torch.bool) & (mask_b.sum(dim=-1) > 1)
+    active = valid.to(dtype=torch.bool) & (k_valid > 1)
     act_c = action.to(dtype=torch.long).clamp(min=0, max=logits.shape[-1] - 1)
     logp = log_p.gather(dim=-1, index=act_c.unsqueeze(-1)).squeeze(-1) * active.to(dtype=torch.float32)
     probs = log_p.exp() * mask_b.to(dtype=torch.float32)
     safe_lp = log_p.masked_fill(~mask_b, 0.0)
-    ent = -(probs * safe_lp).sum(dim=-1) * active.to(dtype=torch.float32)
+    norm = torch.log(k_valid.to(dtype=torch.float32).clamp(min=2.0))
+    ent = (-(probs * safe_lp).sum(dim=-1) / norm).clamp(0.0, 1.0) * active.to(dtype=torch.float32)
     return logp, ent, active, log_p
 
 
