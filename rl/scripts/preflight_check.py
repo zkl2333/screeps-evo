@@ -1,6 +1,6 @@
 """一键开训前硬体检脚本：Gate ① 标签/掩码闭环、Gate ② 物理合法一致、Gate ③ 阶段配比、Gate ⑤ 奖励红线与 PPO 冒烟。
 
-默认模式约 30~60 秒；`--with-overfit-seed N` 额外运行 Gate ④ 单图过拟合（单次严格 ≤5 分钟，不触碰 val/test）。
+默认模式约 12~20 秒（Gate ①②③⑤）；`--with-overfit-seed N` 额外运行 Gate ④ 单图过拟合（单次训练严格 <5 分钟，不触碰 val/test）。
 任一启用体检闸失败返回非 0 退出码。
 """
 
@@ -62,6 +62,16 @@ def compute_gate1_passed(a_off: dict[str, Any], a_par: dict[str, Any], oracle_il
     )
 
 
+def overfit_subprocess_env(root: Path, base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """构造 Gate ④ 训练子进程环境：PYTHONPATH 首项固定为当前 worktree 的 rl/ 根，避免导入其他 worktree 代码。"""
+    env = dict(os.environ if base_env is None else base_env)
+    root_str = str(root.resolve())
+    old_pp = env.get("PYTHONPATH", "")
+    parts = [p for p in old_pp.split(os.pathsep) if p and Path(p).resolve() != root.resolve()]
+    env["PYTHONPATH"] = os.pathsep.join([root_str, *parts])
+    return env
+
+
 def _run_overfit_gate(seed: int, budget_seconds: float, init_ckpt: str) -> dict[str, Any]:
     """Gate ④：单图过拟合训练（硬时间墙 <300s）+ 纯贪心 10,000 tick 真实仿真闭环。"""
     t0 = time.perf_counter()
@@ -93,7 +103,10 @@ def _run_overfit_gate(seed: int, budget_seconds: float, init_ckpt: str) -> dict[
     train_wall = 0.0
     timed_out = False
     with train_log.open("w", encoding="utf-8") as lf:
-        proc = subprocess.Popen(cmd, cwd=str(ROOT), stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+        proc = subprocess.Popen(
+            cmd, cwd=str(ROOT), env=overfit_subprocess_env(ROOT),
+            stdout=lf, stderr=subprocess.STDOUT, start_new_session=True,
+        )
         t_train0 = time.perf_counter()
         while proc.poll() is None:
             if time.perf_counter() - t_train0 >= budget:
@@ -138,9 +151,15 @@ def _run_overfit_gate(seed: int, budget_seconds: float, init_ckpt: str) -> dict[
         "buildSite": ev["actionCounts"]["buildSite"],
         "builtExtensions": ev.get("builtExtensions", 0),
         "cumE": ev.get("cumE", ev.get("endCumulativeEnergy", 0)),
+        "sourceEnergySpent": ev.get("sourceEnergySpent", 0),
+        "harvestedCreepEnergy": ev.get("harvestedCreepEnergy", 0),
+        "creepsHatched": ev.get("creepsHatched", ev.get("endCreepCount", 0)),
+        "illegalIntents": ev.get("illegalIntents", 0),
+        "spawnCreate": ev["actionCounts"].get("spawnCreate", 0),
         "dismantle": ev["actionCounts"]["dismantle"],
         "evalWallSeconds": ev.get("wallSeconds"),
         "ckpt": str(best_out.relative_to(ROOT)),
+        "endTick": ev.get("endTick"),
         "totalGateWallSeconds": round(time.perf_counter() - t0, 2),
     }
 
@@ -251,7 +270,8 @@ def main() -> int:
                 f"Gate④ 单图(seed {ov_seed})过拟合验收",
                 ov["passed"],
                 f"tRcl2={ov['tRcl2']} tRcl3={ov['tRcl3']} maxRcl={ov['maxRcl']} steadyPassed={ov['steadyPassed']} "
-                f"buildSite={ov['buildSite']} builtExt={ov['builtExtensions']} cumE={ov['cumE']} dismantle={ov['dismantle']} "
+                f"buildSite={ov['buildSite']} builtExt={ov['builtExtensions']} cumE={ov['cumE']} srcE={ov.get('sourceEnergySpent')} "
+                f"hatched={ov.get('creepsHatched')} spCreate={ov.get('spawnCreate')} illegal={ov.get('illegalIntents')} "
                 f"trainWall={ov['trainWallSeconds']}s evalWall={ov['evalWallSeconds']}s",
                 ov["totalGateWallSeconds"],
             ))

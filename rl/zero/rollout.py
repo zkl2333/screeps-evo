@@ -11,6 +11,7 @@ import torch
 
 from bridge.codec import decode_actions_to_intents
 from bridge.env import ZeroSimPipe
+from zero.intent_audit import intents_physical_errors
 from zero.mask import compute_action_masks
 from zero.pathfinder import PathCache
 from zero.model import ScreepsZeroNet
@@ -124,6 +125,8 @@ def evaluate_single_seed(
         harvested_creep_e = 0
         pos_changes = 0
         adjacent_creep_ids: set[str] = set()
+        hatched_creep_ids: set[str] = set()
+        illegal_intents = 0
         room_name = pipe.room
         snap = pipe.last_reset["snapshot"]
         prev_src_e = sum(int(s.get("energy", 0)) for s in snap.get("sources", []))
@@ -173,12 +176,14 @@ def evaluate_single_seed(
             for c in snap.get("creeps", []):
                 if c.get("user") == snap.get("userId"):
                     cid0 = str(c["id"])
+                    hatched_creep_ids.add(cid0)
                     cx0, cy0 = int(c["x"]), int(c["y"])
                     for s0 in snap.get("sources", []):
                         if max(abs(cx0 - int(s0["x"])), abs(cy0 - int(s0["y"]))) <= 1:
                             adjacent_creep_ids.add(cid0)
             prev_cpos = {str(c["id"]): (int(c["x"]), int(c["y"]), int(c.get("energy", 0))) for c in snap.get("creeps", [])}
             intents = decode_actions_to_intents(actions, snap, obs, creep_name_fn=_next_creep_name, path_cache=path_cache)
+            illegal_intents += len(intents_physical_errors(intents, snap, obs, masks))
             resp = pipe.step(intents, strip_non_physical=True)
             snap = resp["snapshot"]
             new_src_e = sum(int(s.get("energy", 0)) for s in snap.get("sources", []))
@@ -243,6 +248,8 @@ def evaluate_single_seed(
         "creepsEverAdjacentToSource": len(adjacent_creep_ids),
         "pathStats": dict(path_cache.stats),
         "aliveWorkPartsEnd": int(end_snap.get("aliveWorkParts", 0)),
+        "illegalIntents": int(illegal_intents),
+        "creepsHatched": len(hatched_creep_ids),
         "builtExtensions": int(built_ext_max),
         "endCreepCount": sum(1 for c in end_snap.get("creeps", []) if c.get("user") == end_snap.get("userId")),
         "actionCounts": action_counts,

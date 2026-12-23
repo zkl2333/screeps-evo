@@ -363,7 +363,11 @@ def slice_episode_chunk(
 
 
 class SequenceChunkDataset(Dataset[dict[str, torch.Tensor]]):
-    """按连续时间窗口切片的 BC 训练集（支持对含工地/孵化/拆撤/开局的关键窗口温和过采样）。"""
+    """按连续时间窗口切片的 BC 训练集（支持对含工地/孵化/拆撤/开局的关键窗口温和过采样）。
+
+    burn_in>0 时每个样本在主窗 `[st, st+seq_len)` 前拼接最多 burn_in 帧连续前缀（不足处在左侧补零），
+    供 compute_bc_loss 以无梯度预热方式初始化 GRU 隐状态，主窗标签长度仍为 seq_len。
+    """
 
     def __init__(
         self,
@@ -380,9 +384,11 @@ class SequenceChunkDataset(Dataset[dict[str, torch.Tensor]]):
         build_ratio: float = 0.15,
         rcl2_general_ratio: float = 0.50,
         sampler_seed: int = 42,
+        burn_in: int = 0,
     ) -> None:
         self.shards = shards
         self.seq_len = seq_len
+        self.burn_in = max(0, int(burn_in))
         self.stride = stride
         self.augment_d4 = augment_d4
         self.phase_balanced = bool(phase_balanced)
@@ -437,7 +443,22 @@ class SequenceChunkDataset(Dataset[dict[str, torch.Tensor]]):
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         ei, st = self.indices[idx]
-        arrs = slice_episode_chunk(self.shards[ei], st, self.seq_len)
+        b_in = min(self.burn_in, int(st))
+        s_start = int(st) - b_in
+        arrs = slice_episode_chunk(
+            self.shards[ei], s_start, b_in + self.seq_len, keep_first_prev=(s_start > 0)
+        )
+        b_pad = self.burn_in - b_in
+        if b_pad > 0:
+            t_len = b_in + self.seq_len
+            padded: dict[str, np.ndarray] = {}
+            for k, v in arrs.items():
+                if isinstance(v, np.ndarray) and v.ndim >= 1 and v.shape[0] == t_len:
+                    padded[k] = np.concatenate([np.zeros((b_pad, *v.shape[1:]), dtype=v.dtype), v], axis=0)
+                else:
+                    padded[k] = v
+            padded["prev_slot"][:b_pad] = -1
+            arrs = padded
         if self.augment_d4:
             arrs = apply_d4_to_chunk(arrs, int(np.random.randint(0, 8)))
         return {k: torch.from_numpy(v) for k, v in arrs.items()}
@@ -496,7 +517,11 @@ class ThreadPrefetchLoader:
 
 
 class StatefulStreamBatcher:
-    """B 路并行流式整局切片器：无重叠连续推进（stride=seq_len），同一局内锁定 D4 变换编号。"""
+    """B 路并行流式整局切片器：无重叠连续推进（stride=seq_len），同一局内锁定 D4 变换编号。
+
+    当分片数少于 batch_size 时，初始各路按局内相位错开起点，避免同一局被复制成 B 条完全锁步的重复流；
+    各路首次进入或整局回绕时 reset_mask=True，续窗通过 keep_first_prev=True 延续跨帧身份链。
+    """
 
     def __init__(
         self,
@@ -521,6 +546,10 @@ class StatefulStreamBatcher:
         self._refill_order()
         for b in range(self.batch_size):
             self._assign_next_episode(b)
+            if len(self.shards) < self.batch_size:
+                sh = self.shards[self._stream_ep[b]]
+                max_off = max(0, sh.end_tick - 1)
+                self._stream_cur[b] = min(max_off, (b * sh.end_tick) // self.batch_size)
 
     def _refill_order(self) -> None:
         perm = self._rng.permutation(len(self.shards)).tolist()

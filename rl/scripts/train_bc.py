@@ -15,6 +15,10 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
+ROOT_DIR = Path(__file__).resolve().parents[1]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
 from bridge.paths import packed_traces_dir, repo_root
 from zero.dataset import (
     SequenceChunkDataset,
@@ -67,6 +71,22 @@ def _set_seed(seed: int) -> None:
     torch.manual_seed(seed)
 
 
+def freeze_trunk_parameters(model: ScreepsZeroNet) -> None:
+    """冻结除动作头（heads.*）外的全部主干与 GRU 参数，消除共享主干上多动作头梯度互扰并省主干反向开销。"""
+    for name, p in model.named_parameters():
+        p.requires_grad_(name.startswith("heads."))
+
+
+def validate_overfit_best_out(best_out: Path, root: Path, only_seed: int | None) -> None:
+    """单图过拟合模式严禁把输出权重写到基线 checkpoints/m1_bc_best.pt（支持绝对路径与相对 root 路径）。"""
+    if only_seed is None:
+        return
+    resolved = best_out if best_out.is_absolute() else root / best_out
+    base_ckpt = (root / "checkpoints" / "m1_bc_best.pt").resolve()
+    if resolved.resolve() == base_ckpt:
+        raise ValueError("单图过拟合严禁覆盖 checkpoints/m1_bc_best.pt，请用 --best-out 指定 data/runs/ 下的隔离路径")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="在 Apple M4 MPS 上训练 M1 行为克隆模型。")
     parser.add_argument("--data-dir", default="data/traces/packed")
@@ -101,6 +121,8 @@ def main() -> None:
     parser.add_argument("--oversample-remove", type=int, default=6)
     parser.add_argument("--oversample-start", type=int, default=12)
     parser.add_argument("--spawn-boost", type=float, default=1.0)
+    parser.add_argument("--spawn-create-balance", type=float, default=0.0, help=">0 时 spawn_op 正孵化分支在交叉熵中的目标占比（如 0.5）。")
+    parser.add_argument("--build-pos-balance", type=float, default=0.0, help=">0 时 build_type 放工地正分支在交叉熵中的目标占比（如 0.5）。")
     parser.add_argument("--build-boost", type=float, default=3.0)
     parser.add_argument("--remove-boost", type=float, default=4.0)
     parser.add_argument("--move-active-boost", type=float, default=1.0)
@@ -115,7 +137,9 @@ def main() -> None:
     parser.add_argument("--eval-body-temp", type=float, default=0.0)
     parser.add_argument("--eval-build-xy-temp", type=float, default=0.0)
     parser.add_argument("--stateful", action="store_true", help="启用整局跨窗传递 GRU 隐藏态的 Stateful TBPTT 训练模式。")
+    parser.add_argument("--burn-in", type=int, default=0, help="非 stateful 随机窗模式下，主窗前无梯度 GRU 预热帧数（让隐藏态对齐连续在线稳态分布）。")
     parser.add_argument("--no-amp", action="store_true", help="禁用 MPS 下默认的 bfloat16 自动混合精度。")
+    parser.add_argument("--freeze-trunk", action="store_true", help="冻结空间/实体主干与双层 GRU，仅训练动作头（单图过拟合防跨头干扰、提速）。")
     parser.add_argument("--prefetch", type=int, default=2, help="后台线程预取批次数（0 表示关闭）。")
     parser.add_argument("--sweep-temps", action="store_true", help="训练结束后在 val 上扫描最优采样温度。")
     args = parser.parse_args()
@@ -126,6 +150,10 @@ def main() -> None:
     run_dir = root / args.run_dir
     run_dir.mkdir(parents=True, exist_ok=True)
     best_out = root / args.best_out
+    try:
+        validate_overfit_best_out(best_out, root, args.only_seed)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
     use_amp = (device.type == "mps") and (not args.no_amp)
     print(f"Device: {device} (mps_available={torch.backends.mps.is_available()}, amp_bf16={use_amp})", file=sys.stderr)
@@ -151,6 +179,9 @@ def main() -> None:
 
     stream_batcher: StatefulStreamBatcher | None = None
     loader: DataLoader[dict[str, torch.Tensor]] | None = None
+    burn_in = 0 if args.stateful else max(0, int(args.burn_in))
+    if args.stateful and args.burn_in > 0:
+        raise SystemExit("--stateful 跨窗隐状态传递与 --burn-in 随机窗预热二选一，不可同时开启")
     if args.stateful:
         stream_batcher = StatefulStreamBatcher(
             shards, batch_size=args.batch_size, seq_len=args.seq_len,
@@ -176,6 +207,7 @@ def main() -> None:
             phase_balanced=args.phase_balanced,
             rcl1_ratio=args.rcl1_ratio,
             build_ratio=args.build_ratio,
+            burn_in=burn_in,
         )
         print(
             f"Loaded {len(shards)} train episodes ({sum(s.num_ticks for s in shards)} ticks) "
@@ -199,7 +231,10 @@ def main() -> None:
         sd = {k: (v.float() if torch.is_tensor(v) and v.is_floating_point() else v) for k, v in raw_sd.items()}
         model.load_state_dict(sd, strict=True)
         print(f"Resumed weights from {args.resume}", file=sys.stderr)
+    if args.freeze_trunk:
+        freeze_trunk_parameters(model)
     model.to(device)
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
     n_params = count_parameters(model)
     print(f"Model params: {n_params:,} (~{n_params * 2 / 1e6:.2f} MB fp16)", file=sys.stderr)
 
@@ -210,10 +245,12 @@ def main() -> None:
         work_active_boost=args.work_active_boost,
         spawn_body=args.spawn_body_weight,
         spawn_op_create_boost=args.spawn_boost,
+        spawn_create_balance=args.spawn_create_balance,
+        build_pos_balance=args.build_pos_balance,
         build_type_pos_boost=args.build_boost,
         remove_pos_boost=args.remove_boost,
     )
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=args.weight_decay)
     total_steps = max(1, steps_per_ep * args.epochs)
     warmup_steps = max(10, int(total_steps * 0.05))
 
@@ -261,12 +298,13 @@ def main() -> None:
                 init_room_h=state_room_h if args.stateful else None,
                 init_creep_h=state_creep_h if args.stateful else None,
                 reset_mask=batch.get("reset_mask") if args.stateful else None,
+                burn_in=burn_in,
             )
             if args.stateful:
                 state_room_h = out.last_room_h
                 state_creep_h = out.last_creep_h
             out.total.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
             optimizer.step()
             scheduler.step()
 

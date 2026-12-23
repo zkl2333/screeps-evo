@@ -151,8 +151,8 @@ class BodySeqDecoder(nn.Module):
         emb = self.tok_emb(prev_tok)
         step_norm = torch.full((prev_tok.shape[0], 1), float(step_idx) / float(MAX_CREEP_SIZE), device=prev_tok.device, dtype=emb.dtype)
         rem_f = rem_energy.to(dtype=emb.dtype).clamp(min=0.0).unsqueeze(-1)
-        rem_lin = (rem_f / 3000.0).clamp(max=2.0)
-        rem_log = torch.log1p(rem_f) / 10.0
+        rem_lin = (rem_f / 500.0).clamp(max=10.0)
+        rem_log = torch.log1p(rem_f) / 5.0
         return torch.cat([emb, step_norm, rem_lin, rem_log], dim=-1)
 
     def forward_teacher(
