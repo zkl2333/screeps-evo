@@ -70,6 +70,67 @@ def _load_seed_pools(baseline_path: Path, use_packed_seeds: bool = True) -> tupl
     return train_list, val_seeds
 
 
+def _parse_seed_csv(raw: str, upper_exclusive: int, label: str) -> list[int]:
+    text = (raw or "").strip()
+    if not text:
+        return []
+    out: list[int] = []
+    seen: set[int] = set()
+    for part in text.split(","):
+        tok = part.strip()
+        try:
+            s = int(tok)
+        except ValueError as exc:
+            raise ValueError(f"{label} 含非法整数 {tok!r}：必须满足 0 < seed < {upper_exclusive}") from exc
+        if not (0 < s < upper_exclusive):
+            raise ValueError(f"{label} 种子 {s} 越界：必须严格满足 0 < seed < {upper_exclusive}（严禁触碰验证上界/盲测集）")
+        if s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def parse_train_seeds(raw: str) -> list[int]:
+    """解析 --train-seeds（0 < seed < 500，去重保序）；空串返回 [] 表示沿用默认训练池。"""
+    return _parse_seed_csv(raw, 500, "--train-seeds")
+
+
+def parse_val_seeds(raw: str) -> list[int]:
+    """解析 --val-seeds（0 < seed < 1000，去重保序）；空串返回 [] 表示沿用默认验证池。"""
+    return _parse_seed_csv(raw, 1000, "--val-seeds")
+
+
+def validate_ppo_best_out(best_out: Path | str, root: Path, custom_seeds: bool) -> None:
+    """启用自定义训练/验证种子时，严禁把 --best-out 写到默认基线 checkpoints/m2_ppo_best.pt。"""
+    if not custom_seeds:
+        return
+    p = Path(best_out)
+    resolved = p if p.is_absolute() else root / p
+    base_ckpt = (root / "checkpoints" / "m2_ppo_best.pt").resolve()
+    if resolved.resolve() == base_ckpt:
+        raise ValueError("自定义 --train-seeds/--val-seeds 时严禁覆盖 checkpoints/m2_ppo_best.pt，请用 --best-out 指定 data/runs/... 隔离路径")
+
+
+def build_policy_and_anchor(
+    init_ckpt: str, root: Path, device: torch.device
+) -> tuple[ScreepsZeroNet, ScreepsZeroNet | None]:
+    """按 --init-ckpt 构造策略与 KL 锚点；传 none/空串时从零随机初始化且 bc_anchor=None。"""
+    spec = (init_ckpt or "").strip()
+    if spec.lower() in ("none", ""):
+        policy = ScreepsZeroNet().to(device)
+        policy.eval()
+        return policy, None
+    ckpt_path = Path(spec)
+    if not ckpt_path.is_absolute():
+        ckpt_path = root / ckpt_path
+    policy, _ = load_model_from_checkpoint(str(ckpt_path), device)
+    bc_anchor, _ = load_model_from_checkpoint(str(ckpt_path), device)
+    bc_anchor.eval()
+    for param in bc_anchor.parameters():
+        param.requires_grad_(False)
+    return policy, bc_anchor
+
+
 def _val_score_key(summary: dict[str, Any]) -> tuple[int, int, float, int, float]:
     passed = int(summary["steadyPassed"])
     rcl3 = int(summary.get("reachedRcl3", 0))
@@ -246,6 +307,7 @@ def _eval_and_save(
     eval_temps: tuple[float, float, float, float, float],
     best_key: tuple[int, int, float, int, float],
     meta: dict[str, Any],
+    eval_max_ticks: int = MAX_TICKS,
 ) -> tuple[dict[str, Any], tuple[int, int, float, int, float], bool]:
     t0 = time.perf_counter()
     export_fp16_checkpoint(ac.policy, str(tmp_ckpt), meta=meta)
@@ -254,7 +316,7 @@ def _eval_and_save(
         temperature=eval_temps[0], spawn_temperature=eval_temps[1],
         build_temperature=eval_temps[2], body_temperature=eval_temps[3],
         build_xy_temperature=eval_temps[4],
-        max_ticks=MAX_TICKS, post_rcl3_ticks=POST_RCL3_TICKS,
+        max_ticks=eval_max_ticks, post_rcl3_ticks=POST_RCL3_TICKS,
     )
     summary = summarize_eval(rows)
     summary["wallSeconds"] = round(time.perf_counter() - t0, 2)
@@ -295,6 +357,9 @@ def main() -> None:
     p.add_argument("--bc-aux-every", type=int, default=2)
     p.add_argument("--stagnation-ticks", type=int, default=1500)
     p.add_argument("--train-max-ticks", type=int, default=MAX_TICKS)
+    p.add_argument("--eval-max-ticks", type=int, default=MAX_TICKS)
+    p.add_argument("--train-seeds", default="", help="逗号分隔训练种子（0 < s < 500），留空用默认池。")
+    p.add_argument("--val-seeds", default="", help="逗号分隔验证种子（0 < s < 1000），留空用默认池。")
     p.add_argument("--shaping-scale", type=float, default=1.0)
     p.add_argument("--eval-every", type=int, default=20)
     p.add_argument("--eval-workers", type=int, default=4)
@@ -310,7 +375,15 @@ def main() -> None:
     run_dir = root / args.run_dir
     run_dir.mkdir(parents=True, exist_ok=True)
     best_out = root / args.best_out
-    train_seeds, val_seeds = _load_seed_pools(root / args.baseline, use_packed_seeds=True)
+    try:
+        custom_train = parse_train_seeds(args.train_seeds)
+        custom_val = parse_val_seeds(args.val_seeds)
+        validate_ppo_best_out(args.best_out, root, custom_seeds=bool(custom_train or custom_val))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    default_train, default_val = _load_seed_pools(root / args.baseline, use_packed_seeds=True)
+    train_seeds = custom_train or default_train
+    val_seeds = custom_val or default_val
 
     rt = [float(x) for x in args.rollout_temps.split(",")]
     temps = HeadTemps(
@@ -321,11 +394,7 @@ def main() -> None:
     eval_temps = tuple(float(x) for x in args.eval_temps.split(","))
     assert len(eval_temps) == 5
 
-    policy, _ = load_model_from_checkpoint(str(root / args.init_ckpt), device)
-    bc_anchor, _ = load_model_from_checkpoint(str(root / args.init_ckpt), device)
-    bc_anchor.eval()
-    for param in bc_anchor.parameters():
-        param.requires_grad_(False)
+    policy, bc_anchor = build_policy_and_anchor(args.init_ckpt, root, device)
 
     ac = ZeroActorCritic(policy=policy).to(device)
     ac.disable_dropout()
@@ -352,7 +421,7 @@ def main() -> None:
 
     bc_ds: SequenceChunkDataset | None = None
     bc_weights = BCLossWeights()
-    if args.bc_aux_coef > 0.0 and args.bench_seconds <= 0.0:
+    if bc_anchor is not None and args.bc_aux_coef > 0.0 and args.bench_seconds <= 0.0:
         shards = load_shards_from_dir(packed_traces_dir(), max_seed_exclusive=500)
         if shards:
             bc_ds = SequenceChunkDataset(shards, seq_len=args.chunk_len, stride=args.chunk_len, oversample_build=2, oversample_spawn=2, oversample_remove=2)
@@ -385,7 +454,10 @@ def main() -> None:
                         ac, vec, obs_np, rh, ch, reset_mask, args.rollout_len, temps, reward_cfg, 0.95, device
                     )
                     ts1 = time.perf_counter()
-                    cfg = PPOConfig(chunk_len=args.chunk_len, update_epochs=args.update_epochs, kl_bc_coef=args.kl_bc_start)
+                    cfg = PPOConfig(
+                        chunk_len=args.chunk_len, update_epochs=args.update_epochs,
+                        kl_bc_coef=0.0 if bc_anchor is None else args.kl_bc_start,
+                    )
                     _run_ppo_update(ac, actor_opt, data, irh, ich, temps, cfg, device, bc_anchor=bc_anchor, actor_enabled=True)
                     ts2 = time.perf_counter()
                     tot_s += ts1 - ts0
@@ -406,7 +478,7 @@ def main() -> None:
             recent_eps: list[dict[str, Any]] = []
             for it in range(start_iter, args.total_iters + 1):
                 is_warmup = it <= args.critic_warmup_iters
-                kl_c = _linear_anneal(args.kl_bc_start, args.kl_bc_end, max(0, it - args.critic_warmup_iters), args.kl_anneal_iters)
+                kl_c = 0.0 if bc_anchor is None else _linear_anneal(args.kl_bc_start, args.kl_bc_end, max(0, it - args.critic_warmup_iters), args.kl_anneal_iters)
                 ent_c = _linear_anneal(args.ent_start, args.ent_end, max(0, it - args.critic_warmup_iters), args.kl_anneal_iters)
                 cfg = PPOConfig(
                     clip_eps=args.clip_eps, vf_coef=args.vf_coef, ent_coef=ent_c,
@@ -474,6 +546,7 @@ def main() -> None:
                     summary, best_key, improved = _eval_and_save(
                         ac, val_seeds, best_out, run_dir / "_eval_tmp.pt",
                         args.eval_workers, eval_temps, best_key, meta,
+                        eval_max_ticks=args.eval_max_ticks,
                     )
                     torch.save({"ac_state": ac.state_dict(), "iter": it, "best_key": list(best_key)}, run_dir / "latest_ppo.pt")
                     ev = {"type": "val_eval", "iter": it, "improved": improved, **summary}
