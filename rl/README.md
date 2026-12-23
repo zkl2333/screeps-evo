@@ -1,4 +1,6 @@
-# screeps-zero
+# screeps-zero（screeps-lab / `rl/`）
+
+> 本目录是 `screeps-lab` 单仓中的 `rl/` 子项目（原 `screeps-zero` 独立仓库，完整 Git 历史已通过 `git subtree` 合入保留）。以下构建与运行命令均在 `rl/` 目录下执行。
 
 基于本地 `krebs` 引擎的无头桥接底座，包含确定性观测编码、全物理合法动作屏蔽、100% 逐帧回放等价校验、现役 Bot RCL 3 竞速基准评测工具，以及 M1 离线行为克隆（Behavior Cloning）网络、M4 MPS 截断 BPTT 训练器、D4 八对称空间增强与自包含中文回放战报生成器（架构规范唯一真源见 [DESIGN.md](DESIGN.md)）。
 
@@ -20,11 +22,11 @@
 - `scripts/` — `verify_replay.py`（逐帧回放校验）、`eval_teacher.py`（现役老师基准）、`record_dataset.py`（录制并打包 `seed < 500` 老师通关轨迹）、`train_bc.py`（M4 MPS 截断 BPTT 训练与 `val` 选优）、`build_report.py`（冻结盲测评估与 HTML 战报生成）。
 - `checkpoints/m1_bc_best.pt` — 当前 `val (501..508)` 最优精简 `fp16` 权重（`3.55 MB`，仅放行此唯一最优文件供后续热启动）。
 - `data/benchmarks/rcl3_teacher_baseline.json` — 冻结的 64/8/16 种子池元数据与现役老师基准成绩（大体积轨迹 `data/traces/` 与训练过程产物 `data/runs/` 均被 `.gitignore` 忽略）。
-- `tests/` — 覆盖词表与观测、防自杀反例、D4 对称等变性、提速零同步/数值等价、模型/个体 `GRU` 生命周期/掩码自回归边界、伪冲线拦截、老师动作对齐审计与多图逐帧回放的 27 项 `pytest` 测试集。
+- `tests/` — 覆盖词表与观测、防自杀反例、D4 对称等变性、提速零同步/数值等价、模型/个体 `GRU` 生命周期/掩码自回归边界、伪冲线拦截、老师动作对齐审计与多图逐帧回放的 33 项核心 `pytest` 测试，以及 `test_paths.py` 的 12 项 monorepo 路径解析测试（合计 45 项）。
 
 ## 环境准备与构建
 
-同级仓库 `krebs` 与 `screeps-bot` 通过 `git rev-parse --path-format=absolute --git-common-dir` 动态定位，代码与配置中不写死任何本机绝对路径（可用环境变量 `SCREEPS_WORLD_ROOT`、`KREBS_ROOT`、`TEACHER_BOT_PATH`、`ZERO_SIM_BIN` 覆盖）。
+同级仓库 `krebs` 与外部老师 Bot 路径通过 `git rev-parse --path-format=absolute --git-common-dir` 及目录层级动态定位，代码与配置中不写死任何本机绝对路径（可用环境变量 `SCREEPS_WORLD_ROOT`、`KREBS_ROOT`、`TEACHER_BOT_PATH`、`ZERO_SIM_BIN`、`ZERO_TRACES_DIR` 覆盖）。当当前 worktree 的 `rl/` 下尚无编译产物或轨迹时，`bridge/paths.py` 会自动回退查找主工作树的 `rl/` 或同级遗留 `screeps-zero/` 目录。
 
 ```bash
 # 1. 在工作树根目录创建指向同级 krebs 的软链接（已被 .gitignore 忽略）

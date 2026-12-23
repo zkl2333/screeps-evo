@@ -172,7 +172,7 @@ World (tick t) ─┤                                 ├─► 写入紧凑二�
 ## 七、独立项目目录结构与 M0 → M2 路线图
 
 ```text
-screeps-zero/
+rl/                           # 原 screeps-zero/，现位于 screeps-lab 单仓的 rl/ 子目录
 ├── DESIGN.md                 # 本立项与架构规范真源
 ├── pyproject.toml            # uv 管理的 Python 环境（PyTorch MPS / numpy / msgpack / pytest）
 ├── data/
