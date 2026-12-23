@@ -1,0 +1,88 @@
+# screeps-zero
+
+基于本地 `krebs` 引擎的无头桥接底座，包含确定性观测编码、全物理合法动作屏蔽、100% 逐帧回放等价校验、现役 Bot RCL 3 竞速基准评测工具，以及 M1 离线行为克隆（Behavior Cloning）网络、M4 MPS 截断 BPTT 训练器、D4 八对称空间增强与自包含中文回放战报生成器（架构规范唯一真源见 [DESIGN.md](DESIGN.md)）。
+
+## 目录结构
+
+- `crates/zero-sim/` — 自包含 Rust CLI 桥接引擎，封装 `.krebs/crates/engine`（录制老师模式额外使用 `.krebs/crates/runtime`）：
+  - `inspect-seeds`（种子扫描校验）— 按确定性递增顺序检查 `1x1` 普通无主控制器房，确保无 `keeperLair` 且存在合法 `spawn_spot`（母巢出生点）。
+  - `record-teacher`（模式 A，V8 录制）— 运行现役机器人（`dist/main.js`），逐 `tick` 导出房间快照 $S_t$ 与原生 `UserIntents`（玩家意图）。
+  - `gym-pipe`（模式 B，免 V8 直连）— **完全不启动 V8**，通过标准输入输出 JSONL 管道接收外部 `UserIntents`，送入完全相同的 `P1..P6` 物理结算管线。
+- `zero/` — 单一真源 Python 核心模块：
+  - `schema.py` — 官方 16 种可建建筑（`spawn` 母巢、`extension` 扩展、`road` 道路、`constructedWall` 建筑墙壁、`rampart` 城墙、`container` 容器、`tower` 塔、`storage` 仓库、`Link` 等）、8 种身体部位、动作枚举、造价与 RCL 1～8 配额表。
+  - `obs.py` — 将房间状态确定性编码为 `29 × 50 × 50` `float32` 空间网格、`N_max × D_e` 实体表与全局标量特征（已修复中立道路/容器/建筑墙壁未计入剩余配额的问题）。
+  - `mask.py` / `mask_room.py` — 纯函数计算全部动作头的布尔合法掩码（含唯一母巢防自杀硬锁）。
+  - `metrics.py` — RCL 3 冲线后 `+300 tick` 不断粮稳态校验器。
+  - `heads.py` / `model.py` — 端到端全裸原生 API 策略网络（`1,753,121` 参数，导出 `fp16` 权重 `3.55 MB`）：`CoordConv` + 多尺度 `ConvResNet`、2 层带相对坐标偏置与 `SDPA` 加速的 `Entity Transformer`、房间 `256` 维 `GRU` + 按 `object_id` 追踪的个体 `64` 维 `GRU`、母巢 50 步自回归身体部位拼装器与 `17` 类放工地/`50×50` 热力图头。
+  - `packer.py` / `dataset.py` / `augment.py` — 老师轨迹紧凑 `.npz` 打包、整窗向量化解包、后台线程预取 `ThreadPrefetchLoader` 与 `D4` 二面体群 8 种精确旋转/镜像无损增强。
+  - `learner_bc.py` — 零 CPU↔MPS 同步的截断 `BPTT` 行为克隆损失（每步最多 1 次 `.detach().cpu()` 批量读回，支持 Apple M4 `bfloat16` AMP 与主动移动/工作温和类别均衡）。
+  - `rollout.py` / `report_template.py` — 免 V8 `ZeroSimPipe` 多进程闭环评测器与零外部依赖单文件中文 HTML `50×50` Canvas 回放模板。
+- `scripts/` — `verify_replay.py`（逐帧回放校验）、`eval_teacher.py`（现役老师基准）、`record_dataset.py`（录制并打包 `seed < 500` 老师通关轨迹）、`train_bc.py`（M4 MPS 截断 BPTT 训练与 `val` 选优）、`build_report.py`（冻结盲测评估与 HTML 战报生成）。
+- `checkpoints/m1_bc_best.pt` — 当前 `val (501..508)` 最优精简 `fp16` 权重（`3.55 MB`，仅放行此唯一最优文件供后续热启动）。
+- `data/benchmarks/rcl3_teacher_baseline.json` — 冻结的 64/8/16 种子池元数据与现役老师基准成绩（大体积轨迹 `data/traces/` 与训练过程产物 `data/runs/` 均被 `.gitignore` 忽略）。
+- `tests/` — 覆盖词表与观测、防自杀反例、D4 对称等变性、提速零同步/数值等价、模型/个体 `GRU` 生命周期/掩码自回归边界、伪冲线拦截、老师动作对齐审计与多图逐帧回放的 27 项 `pytest` 测试集。
+
+## 环境准备与构建
+
+同级仓库 `krebs` 与 `screeps-bot` 通过 `git rev-parse --path-format=absolute --git-common-dir` 动态定位，代码与配置中不写死任何本机绝对路径（可用环境变量 `SCREEPS_WORLD_ROOT`、`KREBS_ROOT`、`TEACHER_BOT_PATH`、`ZERO_SIM_BIN` 覆盖）。
+
+```bash
+# 1. 在工作树根目录创建指向同级 krebs 的软链接（已被 .gitignore 忽略）
+WORLD_ROOT="$(dirname "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")")"
+ln -sfn "$WORLD_ROOT/krebs" .krebs
+
+# 2. 编译 zero-sim（自动复用 .krebs/vendor/v8 预编译静态库）
+cargo build --release -p zero-sim
+
+# 3. 同步 Python 环境（uv）
+uv sync
+```
+
+> 红线提醒：保持同级 `krebs` 与 `screeps-bot` 仓库严格只读，不要修改其中任何文件。
+
+## 常用命令
+
+```bash
+# 运行全部单元、边界、对齐与回放校验测试
+uv run pytest -v
+
+# 录制现役老师完整轨迹（模式 A，启用 V8）
+zero-sim record-teacher --seed 3 --bot "$WORLD_ROOT/screeps-bot/dist/main.js" \
+  --max-ticks 10000 --post-rcl3-ticks 300 --trace data/traces/replay_seed_3.jsonl
+
+# 校验 100% 逐帧物理回放等价性（模式 A 轨迹 -> Python -> 模式 B 免 V8 管道）
+uv run python -m scripts.verify_replay data/traces/replay_seed_1.jsonl \
+  data/traces/replay_seed_2.jsonl data/traces/replay_seed_3.jsonl
+
+# 复现冻结的 64/8/16 现役老师 RCL 3 基准评测（低并发 <= 2，避免 CPU 桶耗尽失真）
+uv run python -m scripts.eval_teacher --workers 2 --max-ticks 10000 --post-rcl3-ticks 300 \
+  --out data/benchmarks/rcl3_teacher_baseline.json
+
+# M1：录制并打包训练集通关轨迹（严格 seed < 500，默认 52 局，--extra-count 可从 65..256 扩录）
+uv run python -m scripts.record_dataset --workers 6 --extra-start 65 --extra-count 60 --keep-replay-seeds 2,3,14
+
+# M1：在 Apple M4 MPS 上训练离线行为克隆（仅依据 val 501..508 闭环成绩选优）
+uv run python -m scripts.train_bc --device mps --seq-len 32 --stride 16 --batch-size 8 --epochs 6 \
+  --max-steps-per-epoch 150 --lr 2e-4 --eval-every 3 --eval-workers 8 \
+  --move-active-boost 1.25 --work-active-boost 1.5 --prefetch 2
+
+# M1：待 val (501..508) 稳定跑通 RCL 3 后，再执行唯一一次冻结盲测终考与中文回放战报生成
+uv run python -m scripts.build_report --ckpt checkpoints/m1_bc_best.pt \
+  --eval-out data/benchmarks/rcl3_m1_bc_eval.json --report-out data/reports/m1_bc_report.html
+```
+
+## M1 离线行为克隆当前实测进展（`test 1001..1016` 严格冻结未拆封）
+
+- 训练集：94 局通过稳态校验的现役老师通关轨迹（严格 `seed < 500`，累计 `719,708 tick`，`211.53 MB`，`99.998%` 掩码兼容率）。
+- 已实装两项关键根治修复：① **分头温度解码**（将 `spawn_op`/`build_type` 触发温度与 `body_temperature`/`build_xy_temperature` 条件参数温度解耦，默认 `0.0` 贪心）；② **整局跨窗传递 GRU 记忆（Stateful TBPTT）**（`keep_first_prev=True` 保留续窗首帧 `prev_slot`、`StatefulStreamBatcher` B 路连续流与单局固定 D4 `sym_id`、`reset_mask` 零残留隔离）。
+- 当前最优 M2 PPO 热启动权重 `checkpoints/m1_bc_best.pt`（`m1_bc_r6_stateful_best`，`3.56 MB fp16`，最优验证温度 `[0.0, 0.35, 0.35, 0.0, 0.0]`）：
+  - `val (501..508)`：`0 / 8` RCL 3 稳态通关（纯离线 BC 受限于长时程曝光偏差）；但 **贪心 `all=0.0` 下跨 32 tick 持续孵化升至 `spC=26`（较 `r5` 的 `8` 提升 3.25×）**，分头微采样 `(0.0, 0.35, 0.35, 0.0, 0.0)` 下 **误回收降至 `0 / 92`（较 `r5` 耦合高温 `378 / 521` 下降 100%）**，`firstSpE=[300×8]`、`meanSpE=270~289`，全部损失大幅低于 `r5`（`mv=0.716, wk=0.139, sp=0.257, bd=0.299, bt=0.041, bxy=0.234`）。
+  - 注：`r5` 在耦合高温 `(0.25, 1.0, 1.0)` 下曾在 `#502` 偶然探索至 RCL 2（`cumE=988, bd=7`，全集均能 `136.8`），但伴随 `378 / 521` 误回收自杀与残缺体；`r6_stateful` 为干净无漂移的 M2 PPO 热启动基线。
+  - 按门禁要求，**盲测终考集 `test (1001..1016)` 保持 100% 零触碰未拆封**，移交 M2 在线 PPO 闭环在 `val` 上突破 RCL 3 后再执行唯一一次盲测与 HTML 战报生成。
+
+## 引擎等价性要点
+
+- **同帧意图顺序敏感**：Screeps 处理器按意图到达顺序结算同 `tick` 冲突动作（例如同格的 `harvest`（采集）与 `pickup`（拾取掉落资源））；`zero-sim` 原样保留引擎意图顺序，不按对象 ID 重排。
+- **母巢 `recycleCreep`（回收 creep）与 `renewCreep`（续命 creep）差异**：按官方引擎规则，`recycleCreep` 在母巢正在孵化时依然合法，而 `renewCreep` 会被阻塞。
+- **无物理效果意图过滤**：`createFlag` / `removeFlag`、`say`、`signController`、`notifyWhenAttacked`、`RoomVisual` 与 `Memory` 不影响物理结算，不纳入神经网络动作头。
+- **多房间侦查意图透传**：现役老师会把侦查 `creep` 派进 `1x1` 星区内的邻房；轨迹中通过 `allRoomIntents` 记录这些邻房物理意图用于 100% 回放校验，而单房 RL 策略依然只需调用精简的 `step(intents)` 接口。

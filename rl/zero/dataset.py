@@ -1,0 +1,478 @@
+"""截断 BPTT 连续时间步序列块数据集：整窗批量向量化解包 + 轻量后台线程预取。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import queue
+import threading
+from typing import Iterator
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, Dataset
+
+from zero.augment import apply_d4_to_chunk
+from zero.packer import (
+    ROLE_MY_CREEP,
+    unpack_bytes_mask,
+    unpack_uint_mask,
+)
+from zero.schema import (
+    MAX_CREEP_SIZE,
+    N_MAX_ENTITIES,
+    NUM_BUILD_TYPES,
+    NUM_MOVE_DIRS,
+    NUM_SPAWN_DIRS,
+    NUM_SPAWN_OPS,
+    NUM_TOWER_OPS,
+    NUM_WORK_OPS,
+    ROOM_SIZE,
+    SPAWN_OP_TO_IDX,
+    SPATIAL_CHANNELS,
+    entity_feature_dim,
+    global_feature_dim,
+)
+
+
+@dataclass
+class EpisodeShard:
+    """单局压缩轨迹常驻内存句柄，提供毫秒级向量化切片还原。"""
+
+    path: Path
+    seed: int
+    num_ticks: int
+    data: dict[str, np.ndarray]
+
+    @classmethod
+    def load(cls, path: Path) -> EpisodeShard:
+        with np.load(path, allow_pickle=False) as z:
+            data = {k: z[k] for k in z.files}
+        return cls(
+            path=path,
+            seed=int(data["seed"]),
+            num_ticks=int(data["num_ticks"]),
+            data=data,
+        )
+
+    def event_counts_for_window(self, start: int, seq_len: int) -> tuple[int, int, int, int]:
+        """返回窗口 `[start, start+seq_len)` 内的 (工地数, 孵化数, 拆撤数, 塔动作数)。"""
+        d = self.data
+        end = min(self.num_ticks, start + seq_len)
+        n_build = int((d["btype_tgt"][start:end] > 0).sum())
+        n_rm = int((d["rm_tgt"][start:end] > 0).sum())
+        s0, s1 = int(d["ms_ptr"][start]), int(d["ms_ptr"][end])
+        n_spawn = int((d["ms_op_tgt"][s0:s1] == SPAWN_OP_TO_IDX["createCreep"]).sum())
+        t0, t1 = int(d["mt_ptr"][start]), int(d["mt_ptr"][end])
+        n_tower = int((d["mt_op_tgt"][t0:t1] > 0).sum())
+        return n_build, n_spawn, n_rm, n_tower
+
+
+def _window_dt(ptr: np.ndarray, start: int, end: int) -> tuple[int, int, np.ndarray]:
+    """根据 CSR 指针区间批量生成窗口内每个元素对应的相对时间步下标 `dt`。"""
+    sub = ptr[start : end + 1]
+    a0, a1 = int(sub[0]), int(sub[-1])
+    if a1 <= a0:
+        return a0, a1, np.empty((0,), dtype=np.int64)
+    counts = np.diff(sub)
+    dt = np.repeat(np.arange(end - start, dtype=np.int64), counts)
+    return a0, a1, dt
+
+
+def slice_episode_chunk(
+    shard: EpisodeShard,
+    start: int,
+    seq_len: int,
+    keep_first_prev: bool = False,
+) -> dict[str, np.ndarray]:
+    """整窗向量化还原长度 `T` 的连续时间步序列块（不足处末尾补零并用 `step_valid` 屏蔽）。
+
+    当 `keep_first_prev=True` 且 `start > 0` 时，保留窗口首帧 `dt==0` 的 `prev_slot`（用于跨窗 Stateful TBPTT 延续个体 GRU），
+    否则强制将首帧 `prev_slot[0, :]` 置 `-1` 防止跨局或无记忆窗口串台。
+    """
+    d = shard.data
+    end = min(shard.num_ticks, start + seq_len)
+    t_eff = max(0, end - start)
+    n_max = N_MAX_ENTITIES
+    d_e = entity_feature_dim()
+    d_g = global_feature_dim()
+
+    spatial = np.zeros((seq_len, SPATIAL_CHANNELS, ROOM_SIZE, ROOM_SIZE), dtype=np.float32)
+    entities = np.zeros((seq_len, n_max, d_e), dtype=np.float32)
+    entity_mask = np.zeros((seq_len, n_max), dtype=bool)
+    entity_xy = np.zeros((seq_len, n_max, 2), dtype=np.int64)
+    prev_slot = np.full((seq_len, n_max), -1, dtype=np.int64)
+    my_creep_mask = np.zeros((seq_len, n_max), dtype=bool)
+    globals_arr = np.zeros((seq_len, d_g), dtype=np.float32)
+    step_valid = np.zeros((seq_len,), dtype=bool)
+
+    mc_mv_tgt = np.full((seq_len, n_max), -1, dtype=np.int64)
+    mc_mv_mask = np.zeros((seq_len, n_max, NUM_MOVE_DIRS), dtype=bool)
+    mc_wk_tgt = np.full((seq_len, n_max), -1, dtype=np.int64)
+    mc_wk_mask = np.zeros((seq_len, n_max, NUM_WORK_OPS), dtype=bool)
+    mc_pt_tgt = np.full((seq_len, n_max), -1, dtype=np.int64)
+    mc_pt_mask = np.zeros((seq_len, n_max, n_max), dtype=bool)
+
+    ms_slot_mask = np.zeros((seq_len, n_max), dtype=bool)
+    ms_op_tgt = np.full((seq_len, n_max), -1, dtype=np.int64)
+    ms_op_mask = np.zeros((seq_len, n_max, NUM_SPAWN_OPS), dtype=bool)
+    ms_dir_tgt = np.full((seq_len, n_max), -1, dtype=np.int64)
+    ms_dir_mask = np.zeros((seq_len, n_max, NUM_SPAWN_DIRS), dtype=bool)
+    ms_pt_tgt = np.full((seq_len, n_max), -1, dtype=np.int64)
+    ms_pt_mask = np.zeros((seq_len, n_max, n_max), dtype=bool)
+    ms_has_body = np.zeros((seq_len, n_max), dtype=bool)
+    ms_body_tok = np.zeros((seq_len, n_max, MAX_CREEP_SIZE + 1), dtype=np.int64)
+    ms_body_len = np.zeros((seq_len, n_max), dtype=np.int64)
+    ms_body_en = np.zeros((seq_len, n_max), dtype=np.int64)
+
+    mt_slot_mask = np.zeros((seq_len, n_max), dtype=bool)
+    mt_op_tgt = np.full((seq_len, n_max), -1, dtype=np.int64)
+    mt_op_mask = np.zeros((seq_len, n_max, NUM_TOWER_OPS), dtype=bool)
+    mt_pt_tgt = np.full((seq_len, n_max), -1, dtype=np.int64)
+    mt_pt_mask = np.zeros((seq_len, n_max, n_max), dtype=bool)
+
+    ml_slot_mask = np.zeros((seq_len, n_max), dtype=bool)
+    ml_tgt = np.full((seq_len, n_max), -1, dtype=np.int64)
+    ml_mask = np.zeros((seq_len, n_max, 1 + n_max), dtype=bool)
+
+    btype_tgt = np.full((seq_len,), -1, dtype=np.int64)
+    btype_mask = np.zeros((seq_len, NUM_BUILD_TYPES), dtype=bool)
+    bxy_idx = np.full((seq_len,), -1, dtype=np.int64)
+    bxy_mask = np.zeros((seq_len, ROOM_SIZE * ROOM_SIZE), dtype=bool)
+
+    rm_tgt = np.full((seq_len,), -1, dtype=np.int64)
+    rm_mask = np.zeros((seq_len, 1 + n_max), dtype=bool)
+
+    if t_eff > 0:
+        step_valid[:t_eff] = True
+        spatial[:t_eff, :3] = d["terrain_static"][None]
+        globals_arr[:t_eff] = d["globals"][start:end]
+
+        # 1. 稀疏空间通道 3..28 整窗批量回填。
+        sp0, sp1, dt_sp = _window_dt(d["sp_ptr"], start, end)
+        if sp1 > sp0:
+            spatial[dt_sp, d["sp_ch"][sp0:sp1], d["sp_y"][sp0:sp1], d["sp_x"][sp0:sp1]] = (
+                d["sp_val"][sp0:sp1].astype(np.float32)
+            )
+
+        # 2. 实体表整窗批量展开，窗口首帧 dt==0 严格截断 prev_slot=-1。
+        e_sub = d["ent_ptr"][start : end + 1]
+        e0, e1 = int(e_sub[0]), int(e_sub[-1])
+        if e1 > e0:
+            e_counts = np.diff(e_sub)
+            dt_e = np.repeat(np.arange(t_eff, dtype=np.int64), e_counts)
+            e_offsets = np.cumsum(e_counts) - e_counts
+            slot_e = np.arange(e1 - e0, dtype=np.int64) - np.repeat(e_offsets, e_counts)
+            keep = slot_e < n_max
+            dt_k = dt_e[keep]
+            sl_k = slot_e[keep]
+            idx_k = np.arange(e0, e1, dtype=np.int64)[keep]
+            entities[dt_k, sl_k] = d["ent_feat"][idx_k].astype(np.float32)
+            entity_mask[dt_k, sl_k] = True
+            entity_xy[dt_k, sl_k] = d["ent_xy"][idx_k].astype(np.int64)
+            my_creep_mask[dt_k, sl_k] = (d["ent_role"][idx_k] & ROLE_MY_CREEP) != 0
+            if keep_first_prev and start > 0:
+                pv = d["ent_prev"][idx_k].astype(np.int64)
+                prev_slot[dt_k, sl_k] = np.where((pv >= 0) & (pv < n_max), pv, -1)
+            else:
+                non_first = dt_k > 0
+                if np.any(non_first):
+                    pv = d["ent_prev"][idx_k[non_first]].astype(np.int64)
+                    prev_slot[dt_k[non_first], sl_k[non_first]] = np.where((pv >= 0) & (pv < n_max), pv, -1)
+
+        # 3. creep 整窗批量解包。
+        c0, c1, dt_c = _window_dt(d["mc_ptr"], start, end)
+        if c1 > c0:
+            sl_c = d["mc_slot"][c0:c1].astype(np.int64)
+            mc_mv_tgt[dt_c, sl_c] = d["mc_mv_tgt"][c0:c1].astype(np.int64)
+            mc_mv_mask[dt_c, sl_c] = unpack_uint_mask(d["mc_mv_mask"][c0:c1], NUM_MOVE_DIRS)
+            mc_wk_tgt[dt_c, sl_c] = d["mc_wk_tgt"][c0:c1].astype(np.int64)
+            mc_wk_mask[dt_c, sl_c] = unpack_uint_mask(d["mc_wk_mask"][c0:c1], NUM_WORK_OPS)
+            pt_rows = d["mc_pt_row"][c0:c1]
+            mc_pt_tgt[dt_c, sl_c] = d["mc_pt_tgt"][c0:c1].astype(np.int64)
+            has_p = pt_rows >= 0
+            if np.any(has_p):
+                mc_pt_mask[dt_c[has_p], sl_c[has_p]] = unpack_bytes_mask(d["mc_pt_mask"][pt_rows[has_p]], n_max)
+
+        # 4. 母巢整窗批量解包。
+        s0, s1, dt_s = _window_dt(d["ms_ptr"], start, end)
+        if s1 > s0:
+            sl_s = d["ms_slot"][s0:s1].astype(np.int64)
+            ms_slot_mask[dt_s, sl_s] = True
+            ms_op_tgt[dt_s, sl_s] = d["ms_op_tgt"][s0:s1].astype(np.int64)
+            ms_op_mask[dt_s, sl_s] = unpack_uint_mask(d["ms_op_mask"][s0:s1], NUM_SPAWN_OPS)
+            ms_dir_tgt[dt_s, sl_s] = d["ms_dir_tgt"][s0:s1].astype(np.int64)
+            ms_dir_mask[dt_s, sl_s] = unpack_uint_mask(d["ms_dir_mask"][s0:s1], NUM_SPAWN_DIRS)
+            pt_rows = d["ms_pt_row"][s0:s1]
+            ms_pt_tgt[dt_s, sl_s] = d["ms_pt_tgt"][s0:s1].astype(np.int64)
+            has_p = pt_rows >= 0
+            if np.any(has_p):
+                ms_pt_mask[dt_s[has_p], sl_s[has_p]] = unpack_bytes_mask(d["ms_pt_mask"][pt_rows[has_p]], n_max)
+            b_rows = d["ms_body_row"][s0:s1]
+            has_b = b_rows >= 0
+            if np.any(has_b):
+                bdt, bsl, br = dt_s[has_b], sl_s[has_b], b_rows[has_b]
+                ms_has_body[bdt, bsl] = True
+                ms_body_tok[bdt, bsl] = d["body_tok"][br].astype(np.int64)
+                ms_body_len[bdt, bsl] = d["body_len"][br].astype(np.int64)
+                ms_body_en[bdt, bsl] = d["body_en"][br].astype(np.int64)
+
+        # 5. 塔整窗批量解包。
+        w0, w1, dt_w = _window_dt(d["mt_ptr"], start, end)
+        if w1 > w0:
+            sl_w = d["mt_slot"][w0:w1].astype(np.int64)
+            mt_slot_mask[dt_w, sl_w] = True
+            mt_op_tgt[dt_w, sl_w] = d["mt_op_tgt"][w0:w1].astype(np.int64)
+            mt_op_mask[dt_w, sl_w] = unpack_uint_mask(d["mt_op_mask"][w0:w1], NUM_TOWER_OPS)
+            pt_rows = d["mt_pt_row"][w0:w1]
+            mt_pt_tgt[dt_w, sl_w] = d["mt_pt_tgt"][w0:w1].astype(np.int64)
+            has_p = pt_rows >= 0
+            if np.any(has_p):
+                mt_pt_mask[dt_w[has_p], sl_w[has_p]] = unpack_bytes_mask(d["mt_pt_mask"][pt_rows[has_p]], n_max)
+
+        # 6. Link 整窗批量解包。
+        l0, l1, dt_l = _window_dt(d["ml_ptr"], start, end)
+        if l1 > l0:
+            sl_l = d["ml_slot"][l0:l1].astype(np.int64)
+            ml_slot_mask[dt_l, sl_l] = True
+            ml_tgt[dt_l, sl_l] = d["ml_tgt"][l0:l1].astype(np.int64)
+            ml_mask[dt_l, sl_l] = unpack_bytes_mask(d["ml_mask"][l0:l1], 1 + n_max)
+
+        # 7. 房间全局放工地与拆撤整窗批量解包。
+        btype_tgt[:t_eff] = d["btype_tgt"][start:end].astype(np.int64)
+        btype_mask[:t_eff] = unpack_uint_mask(d["btype_mask"][start:end], NUM_BUILD_TYPES)
+        b_rows = d["bxy_row"][start:end]
+        has_bxy = b_rows >= 0
+        if np.any(has_bxy):
+            bdt = np.nonzero(has_bxy)[0]
+            bxy_idx[bdt] = d["bxy_idx"][start:end][has_bxy].astype(np.int64)
+            bxy_mask[bdt] = unpack_bytes_mask(d["bxy_mask"][b_rows[has_bxy]], ROOM_SIZE * ROOM_SIZE)
+
+        rm_tgt[:t_eff] = d["rm_tgt"][start:end].astype(np.int64)
+        rm_mask[:t_eff] = unpack_bytes_mask(d["rm_mask"][start:end], 1 + n_max)
+
+    return {
+        "step_valid": step_valid,
+        "spatial": spatial,
+        "entities": entities,
+        "entity_mask": entity_mask,
+        "entity_xy": entity_xy,
+        "prev_slot": prev_slot,
+        "my_creep_mask": my_creep_mask,
+        "globals": globals_arr,
+        "mc_mv_tgt": mc_mv_tgt,
+        "mc_mv_mask": mc_mv_mask,
+        "mc_wk_tgt": mc_wk_tgt,
+        "mc_wk_mask": mc_wk_mask,
+        "mc_pt_tgt": mc_pt_tgt,
+        "mc_pt_mask": mc_pt_mask,
+        "ms_slot_mask": ms_slot_mask,
+        "ms_op_tgt": ms_op_tgt,
+        "ms_op_mask": ms_op_mask,
+        "ms_dir_tgt": ms_dir_tgt,
+        "ms_dir_mask": ms_dir_mask,
+        "ms_pt_tgt": ms_pt_tgt,
+        "ms_pt_mask": ms_pt_mask,
+        "ms_has_body": ms_has_body,
+        "ms_body_tok": ms_body_tok,
+        "ms_body_len": ms_body_len,
+        "ms_body_en": ms_body_en,
+        "mt_slot_mask": mt_slot_mask,
+        "mt_op_tgt": mt_op_tgt,
+        "mt_op_mask": mt_op_mask,
+        "mt_pt_tgt": mt_pt_tgt,
+        "mt_pt_mask": mt_pt_mask,
+        "ml_slot_mask": ml_slot_mask,
+        "ml_tgt": ml_tgt,
+        "ml_mask": ml_mask,
+        "btype_tgt": btype_tgt,
+        "btype_mask": btype_mask,
+        "bxy_idx": bxy_idx,
+        "bxy_mask": bxy_mask,
+        "rm_tgt": rm_tgt,
+        "rm_mask": rm_mask,
+    }
+
+
+class SequenceChunkDataset(Dataset[dict[str, torch.Tensor]]):
+    """按连续时间窗口切片的 BC 训练集（支持对含工地/孵化/拆撤/开局的关键窗口温和过采样）。"""
+
+    def __init__(
+        self,
+        shards: list[EpisodeShard],
+        seq_len: int = 32,
+        stride: int = 16,
+        oversample_build: int = 4,
+        oversample_spawn: int = 0,
+        oversample_remove: int = 6,
+        oversample_start: int = 10,
+        augment_d4: bool = False,
+    ) -> None:
+        self.shards = shards
+        self.seq_len = seq_len
+        self.stride = stride
+        self.augment_d4 = augment_d4
+        self.base_windows: list[tuple[int, int]] = []
+        self.indices: list[tuple[int, int]] = []
+        self.event_stats = {"build_win": 0, "spawn_win": 0, "remove_win": 0, "tower_win": 0, "start_win": 0}
+
+        for ei, sh in enumerate(shards):
+            max_start = max(1, sh.num_ticks - seq_len + 1)
+            for st in range(0, max_start, stride):
+                item = (ei, st)
+                self.base_windows.append(item)
+                self.indices.append(item)
+                if st == 0 and oversample_start > 0:
+                    self.event_stats["start_win"] += 1
+                    self.indices.extend([item] * oversample_start)
+                nb, ns, nr, nt = sh.event_counts_for_window(st, seq_len)
+                if nb > 0:
+                    self.event_stats["build_win"] += 1
+                    self.indices.extend([item] * max(0, oversample_build))
+                if ns > 0:
+                    self.event_stats["spawn_win"] += 1
+                    self.indices.extend([item] * max(0, oversample_spawn))
+                if nr > 0:
+                    self.event_stats["remove_win"] += 1
+                    self.indices.extend([item] * max(0, oversample_remove))
+                if nt > 0:
+                    self.event_stats["tower_win"] += 1
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+        ei, st = self.indices[idx]
+        arrs = slice_episode_chunk(self.shards[ei], st, self.seq_len)
+        if self.augment_d4:
+            arrs = apply_d4_to_chunk(arrs, int(np.random.randint(0, 8)))
+        return {k: torch.from_numpy(v) for k, v in arrs.items()}
+
+
+class ThreadPrefetchLoader:
+    """轻量后台线程预取包装器：NumPy 向量化解包释放 GIL，零多进程分片拷贝开销。"""
+
+    def __init__(self, loader: DataLoader[dict[str, torch.Tensor]], prefetch: int = 2) -> None:
+        self.loader = loader
+        self.prefetch = max(1, int(prefetch))
+
+    def __len__(self) -> int:
+        return len(self.loader)
+
+    def __iter__(self) -> Iterator[dict[str, torch.Tensor]]:
+        q: queue.Queue[object] = queue.Queue(maxsize=self.prefetch)
+        sentinel = object()
+        stop_evt = threading.Event()
+        err_box: list[BaseException] = []
+
+        def _producer() -> None:
+            try:
+                for batch in self.loader:
+                    while not stop_evt.is_set():
+                        try:
+                            q.put(batch, timeout=0.1)
+                            break
+                        except queue.Full:
+                            continue
+                    if stop_evt.is_set():
+                        break
+            except BaseException as exc:
+                err_box.append(exc)
+            finally:
+                while not stop_evt.is_set():
+                    try:
+                        q.put(sentinel, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+
+        th = threading.Thread(target=_producer, daemon=True)
+        th.start()
+        try:
+            while True:
+                item = q.get()
+                if item is sentinel:
+                    if err_box:
+                        raise err_box[0]
+                    break
+                yield item  # type: ignore[misc]
+        finally:
+            stop_evt.set()
+            th.join(timeout=1.0)
+
+
+class StatefulStreamBatcher:
+    """B 路并行流式整局切片器：无重叠连续推进（stride=seq_len），同一局内锁定 D4 变换编号。"""
+
+    def __init__(
+        self,
+        shards: list[EpisodeShard],
+        batch_size: int = 8,
+        seq_len: int = 32,
+        augment_d4: bool = False,
+        seed: int = 42,
+    ) -> None:
+        if not shards:
+            raise ValueError("StatefulStreamBatcher requires at least 1 shard")
+        self.shards = shards
+        self.batch_size = int(batch_size)
+        self.seq_len = int(seq_len)
+        self.augment_d4 = bool(augment_d4)
+        self._rng = np.random.default_rng(seed)
+        self._order: list[int] = []
+        self._stream_ep = [0] * self.batch_size
+        self._stream_cur = [0] * self.batch_size
+        self._stream_sym = [0] * self.batch_size
+        self._stream_need_reset = [True] * self.batch_size
+        self._refill_order()
+        for b in range(self.batch_size):
+            self._assign_next_episode(b)
+
+    def _refill_order(self) -> None:
+        perm = self._rng.permutation(len(self.shards)).tolist()
+        self._order.extend(perm)
+
+    def _assign_next_episode(self, b: int) -> None:
+        if not self._order:
+            self._refill_order()
+        self._stream_ep[b] = self._order.pop()
+        self._stream_cur[b] = 0
+        self._stream_sym[b] = int(self._rng.integers(0, 8)) if self.augment_d4 else 0
+        self._stream_need_reset[b] = True
+
+    def next_batch(self) -> dict[str, torch.Tensor]:
+        chunks: list[dict[str, np.ndarray]] = []
+        resets = np.zeros((self.batch_size,), dtype=bool)
+        for b in range(self.batch_size):
+            sh = self.shards[self._stream_ep[b]]
+            if self._stream_cur[b] >= sh.num_ticks:
+                self._assign_next_episode(b)
+                sh = self.shards[self._stream_ep[b]]
+            st = self._stream_cur[b]
+            is_reset = self._stream_need_reset[b] or (st == 0)
+            resets[b] = is_reset
+            arrs = slice_episode_chunk(sh, st, self.seq_len, keep_first_prev=(not is_reset))
+            if self._stream_sym[b] != 0:
+                arrs = apply_d4_to_chunk(arrs, self._stream_sym[b])
+            chunks.append(arrs)
+            self._stream_cur[b] = st + self.seq_len
+            self._stream_need_reset[b] = (self._stream_cur[b] >= sh.num_ticks)
+        out = {k: torch.from_numpy(np.stack([c[k] for c in chunks], axis=0)) for k in chunks[0]}
+        out["reset_mask"] = torch.from_numpy(resets)
+        return out
+
+    def __iter__(self) -> Iterator[dict[str, torch.Tensor]]:
+        while True:
+            yield self.next_batch()
+
+
+def load_shards_from_dir(packed_dir: str | Path, max_seed_exclusive: int = 500) -> list[EpisodeShard]:
+    """加载指定目录下严格 `< max_seed_exclusive` 的训练分片，杜绝验证/盲测集泄漏。"""
+    pdir = Path(packed_dir)
+    shards: list[EpisodeShard] = []
+    for path in sorted(pdir.glob("seed_*.npz")):
+        sh = EpisodeShard.load(path)
+        if sh.seed >= max_seed_exclusive:
+            raise ValueError(f"严禁将验证或盲测种子 {sh.seed} 混入训练集 ({path})！")
+        shards.append(sh)
+    return shards

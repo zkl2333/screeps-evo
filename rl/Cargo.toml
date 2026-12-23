@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["crates/zero-sim"]
+
+[workspace.package]
+edition = "2021"
+version = "0.3.1"
+license = "MIT"
+
+# Reuse the prebuilt V8 crate vendored under the local .krebs symlink.
+[patch.crates-io]
+v8 = { path = ".krebs/vendor/v8" }
+
+[profile.release]
+debug = 0
+codegen-units = 4
+lto = "thin"
+panic = "unwind"

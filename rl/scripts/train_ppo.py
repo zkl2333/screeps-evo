@@ -1,0 +1,472 @@
+"""M2 免 V8 并行在线 PPO 竞速训练脚本（Apple M4 MPS + SubprocVecEnv）。
+
+严格遵守数据隔离红线：
+- 在线采样与可选离线 BC 锚点辅助批：严格 seed < 500
+- 验证集 val (501..508)：仅闭环评测与选优，绝不参与梯度更新
+- 盲测终考集 test (1001..1016)：本脚本绝不读取或运行
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import random
+import sys
+import time
+from typing import Any
+
+import numpy as np
+import torch
+
+from bridge.paths import packed_traces_dir, repo_root
+from bridge.vec_env import SubprocVecEnv
+from zero.dataset import SequenceChunkDataset, load_shards_from_dir
+from zero.learner_bc import (
+    BCLossWeights,
+    compute_bc_loss,
+    export_fp16_checkpoint,
+    load_model_from_checkpoint,
+)
+from zero.model import ScreepsZeroNet, count_parameters
+from zero.ppo_actor import HeadTemps, ZeroActorCritic
+from zero.ppo_loss import PPOConfig, RolloutBuffer, evaluate_ppo_chunk
+from zero.reward import RewardConfig
+from zero.rollout import evaluate_seeds_parallel, summarize_eval
+from zero.schema import MAX_TICKS, N_MAX_ENTITIES, POST_RCL3_TICKS
+
+
+def _select_device(requested: str) -> torch.device:
+    if requested == "auto":
+        return torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    if requested == "mps" and not torch.backends.mps.is_available():
+        raise RuntimeError("当前环境 MPS 不可用。")
+    return torch.device(requested)
+
+
+def _set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+
+def _load_seed_pools(baseline_path: Path, use_packed_seeds: bool = True) -> tuple[list[int], list[int]]:
+    data = json.loads(baseline_path.read_text(encoding="utf-8"))
+    train_seeds = {int(s) for s in data["seedPools"]["train"]["seeds"]}
+    val_seeds = [int(s) for s in data["seedPools"]["val"]["seeds"]]
+    if use_packed_seeds:
+        pdir = packed_traces_dir()
+        if pdir.exists():
+            for fp in pdir.glob("seed_*.npz"):
+                try:
+                    s = int(fp.stem.split("_")[1])
+                    if 0 < s < 500:
+                        train_seeds.add(s)
+                except (IndexError, ValueError):
+                    pass
+    train_list = sorted(train_seeds)
+    assert train_list and all(0 < s < 500 for s in train_list), "训练种子必须严格满足 0 < seed < 500！"
+    assert val_seeds and all(500 <= s < 1000 for s in val_seeds), "验证种子必须严格满足 500 <= seed < 1000！"
+    return train_list, val_seeds
+
+
+def _val_score_key(summary: dict[str, Any]) -> tuple[int, float, float]:
+    passed = int(summary["steadyPassed"])
+    med = float(summary["tRcl3Median"]) if summary["tRcl3Median"] is not None else 1e9
+    mean_e = float(summary.get("meanEndCumEnergy", 0.0))
+    return (passed, -med, mean_e)
+
+
+def _linear_anneal(start: float, end: float, cur: int, total: int) -> float:
+    if total <= 0:
+        return end
+    frac = max(0.0, min(1.0, float(cur) / float(total)))
+    return start + (end - start) * frac
+
+
+def _collect_rollout(
+    ac: ZeroActorCritic,
+    vec: SubprocVecEnv,
+    obs_np: dict[str, np.ndarray],
+    room_h: torch.Tensor,
+    creep_h: torch.Tensor,
+    reset_mask_np: np.ndarray,
+    rollout_len: int,
+    temps: HeadTemps,
+    reward_cfg: RewardConfig,
+    gae_lambda: float,
+    device: torch.device,
+) -> tuple[dict[str, np.ndarray], torch.Tensor, torch.Tensor, dict[str, np.ndarray], torch.Tensor, torch.Tensor, np.ndarray, list[dict[str, Any]]]:
+    bsz = vec.num_envs
+    buf = RolloutBuffer(rollout_len, bsz)
+    buf.init_room_h = room_h.clone()
+    buf.init_creep_h = creep_h.clone()
+    cur_obs = obs_np
+    cur_rh = room_h
+    cur_ch = creep_h
+    cur_reset = reset_mask_np.copy()
+    episodes: list[dict[str, Any]] = []
+
+    for t in range(rollout_len):
+        rm_t = torch.from_numpy(cur_reset).to(device=device)
+        act_np, rec_np, vals, next_rh, next_ch = ac.act_batch(cur_obs, cur_rh, cur_ch, rm_t, temps, device)
+        batch_acts = [{k: v[b] for k, v in act_np.items()} for b in range(bsz)]
+        next_obs, rew, term, trunc, infos, term_obs_list = vec.step(batch_acts)
+
+        # 对 TRUNCATED_HORIZON 环境用真实终止观测 S_{t+1} 计算无偏 bootstrap V(S_term)。
+        trunc_v = np.zeros((bsz,), dtype=np.float32)
+        if bool(trunc.any()):
+            t_idxs = np.nonzero(trunc)[0]
+            t_batch = {k: np.stack([term_obs_list[i][k] for i in t_idxs], axis=0) for k in term_obs_list[t_idxs[0]]}
+            tv_sub = ac.value_only(
+                t_batch,
+                next_rh[t_idxs],
+                next_ch[t_idxs],
+                torch.zeros((len(t_idxs),), dtype=torch.bool, device=device),
+                device,
+            )
+            trunc_v[t_idxs] = tv_sub
+
+        for info in infos:
+            ep = info.get("episode")
+            if ep is not None:
+                episodes.append(ep)
+
+        buf.add(t, cur_obs, act_np, rec_np, cur_reset, rew, vals, term, trunc, trunc_v)
+        cur_obs = next_obs
+        cur_rh = next_rh
+        cur_ch = next_ch
+        cur_reset = (term | trunc).astype(bool)
+
+    last_v = ac.value_only(cur_obs, cur_rh, cur_ch, torch.from_numpy(cur_reset).to(device=device), device)
+    data = buf.finalize(last_v, gamma=reward_cfg.gamma, gae_lambda=gae_lambda)
+    return data, buf.init_room_h, buf.init_creep_h, cur_obs, cur_rh, cur_ch, cur_reset, episodes
+
+
+def _run_ppo_update(
+    ac: ZeroActorCritic,
+    opt: torch.optim.Optimizer,
+    data: dict[str, np.ndarray],
+    init_rh: torch.Tensor,
+    init_ch: torch.Tensor,
+    temps: HeadTemps,
+    cfg: PPOConfig,
+    device: torch.device,
+    bc_anchor: ScreepsZeroNet | None = None,
+    actor_enabled: bool = True,
+    adv_norm: bool = True,
+) -> dict[str, float]:
+    bsz, t_len = data["advantages"].shape
+    adv_all = data["advantages"].astype(np.float32)
+    adv_std_raw = float(adv_all.std())
+    if actor_enabled and adv_norm and adv_std_raw > 1e-6:
+        adv_all = (adv_all - float(adv_all.mean())) / (adv_std_raw + 1e-8)
+
+    pg_l, vf_l, ent_l, kl_l, akl_l, cf_l = [], [], [], [], [], []
+    epochs = cfg.update_epochs if actor_enabled else max(2, cfg.update_epochs)
+    stop_early = False
+    for ep in range(epochs):
+        cur_rh = init_rh.detach().to(device=device)
+        cur_ch = init_ch.detach().to(device=device)
+        bc_rh = bc_anchor.init_room_hidden(bsz, device) if bc_anchor is not None else None
+        bc_ch = bc_anchor.init_creep_hidden(bsz, N_MAX_ENTITIES, device) if bc_anchor is not None else None
+
+        for c0 in range(0, t_len, cfg.chunk_len):
+            c1 = min(t_len, c0 + cfg.chunk_len)
+            chunk = {k: torch.from_numpy(v[:, c0:c1]) for k, v in data.items() if k != "advantages"}
+            adv_c = torch.from_numpy(adv_all[:, c0:c1])
+            stats = evaluate_ppo_chunk(
+                ac, chunk, cur_rh, cur_ch, temps, cfg,
+                bc_anchor=bc_anchor if (actor_enabled and cfg.kl_bc_coef > 0.0) else None,
+                bc_init_room_h=bc_rh, bc_init_creep_h=bc_ch,
+                adv_override=adv_c, actor_enabled=actor_enabled,
+            )
+            opt.zero_grad(set_to_none=True)
+            stats.total_loss.backward()
+            torch.nn.utils.clip_grad_norm_(ac.parameters(), cfg.max_grad_norm)
+            opt.step()
+
+            cur_rh = stats.last_room_h
+            cur_ch = stats.last_creep_h
+            if stats.bc_last_room_h is not None:
+                bc_rh = stats.bc_last_room_h
+                bc_ch = stats.bc_last_creep_h
+
+            pg_l.append(float(stats.pg_loss.detach().cpu().item()))
+            vf_l.append(float(stats.vf_loss.detach().cpu().item()))
+            ent_l.append(float(stats.entropy.detach().cpu().item()))
+            kl_l.append(float(stats.kl_bc.detach().cpu().item()))
+            akl_v = float(stats.approx_kl.detach().cpu().item())
+            akl_l.append(akl_v)
+            cf_l.append(float(stats.clip_frac.detach().cpu().item()))
+            if actor_enabled and cfg.target_kl > 0.0 and ep > 0 and akl_v > 1.5 * cfg.target_kl:
+                stop_early = True
+                break
+        if stop_early:
+            break
+
+    return {
+        "pg": float(np.mean(pg_l)) if pg_l else 0.0,
+        "vf": float(np.mean(vf_l)) if vf_l else 0.0,
+        "ent": float(np.mean(ent_l)) if ent_l else 0.0,
+        "kl_bc": float(np.mean(kl_l)) if kl_l else 0.0,
+        "akl": float(np.mean(akl_l)) if akl_l else 0.0,
+        "clip": float(np.mean(cf_l)) if cf_l else 0.0,
+        "adv_std": adv_std_raw,
+        "val_mean": float(data["old_values"].mean()),
+    }
+
+
+def _eval_and_save(
+    ac: ZeroActorCritic,
+    val_seeds: list[int],
+    best_out: Path,
+    tmp_ckpt: Path,
+    eval_workers: int,
+    eval_temps: tuple[float, float, float, float, float],
+    best_key: tuple[int, float, float],
+    meta: dict[str, Any],
+) -> tuple[dict[str, Any], tuple[int, float, float], bool]:
+    t0 = time.perf_counter()
+    export_fp16_checkpoint(ac.policy, str(tmp_ckpt), meta=meta)
+    rows = evaluate_seeds_parallel(
+        str(tmp_ckpt), val_seeds, workers=eval_workers, device_name="cpu",
+        temperature=eval_temps[0], spawn_temperature=eval_temps[1],
+        build_temperature=eval_temps[2], body_temperature=eval_temps[3],
+        build_xy_temperature=eval_temps[4],
+        max_ticks=MAX_TICKS, post_rcl3_ticks=POST_RCL3_TICKS,
+    )
+    summary = summarize_eval(rows)
+    summary["wallSeconds"] = round(time.perf_counter() - t0, 2)
+    summary["rows"] = [
+        {
+            "seed": r["seed"], "maxRcl": r["maxRcl"], "tRcl3": r["tRcl3"],
+            "passed": r["steadyPassed"], "cumE": r["endCumulativeEnergy"],
+            "spC": r["actionCounts"]["spawnCreate"], "rcC": r["actionCounts"]["spawnRecycle"],
+            "bdC": r["actionCounts"]["buildSite"],
+        }
+        for r in rows
+    ]
+    key = _val_score_key(summary)
+    improved = key > best_key
+    if improved:
+        export_fp16_checkpoint(ac.policy, str(best_out), meta={**meta, "valSummary": summary})
+        best_key = key
+    return summary, best_key, improved
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="M2 免 V8 并行在线 PPO 竞速训练器。")
+    p.add_argument("--init-ckpt", default="checkpoints/m1_bc_best.pt")
+    p.add_argument("--resume", default="", help="恢复 full latest_ppo.pt 状态。")
+    p.add_argument("--baseline", default="data/benchmarks/rcl3_teacher_baseline.json")
+    p.add_argument("--run-dir", default="data/runs/m2_ppo")
+    p.add_argument("--best-out", default="checkpoints/m2_ppo_best.pt")
+    p.add_argument("--device", default="auto", choices=["auto", "mps", "cpu"])
+    p.add_argument("--num-envs", type=int, default=8)
+    p.add_argument("--rollout-len", type=int, default=64)
+    p.add_argument("--chunk-len", type=int, default=32)
+    p.add_argument("--update-epochs", type=int, default=2)
+    p.add_argument("--critic-warmup-iters", type=int, default=12)
+    p.add_argument("--total-iters", type=int, default=120)
+    p.add_argument("--actor-lr", type=float, default=5e-5)
+    p.add_argument("--critic-lr", type=float, default=3e-4)
+    p.add_argument("--clip-eps", type=float, default=0.2)
+    p.add_argument("--vf-coef", type=float, default=0.5)
+    p.add_argument("--ent-start", type=float, default=0.01)
+    p.add_argument("--ent-end", type=float, default=0.002)
+    p.add_argument("--kl-bc-start", type=float, default=0.08)
+    p.add_argument("--kl-bc-end", type=float, default=0.01)
+    p.add_argument("--kl-anneal-iters", type=int, default=100)
+    p.add_argument("--target-kl", type=float, default=0.05)
+    p.add_argument("--bc-aux-coef", type=float, default=0.0)
+    p.add_argument("--bc-aux-every", type=int, default=2)
+    p.add_argument("--stagnation-ticks", type=int, default=1500)
+    p.add_argument("--train-max-ticks", type=int, default=MAX_TICKS)
+    p.add_argument("--shaping-scale", type=float, default=1.0)
+    p.add_argument("--eval-every", type=int, default=20)
+    p.add_argument("--eval-workers", type=int, default=8)
+    p.add_argument("--eval-temps", default="0.0,0.35,0.35,0.0,0.0", help="all,spawn,build,body,bxy")
+    p.add_argument("--rollout-temps", default="0.8,0.6,0.7,0.4,0.6", help="mv/wk/pt,spawn,build,body,bxy")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--bench-seconds", type=float, default=0.0)
+    args = p.parse_args()
+
+    _set_seed(args.seed)
+    root = repo_root()
+    device = _select_device(args.device)
+    run_dir = root / args.run_dir
+    run_dir.mkdir(parents=True, exist_ok=True)
+    best_out = root / args.best_out
+    train_seeds, val_seeds = _load_seed_pools(root / args.baseline, use_packed_seeds=True)
+
+    rt = [float(x) for x in args.rollout_temps.split(",")]
+    temps = HeadTemps(
+        move=rt[0], work=rt[0], creep_ptr=rt[0], spawn_op=rt[1], spawn_dir=rt[3],
+        body=rt[3], spawn_ptr=rt[3], tower=rt[1], link=rt[1],
+        build_type=rt[2], build_xy=rt[4], remove=rt[2],
+    )
+    eval_temps = tuple(float(x) for x in args.eval_temps.split(","))
+    assert len(eval_temps) == 5
+
+    policy, _ = load_model_from_checkpoint(str(root / args.init_ckpt), device)
+    bc_anchor, _ = load_model_from_checkpoint(str(root / args.init_ckpt), device)
+    bc_anchor.eval()
+    for param in bc_anchor.parameters():
+        param.requires_grad_(False)
+
+    ac = ZeroActorCritic(policy=policy).to(device)
+    ac.disable_dropout()
+    ac.eval()
+    start_iter = 1
+    best_key: tuple[int, float, float] = (-1, -1e9, -1e9)
+    if args.resume and (root / args.resume).exists():
+        ck = torch.load(root / args.resume, map_location="cpu", weights_only=False)
+        ac.load_state_dict(ck["ac_state"])
+        start_iter = int(ck.get("iter", 0)) + 1
+        best_key = tuple(ck.get("best_key", best_key))
+        print(f"Resumed from {args.resume} at iter {start_iter}", file=sys.stderr)
+
+    print(
+        f"PPO device={device} params={count_parameters(ac)} envs={args.num_envs} "
+        f"rollout={args.rollout_len} chunk={args.chunk_len} train_seeds={len(train_seeds)} "
+        f"(max={max(train_seeds)}) val_seeds={val_seeds}",
+        file=sys.stderr,
+    )
+
+    bc_ds: SequenceChunkDataset | None = None
+    bc_weights = BCLossWeights()
+    if args.bc_aux_coef > 0.0 and args.bench_seconds <= 0.0:
+        shards = load_shards_from_dir(packed_traces_dir(), max_seed_exclusive=500)
+        if shards:
+            bc_ds = SequenceChunkDataset(shards, seq_len=args.chunk_len, stride=args.chunk_len, oversample_build=2, oversample_spawn=2, oversample_remove=2)
+            print(f"Loaded BC anchor aux dataset: {len(shards)} shards, {len(bc_ds)} windows (seed < 500)", file=sys.stderr)
+
+    reward_cfg = RewardConfig(stagnation_ticks=args.stagnation_ticks, shaping_scale=args.shaping_scale)
+    actor_opt = torch.optim.AdamW(
+        [
+            {"params": list(ac.policy.parameters()), "lr": args.actor_lr, "weight_decay": 1e-5},
+            {"params": list(ac.value_head.parameters()), "lr": args.critic_lr, "weight_decay": 1e-4},
+        ]
+    )
+    critic_opt = torch.optim.AdamW(ac.value_head.parameters(), lr=args.critic_lr, weight_decay=1e-4)
+
+    metrics_fp = (run_dir / "metrics.jsonl").open("a", encoding="utf-8")
+    try:
+        with SubprocVecEnv(train_seeds, num_envs=args.num_envs, max_ticks=args.train_max_ticks, reward_cfg=reward_cfg, rng_seed=args.seed) as vec:
+            obs_np = vec.reset()
+            rh, ch = ac.init_hidden(args.num_envs, N_MAX_ENTITIES, device)
+            reset_mask = np.ones((args.num_envs,), dtype=bool)
+
+            if args.bench_seconds > 0.0:
+                t_start = time.perf_counter()
+                tot_s = tot_u = 0.0
+                tot_steps = 0
+                iters = 0
+                while time.perf_counter() - t_start < args.bench_seconds:
+                    ts0 = time.perf_counter()
+                    data, irh, ich, obs_np, rh, ch, reset_mask, _ = _collect_rollout(
+                        ac, vec, obs_np, rh, ch, reset_mask, args.rollout_len, temps, reward_cfg, 0.95, device
+                    )
+                    ts1 = time.perf_counter()
+                    cfg = PPOConfig(chunk_len=args.chunk_len, update_epochs=args.update_epochs, kl_bc_coef=args.kl_bc_start)
+                    _run_ppo_update(ac, actor_opt, data, irh, ich, temps, cfg, device, bc_anchor=bc_anchor, actor_enabled=True)
+                    ts2 = time.perf_counter()
+                    tot_s += ts1 - ts0
+                    tot_u += ts2 - ts1
+                    tot_steps += args.num_envs * args.rollout_len
+                    iters += 1
+                wall = max(1e-6, tot_s + tot_u)
+                out = {
+                    "numEnvs": args.num_envs, "rolloutLen": args.rollout_len, "chunkLen": args.chunk_len,
+                    "iters": iters, "envSteps": tot_steps, "envStepsPerSec": round(tot_steps / wall, 1),
+                    "sampleSec": round(tot_s, 2), "updateSec": round(tot_u, 2),
+                    "samplePct": round(100.0 * tot_s / wall, 1), "updatePct": round(100.0 * tot_u / wall, 1),
+                }
+                print(json.dumps(out, indent=2, ensure_ascii=False))
+                return
+
+            env_steps_total = 0
+            recent_eps: list[dict[str, Any]] = []
+            for it in range(start_iter, args.total_iters + 1):
+                is_warmup = it <= args.critic_warmup_iters
+                kl_c = _linear_anneal(args.kl_bc_start, args.kl_bc_end, max(0, it - args.critic_warmup_iters), args.kl_anneal_iters)
+                ent_c = _linear_anneal(args.ent_start, args.ent_end, max(0, it - args.critic_warmup_iters), args.kl_anneal_iters)
+                cfg = PPOConfig(
+                    clip_eps=args.clip_eps, vf_coef=args.vf_coef, ent_coef=ent_c,
+                    kl_bc_coef=kl_c, chunk_len=args.chunk_len, update_epochs=args.update_epochs,
+                    gamma=reward_cfg.gamma, target_kl=args.target_kl,
+                )
+
+                t0 = time.perf_counter()
+                data, irh, ich, obs_np, rh, ch, reset_mask, eps = _collect_rollout(
+                    ac, vec, obs_np, rh, ch, reset_mask, args.rollout_len, temps, reward_cfg, cfg.gae_lambda, device
+                )
+                t1 = time.perf_counter()
+                for param in ac.policy.parameters():
+                    param.requires_grad_(not is_warmup)
+                stats = _run_ppo_update(
+                    ac, critic_opt if is_warmup else actor_opt, data, irh, ich, temps, cfg, device,
+                    bc_anchor=None if is_warmup else bc_anchor, actor_enabled=not is_warmup,
+                )
+                bc_aux_loss = 0.0
+                if not is_warmup and bc_ds is not None and args.bc_aux_coef > 0.0 and (it % args.bc_aux_every == 0):
+                    idxs = np.random.randint(0, len(bc_ds), size=min(4, len(bc_ds)))
+                    items = [bc_ds[int(j)] for j in idxs]
+                    bb = {k: torch.stack([it_[k] for it_ in items], dim=0) for k in items[0]}
+                    out_bc = compute_bc_loss(ac.policy, bb, weights=bc_weights, use_amp=False)
+                    actor_opt.zero_grad(set_to_none=True)
+                    (args.bc_aux_coef * out_bc.total).backward()
+                    torch.nn.utils.clip_grad_norm_(ac.policy.parameters(), cfg.max_grad_norm)
+                    actor_opt.step()
+                    bc_aux_loss = float(out_bc.total.detach().cpu().item())
+                t2 = time.perf_counter()
+
+                env_steps_total += args.num_envs * args.rollout_len
+                recent_eps.extend(eps)
+                ep_log = {}
+                if recent_eps:
+                    window = recent_eps[-16:]
+                    ep_log = {
+                        "nEp": len(eps),
+                        "maxRcl": max(e["maxRcl"] for e in window),
+                        "meanCumE": round(float(np.mean([e["endCumEnergy"] for e in window])), 1),
+                        "nPass": sum(1 for e in window if e["steadyPassed"]),
+                        "meanSp": round(float(np.mean([e["spawnCreates"] for e in window])), 1),
+                        "meanBd": round(float(np.mean([e["buildSites"] for e in window])), 1),
+                        "meanRc": round(float(np.mean([e["recycles"] for e in window])), 1),
+                        "meanRet": round(float(np.mean([e["epReturn"] for e in window])), 2),
+                    }
+                fps = (args.num_envs * args.rollout_len) / max(1e-6, t2 - t0)
+                rec: dict[str, Any] = {
+                    "iter": it, "phase": "warmup" if is_warmup else "ppo", "steps": env_steps_total,
+                    "fps": round(fps, 1), "sampleS": round(t1 - t0, 2), "updateS": round(t2 - t1, 2),
+                    "klCoef": round(kl_c, 4), "entCoef": round(ent_c, 4), "bcAux": round(bc_aux_loss, 4),
+                    **{k: round(v, 5) for k, v in stats.items()}, **ep_log,
+                }
+                print(json.dumps(rec, ensure_ascii=False), flush=True)
+                metrics_fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                metrics_fp.flush()
+
+                if it % args.eval_every == 0 or it == args.total_iters:
+                    meta = {
+                        "iter": it, "envSteps": env_steps_total,
+                        "temperature": eval_temps[0], "spawnTemperature": eval_temps[1],
+                        "buildTemperature": eval_temps[2], "bodyTemperature": eval_temps[3],
+                        "buildXyTemperature": eval_temps[4],
+                    }
+                    summary, best_key, improved = _eval_and_save(
+                        ac, val_seeds, best_out, run_dir / "_eval_tmp.pt",
+                        args.eval_workers, eval_temps, best_key, meta,
+                    )
+                    torch.save({"ac_state": ac.state_dict(), "iter": it, "best_key": list(best_key)}, run_dir / "latest_ppo.pt")
+                    ev = {"type": "val_eval", "iter": it, "improved": improved, **summary}
+                    print(json.dumps(ev, ensure_ascii=False), flush=True)
+                    metrics_fp.write(json.dumps(ev, ensure_ascii=False) + "\n")
+                    metrics_fp.flush()
+    finally:
+        metrics_fp.close()
+
+
+if __name__ == "__main__":
+    main()

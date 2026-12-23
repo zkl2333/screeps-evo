@@ -1,0 +1,24 @@
+# Symlink to sibling krebs workspace (resolved dynamically per checkout/worktree)
+.krebs
+
+# Rust build artifacts
+target/
+**/target/
+
+# Python / uv environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Large recorded trajectory datasets & checkpoints (keep small benchmark JSONs tracked)
+data/traces/
+data/runs/
+checkpoints/*.pt
+!checkpoints/m1_bc_best.pt
+
+# OS / TSpace scratch
+.DS_Store
+.tscli/
