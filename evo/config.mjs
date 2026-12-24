@@ -151,7 +151,7 @@ export function netWeightCount(net = NET) {
 }
 
 export const WEIGHT_COUNT = netWeightCount(NET); // 1079（纯 MLP）
-export const GENOME_WEIGHT_COUNT = WEIGHT_COUNT + GENE_COUNT; // 1101（MLP + 22 策略基因）
+export const GENOME_WEIGHT_COUNT = WEIGHT_COUNT + GENE_COUNT; // 1106（MLP + 27 策略基因）
 
 export function computeStage1Score(run) {
   return run.score || 0;
@@ -308,8 +308,10 @@ function stripExports(src) {
 
 const genomeSrc = readFileSync(resolve(PROJECT_ROOT, 'src/genome.js'), 'utf8');
 const actionMaskSrc = readFileSync(resolve(PROJECT_ROOT, 'src/action-mask.js'), 'utf8');
+const trafficSrc = readFileSync(resolve(PROJECT_ROOT, 'src/traffic.js'), 'utf8');
 const placementSrc = readFileSync(resolve(PROJECT_ROOT, 'src/placement.js'), 'utf8');
 const plannerSrc = readFileSync(resolve(PROJECT_ROOT, 'src/planner-v2.js'), 'utf8');
+const energyFlowSrc = readFileSync(resolve(PROJECT_ROOT, 'src/energy-flow.js'), 'utf8');
 const workerSrc = readFileSync(resolve(PROJECT_ROOT, 'src/worker-roles.js'), 'utf8');
 const remoteWorkerSrc = readFileSync(resolve(PROJECT_ROOT, 'src/remote-workers.js'), 'utf8');
 const commanderSrc = readFileSync(resolve(PROJECT_ROOT, 'src/commander-bot.js'), 'utf8');
@@ -319,7 +321,7 @@ const commanderSrc = readFileSync(resolve(PROJECT_ROOT, 'src/commander-bot.js'),
  */
 export function buildBotBundle(weights, cfg = {}, netSpec = NET) {
   const expected = netWeightCount(netSpec);
-  const validLengths = [expected, expected + 22, expected + GENE_COUNT];
+  const validLengths = [expected, expected + 22, expected + 25, expected + GENE_COUNT];
   if (!Array.isArray(weights) || !validLengths.includes(weights.length)) {
     throw new Error(`weights length mismatch: expected ${validLengths.join(' or ')} for topology ${netSpec.inSize}->${netSpec.hiddenSize}->${netSpec.outSize}, got ${Array.isArray(weights) ? weights.length : typeof weights}`);
   }
@@ -335,8 +337,10 @@ export function buildBotBundle(weights, cfg = {}, netSpec = NET) {
     `const __CFG = ${JSON.stringify(fullCfg)};`,
     stripExports(genomeSrc),
     stripExports(actionMaskSrc),
+    stripExports(trafficSrc),
     stripExports(placementSrc),
     stripExports(plannerSrc),
+    stripExports(energyFlowSrc),
     stripExports(workerSrc),
     stripExports(remoteWorkerSrc),
     commanderSrc,

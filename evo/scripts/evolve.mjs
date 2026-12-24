@@ -82,7 +82,7 @@ function printUsage() {
   --stage1-keep <n>       两段式淘汰晋级名额（默认 ${DEFAULT_STAGE1_KEEP}）
   --workers <n>           并发 worker 数（默认 ${EVO_CONFIG.workers}）
   --seed <n>              随机数种子（默认 ${EVO_CONFIG.rngSeed}）
-  --out <file>            进化结果输出路径（默认 data/v3-step2-evolution.json）
+  --out <file>            进化结果输出路径（默认 data/v3-step3-evolution.json）
   --checkpoint-out <file> 每代完整种群断点输出路径（默认 data/checkpoint-latest.json）
   --warm-start <file>     从已有权重/进化结果热启动（拓扑扩张时自动无损扩维）
   --resume <file>         从完整种群断点无损续训
@@ -252,7 +252,7 @@ async function main() {
     throw new Error('--resume 与 --warm-start 不能同时使用');
   }
 
-  const outPath = resolve(PROJECT_ROOT, args.out || 'data/v3-step2-evolution.json');
+  const outPath = resolve(PROJECT_ROOT, args.out || 'data/v3-step3-evolution.json');
   const ckptPath = resolve(PROJECT_ROOT, args['checkpoint-out'] || 'data/checkpoint-latest.json');
   const trainSeeds = SEEDS.train.map(s => s.seed);
   const blindSeed = SEEDS.blind.seed;

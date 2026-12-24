@@ -26,7 +26,7 @@ export function validateNetSpec(net) {
 
 export function validateWeights(weights, net) {
   const expected = weightCountForNet(net);
-  const validLengths = [expected, expected + 22, expected + GENE_COUNT];
+  const validLengths = [expected, expected + 22, expected + 25, expected + GENE_COUNT];
   if (!Array.isArray(weights) || !validLengths.includes(weights.length)) {
     throw new Error(
       `Weights length mismatch: expected ${validLengths.join(' or ')} for ${net.inSize}->${net.hiddenSize}->${net.outSize}, got ${Array.isArray(weights) ? weights.length : typeof weights}`

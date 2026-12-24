@@ -1,8 +1,8 @@
 /**
- * v3-step2 连续策略基因组：MLP 权重尾部追加 25 个 [-6, 6] 连续基因（兼容 22 基因尾部补零）。
+ * v3-step3 连续策略基因组：MLP 权重尾部追加 27 个 [-6, 6] 连续基因（兼容 22/25 基因尾部补零）。
  * 纯函数、零 Screeps 全局依赖；基因值 0 一律映射到无偏中性中心。
  */
-const GENE_COUNT = 25;
+const GENE_COUNT = 27;
 const GENE_NAMES = [
   'minerWorkBias', 'minerCarryBias', 'minerMoveBias',
   'upgraderWorkBias', 'upgraderCarryBias', 'upgraderMoveBias',
@@ -12,6 +12,7 @@ const GENE_NAMES = [
   'wSpawn', 'wSource', 'wCtrl', 'wExit', 'wParity',
   'maxExtRatio', 'remoteContainer', 'homeContainer', 'trunkRoad',
   'actionTemp', 'spawnPatience', 'spawnReserveBias',
+  'renewTriggerTTL', 'recycleEnabled',
 ];
 const GENE_PART_COST = {work: 100, carry: 50, move: 50, claim: 600};
 const DEFAULT_GENE_NET = {inSize: 22, hiddenSize: 28, outSize: 15};
@@ -62,9 +63,9 @@ function recipeFromGenes(g, wi, ci, mi, bi) {
 function decodeGenome(weights, netSpec = DEFAULT_GENE_NET) {
   if (!Array.isArray(weights)) throw new Error('decodeGenome expects a weight array');
   const mlpCount = geneNetWeightCount(netSpec);
-  const validLengths = [mlpCount, mlpCount + 22, mlpCount + GENE_COUNT];
+  const validLengths = [mlpCount, mlpCount + 22, mlpCount + 25, mlpCount + GENE_COUNT];
   if (!validLengths.includes(weights.length)) {
-    throw new Error(`weights length mismatch: expected ${validLengths.join(' or ')} for MLP/22-gene/25-gene genome, got ${weights.length}`);
+    throw new Error(`weights length mismatch: expected ${validLengths.join(' or ')} for MLP/22/25/27-gene genome, got ${weights.length}`);
   }
   const mlpWeights = weights.slice(0, mlpCount);
   const strategyGenes = weights.slice(mlpCount);
@@ -103,6 +104,8 @@ function decodeGenome(weights, netSpec = DEFAULT_GENE_NET) {
     actionTemp: 0.05 + 2.45 * Math.pow(geneSigmoid(strategyGenes[22]), 2),
     spawnPatience: Math.round(15 + 135 * geneSigmoid(strategyGenes[23])),
     spawnReserveRatio: geneSigmoid(strategyGenes[24]),
+    renewTriggerTTL: Math.round(900 * Math.pow(geneSigmoid(strategyGenes[25]), 1.8)),
+    recycleEnabled: geneSigmoid(strategyGenes[26]) > 0.5,
   };
 }
 

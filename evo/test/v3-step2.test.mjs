@@ -94,17 +94,17 @@ describe('v3-step2 计分与连续基因单一真源', () => {
     assert.equal(s.score, s.cumProgress + s.rcl2Bonus + s.rcl3Bonus + s.rcl4Bonus + s.rcl5Bonus);
   });
 
-  it('25 个策略基因兼容 1079/1101/1104，maxExtCap 与温度/耐心/保母巢比例映射正确', () => {
-    assert.equal(GENE_COUNT, 25);
+  it('27 个策略基因兼容 1079/1101/1104/1106，maxExtCap 与温度/耐心/保母巢比例映射正确', () => {
+    assert.equal(GENE_COUNT, 27);
     const neutral = decodeGenome(new Array(MLP_COUNT).fill(0), NET);
-    assert.equal(neutral.strategyGenes.length, 25);
+    assert.equal(neutral.strategyGenes.length, 27);
     assert.equal(neutral.maxExtCap, 10);
     assert.ok(Math.abs(neutral.maxExtRatio - neutral.maxExtCap / 30) < 1e-12);
     assert.ok(Math.abs(neutral.actionTemp - (0.05 + 2.45 * 0.25)) < 1e-12);
     assert.equal(neutral.spawnPatience, Math.round(15 + 135 * 0.5));
     assert.equal(neutral.spawnReserveRatio, 0.5);
 
-    const low = new Array(MLP_COUNT + 25).fill(0);
+    const low = new Array(MLP_COUNT + 27).fill(0);
     low[MLP_COUNT + 18] = -5;
     assert.equal(decodeGenome(low, NET).maxExtCap, 0);
     low[MLP_COUNT + 18] = 8;
@@ -117,10 +117,10 @@ describe('v3-step2 计分与连续基因单一真源', () => {
     assert.equal(tails.spawnPatience, 150);
     assert.ok(tails.spawnReserveRatio < 0.001);
 
+    for (const len of [1079, 1101, 1104, 1106]) assert.equal(decodeGenome(new Array(len).fill(0), NET).strategyGenes.length, 27);
     const step1 = new Array(MLP_COUNT + 22).fill(0).map((_, i) => (i >= MLP_COUNT ? 1 : 0));
     const fromStep1 = decodeGenome(step1, NET);
-    assert.equal(fromStep1.strategyGenes.length, 25);
-    assert.deepEqual(fromStep1.strategyGenes.slice(22), [0, 0, 0]);
+    assert.deepEqual(fromStep1.strategyGenes.slice(22), [0, 0, 0, 0, 0]);
   });
 });
 
@@ -286,9 +286,9 @@ describe('v3-step2 反例 3：确定性复现、向后兼容与结构感知算�
     const oldMlp = netWeightCount(oldNet);
     const oldW = Array.from({length: oldMlp + 22}, (_, i) => (i < oldMlp ? 0.01 : i - oldMlp - 10));
     const widened = widenWeights(oldW, oldNet, NET);
-    assert.equal(widened.length, MLP_COUNT + 25);
+    assert.equal(widened.length, MLP_COUNT + 27);
     assert.deepEqual(widened.slice(MLP_COUNT, MLP_COUNT + 22), oldW.slice(oldMlp));
-    assert.deepEqual(widened.slice(MLP_COUNT + 22), [0, 0, 0]);
+    assert.deepEqual(widened.slice(MLP_COUNT + 22), [0, 0, 0, 0, 0]);
     assert.equal(widenWeights(new Array(oldMlp).fill(0.1), oldNet, NET).length, MLP_COUNT);
   });
 

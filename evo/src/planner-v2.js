@@ -58,18 +58,12 @@ function resolveCrossRoomIntent(creepPos, targetRoomName, targetCoord, desiredRa
   return {mode: 'approach_target', roomName: targetRoomName, x: targetCoord.x, y: targetCoord.y, range: desiredRange};
 }
 
-function moveByCrossRoomIntent(creep, intent) {
+function moveByCrossRoomIntent(creep, intent, trafficCtx) {
   if (!intent || intent.mode === 'idle' || intent.mode === 'arrived') return false;
-  const targetPos = new RoomPosition(intent.x, intent.y, intent.roomName);
-  if (intent.mode === 'enter_inward') {
-    creep.moveTo(targetPos, {range: 0, reusePath: 0, ignoreCreeps: true});
-    return true;
-  }
-  if (intent.mode === 'travel_room') {
-    creep.moveTo(targetPos, {range: intent.range, reusePath: 15, ignoreCreeps: true});
-    return true;
-  }
-  creep.moveTo(targetPos, {range: intent.range, reusePath: 10, ignoreCreeps: false});
+  const plainTarget = {x: intent.x, y: intent.y, roomName: intent.roomName};
+  if (typeof requestMoveTo === 'function') return requestMoveTo(creep, plainTarget, intent.range, trafficCtx);
+  if (typeof RoomPosition === 'undefined') return false;
+  creep.moveTo(new RoomPosition(intent.x, intent.y, intent.roomName), {range: intent.range, reusePath: 5, ignoreCreeps: true});
   return true;
 }
 
@@ -240,35 +234,90 @@ function planTrunkRoads(room, spawn, ctrl, sources, remotes) {
   return plan;
 }
 
-function placeTrunkRoadSites(room, roadPlan, existingRoads, existingSites, maxPerAction = 4, maxTotalSites = 20) {
+function placeTrunkRoadSites(room, roadPlan, existingRoads, existingSites, maxPerAction = 4, maxTotalSites = 22, blockedSet = null) {
+  const plan = Array.isArray(roadPlan) ? roadPlan : [];
   const builtSet = new Set();
-  for (let i = 0; i < existingRoads.length; i++) {
-    builtSet.add(tileKey(existingRoads[i].pos.x, existingRoads[i].pos.y));
-  }
+  for (let i = 0; i < existingRoads.length; i++) builtSet.add(tileKey(existingRoads[i].pos.x, existingRoads[i].pos.y));
   const siteSet = new Set();
-  for (let i = 0; i < existingSites.length; i++) {
-    siteSet.add(tileKey(existingSites[i].pos.x, existingSites[i].pos.y));
-  }
+  for (let i = 0; i < existingSites.length; i++) siteSet.add(tileKey(existingSites[i].pos.x, existingSites[i].pos.y));
 
   let builtOnPlan = 0;
-  for (let i = 0; i < roadPlan.length; i++) {
-    if (builtSet.has(tileKey(roadPlan[i].x, roadPlan[i].y))) builtOnPlan++;
-  }
+  for (let i = 0; i < plan.length; i++) if (builtSet.has(tileKey(plan[i].x, plan[i].y))) builtOnPlan++;
 
   let placed = 0;
   let totalSites = existingSites.length;
-  for (let i = 0; i < roadPlan.length && placed < maxPerAction && totalSites < maxTotalSites; i++) {
-    const p = roadPlan[i];
+  for (let i = 0; i < plan.length && placed < maxPerAction && totalSites < maxTotalSites; i++) {
+    const p = plan[i];
     const k = tileKey(p.x, p.y);
-    if (builtSet.has(k) || siteSet.has(k)) continue;
-    const res = room.createConstructionSite(p.x, p.y, STRUCTURE_ROAD);
-    if (res === OK) {
+    if (builtSet.has(k) || siteSet.has(k) || (blockedSet && blockedSet.has(k))) continue;
+    if (room.createConstructionSite(p.x, p.y, STRUCTURE_ROAD) === OK) {
       siteSet.add(k);
       placed++;
       totalSites++;
     }
   }
   return {placed, builtOnPlan};
+}
+
+function buildRoadBlockSet(roads, sites, allStructures) {
+  const roadT = typeof STRUCTURE_ROAD !== 'undefined' ? STRUCTURE_ROAD : 'road';
+  const set = new Set();
+  for (const r of roads || []) set.add(tileKey(r.pos.x, r.pos.y));
+  for (const s of sites || []) set.add(tileKey(s.pos.x, s.pos.y));
+  for (const s of allStructures || []) if (s.structureType !== roadT) set.add(tileKey(s.pos.x, s.pos.y));
+  return set;
+}
+
+function hasRemainingTrunkRoad(roadPlan, blockSet) {
+  if (!Array.isArray(roadPlan)) return false;
+  for (const p of roadPlan) if (!blockSet || !blockSet.has(tileKey(p.x, p.y))) return true;
+  return false;
+}
+
+function cleanStaleZeroSites(sites, mem, now, builderCount) {
+  if (!mem.siteZeroSince || typeof mem.siteZeroSince !== 'object') mem.siteZeroSince = {};
+  const alive = new Set(), removedRefs = [];
+  const list = sites || [];
+  for (const st of list) {
+    const key = st.id || ('k' + st.pos.x + '_' + st.pos.y);
+    alive.add(key);
+    if ((st.progress || 0) > 0) { delete mem.siteZeroSince[key]; continue; }
+    if (mem.siteZeroSince[key] === undefined) { mem.siteZeroSince[key] = now; continue; }
+    if (now - mem.siteZeroSince[key] >= 1200 && ((builderCount || 0) === 0 || list.length >= 24)) {
+      if (typeof st.remove === 'function') st.remove();
+      delete mem.siteZeroSince[key];
+      removedRefs.push(st);
+    }
+  }
+  for (const st of removedRefs) { const idx = list.indexOf(st); if (idx >= 0) list.splice(idx, 1); }
+  const removed = removedRefs.length;
+  for (const k of Object.keys(mem.siteZeroSince)) if (!alive.has(k)) delete mem.siteZeroSince[k];
+  return removed;
+}
+
+function pickSpawnTargetPos(role, remoteRoomName, room, spawn, sources, sites, ctrl) {
+  const sp = spawn.pos;
+  const d = (p) => Math.max(Math.abs(p.x - sp.x), Math.abs(p.y - sp.y));
+  if (role === 'harvester' || role === 'hauler') {
+    const s = (sources || [])[0];
+    return s ? {x: s.pos.x, y: s.pos.y, roomName: room.name} : sp;
+  }
+  if (role === 'upgrader') return ctrl && ctrl.pos ? ctrl.pos : sp;
+  if (role === 'builder') {
+    let best = null;
+    for (const s of (sites || [])) if (!best || d(s.pos) < d(best)) best = s.pos;
+    return best || sp;
+  }
+  if (remoteRoomName && typeof room.findExitTo === 'function') {
+    const dir = room.findExitTo(remoteRoomName);
+    if (dir >= 0) {
+      const tiles = room.find(dir) || [];
+      let best = null, bestD = Infinity;
+      for (const t of tiles) { const dd = d(t.pos || t); if (dd < bestD) { bestD = dd; best = t.pos || t; } }
+      if (best) return {x: best.x, y: best.y, roomName: room.name};
+    }
+  }
+  return sp;
 }
 
 function isHighwayRoom(roomName) {
@@ -372,7 +421,8 @@ function executeInfraAction(action, ctx) {
       }
     }
   } else if (action === 9) {
-    const res = placeTrunkRoadSites(room, mem.roadPlan, roads, sites, ctx.roadBatch, ctx.maxSites);
+    const blockSet = buildRoadBlockSet(roads, sites, allStructures);
+    const res = placeTrunkRoadSites(room, mem.roadPlan, roads, sites, ctx.roadBatch, ctx.roadMaxSites || 22, blockSet);
     if (res.placed > 0) {
       mem.roadsPlaced = (mem.roadsPlaced || 0) + res.placed;
       mem.spawnsByAction[9]++;
@@ -402,6 +452,10 @@ export {
   tileKey,
   bodyCost,
   buildBodyForRole,
+  buildRoadBlockSet,
+  cleanStaleZeroSites,
+  hasRemainingTrunkRoad,
+  pickSpawnTargetPos,
   shouldAvoidBorderBounce,
   resolveCrossRoomIntent,
   moveByCrossRoomIntent,

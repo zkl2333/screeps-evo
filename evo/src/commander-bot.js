@@ -1,13 +1,14 @@
 /**
- * v3-step2 宏观总指挥运行时：基建/扩张与母巢孵化双物理通道独立决策，纯合法集温度采样。
- * 兼容旧纯 MLP（1079）与 v3-step1（1101）权重，自动补零新增尾部策略基因。
+ * v3-step3 宏观总指挥运行时：双物理通道采样不变，接入纯物理交通解算、工地槽隔离、
+ * 矿坑 WORK 观测、定向出舱与基因自决续命/回收。兼容 1079/1101/1104 旧权重补零。
  */
 const __RCL_COST = [0, 200, 45000, 135000, 405000, 1215000, 3645000, 10935000];
 const __ROLE_LIST = [
   'harvester', 'hauler', 'upgrader', 'builder',
   'remoteHarvester', 'remoteHauler', 'reserver',
 ];
-const __V2_MAX_SITES = 20;
+const __V2_MAX_SITES = 30;
+const __V2_ROAD_MAX_SITES = 22;
 const __V2_ROAD_BATCH = 4;
 const __V2_MAX_REMOTES = 8;
 
@@ -79,6 +80,7 @@ function __initMemory(outSize) {
   if (mem.remoteEnergyDelivered === undefined) mem.remoteEnergyDelivered = 0;
   if (mem.pendingSpawnAction === undefined) mem.pendingSpawnAction = null;
   if (mem.pendingSpawnUntil === undefined) mem.pendingSpawnUntil = 0;
+  if (!mem.siteZeroSince || typeof mem.siteZeroSince !== 'object') mem.siteZeroSince = {};
   return mem;
 }
 
@@ -237,19 +239,21 @@ module.exports.loop = function () {
   }
 
   const sites = room.find(FIND_MY_CONSTRUCTION_SITES);
+  cleanStaleZeroSites(sites, mem, Game.time, roleCounts.builder);
   const extSites = [];
-  let storageSite = null;
-  let upgradeContainerSite = null;
-  let sourceContainerSitesCount = 0;
+  let storageSite = null, upgradeContainerSite = null, sourceContainerSitesCount = 0, roadSiteCount = 0;
   for (let i = 0; i < sites.length; i++) {
     const st = sites[i];
     if (st.structureType === STRUCTURE_EXTENSION) extSites.push(st);
     else if (st.structureType === STRUCTURE_STORAGE) storageSite = st;
+    else if (st.structureType === STRUCTURE_ROAD) roadSiteCount++;
     else if (st.structureType === STRUCTURE_CONTAINER) {
       if (__isNearAny(st.pos, sources, 1)) sourceContainerSitesCount++;
       else if (ctrl && st.pos.getRangeTo(ctrl) <= 3) upgradeContainerSite = st;
     }
   }
+  const tombstones = typeof FIND_TOMBSTONES !== 'undefined' ? (room.find(FIND_TOMBSTONES) || []) : [];
+  const ruins = typeof FIND_RUINS !== 'undefined' ? (room.find(FIND_RUINS) || []) : [];
 
   const allDrops = room.find(FIND_DROPPED_RESOURCES);
   const drops = [];
@@ -283,6 +287,8 @@ module.exports.loop = function () {
   const energyAvail = room.energyAvailable;
   const energyCap = room.energyCapacityAvailable;
 
+  const homeMinerStats = computeHomeMinerStats(creeps, sources, room.name, room.getTerrain ? room.getTerrain() : null);
+  const homeMinerRatio = clamp01(homeMinerStats.activeHomeMinerWork / Math.max(1, sources.length * 5));
   const inputs = [
     clamp01(rcl / 8), clamp01(progressTotal > 0 ? progress / progressTotal : 0),
     clamp01(energyCap > 0 ? energyAvail / energyCap : 0), clamp01(energyCap / 1300),
@@ -292,7 +298,7 @@ module.exports.loop = function () {
     clamp01(Game.time / 3000), clamp01(droppedTotal / 1000),
     sourceContCoverage, upgradeOrStorageReady, clamp01(homeStoredEnergy / 100000),
     roadCompletion, clamp01(mem.swampRatio || 0), clamp01(mem.remotes.length / __V2_MAX_REMOTES),
-    clamp01(remoteWorkerCount / 12), damagedRatio, clamp01(energyCap / 1800),
+    clamp01(remoteWorkerCount / 12), damagedRatio, homeMinerRatio,
   ].slice(0, __NET_SPEC.inSize);
 
   const logits = __forwardLogits(inputs);
@@ -302,8 +308,8 @@ module.exports.loop = function () {
     mem.roadPlanRemotesCount = mem.remotes.length;
     roadPlan = mem.roadPlan;
   }
-  const builtRoadSet = new Set(roads.map(r => tileKey(r.pos.x, r.pos.y)));
-  const hasRoadRemaining = Array.isArray(roadPlan) && roadPlan.some(p => !builtRoadSet.has(tileKey(p.x, p.y)));
+  const roadBlockSet = buildRoadBlockSet(roads, sites, allStructures);
+  const hasRoadRemaining = hasRemainingTrunkRoad(roadPlan, roadBlockSet);
   const hasSourceWithoutContainer = sources.some(src =>
     !sourceContainers.some(c => c.pos.getRangeTo(src) <= 1) &&
     !sites.some(st => st.structureType === STRUCTURE_CONTAINER && st.pos.getRangeTo(src) <= 1)
@@ -313,7 +319,8 @@ module.exports.loop = function () {
 
   const infraLegal = getInfraLegalActions({
     rcl, maxExt, maxExtCap: policy.maxExtCap, extCount: extensions.length, extSiteCount: extSites.length,
-    sitesCount: sites.length, maxSites: __V2_MAX_SITES, gameTime: Game.time, nextExtTry: mem.nextExtTry || 0,
+    sitesCount: sites.length, maxSites: __V2_MAX_SITES, roadMaxSites: __V2_ROAD_MAX_SITES, roadSiteCount,
+    gameTime: Game.time, nextExtTry: mem.nextExtTry || 0,
     homeContainerEnabled: policy.homeContainerEnabled, hasSourceWithoutContainer,
     trunkRoadEnabled: policy.trunkRoadEnabled, hasRoadRemaining, upgradeTargetAvailable,
     remotesCount: mem.remotes.length, maxRemotes: __V2_MAX_REMOTES, nextRemoteTry: mem.nextRemoteTry || 0, hasRemoteCandidate,
@@ -325,16 +332,18 @@ module.exports.loop = function () {
     executeInfraAction(infraAction, {
       room, spawn, ctrl, sources, allStructures, sites, extCount: extensions.length, extSiteCount: extSites.length,
       roads, sourceContainers, mem, policy, rcl, energyAvail, energyCap, upgradeContainer, upgradeContainerSite,
-      storage, storageSite, now: Game.time, cfg: __CFG, roadBatch: __V2_ROAD_BATCH, maxSites: __V2_MAX_SITES, maxRemotes: __V2_MAX_REMOTES,
+      storage, storageSite, now: Game.time, cfg: __CFG, roadBatch: __V2_ROAD_BATCH, roadMaxSites: __V2_ROAD_MAX_SITES, maxSites: __V2_MAX_SITES, maxRemotes: __V2_MAX_REMOTES,
     });
   }
 
+  let spawnedThisTick = false;
   if (!spawn.spawning) {
     const rStats = mem.remotes.length > 0 ? __remoteStats(mem, creeps, spawn) : [];
     const localWorkers = roleCounts.harvester + roleCounts.hauler + roleCounts.upgrader + roleCounts.builder;
     const spawnChannel = getSpawnChannelInfo({
       energyAvail, energyCap, localWorkers, creepsCount: creeps.length, sitesCount: sites.length,
       repairTargetsCount: repairContainers.length + repairRoads.length, remotesCount: mem.remotes.length, rStats, policy,
+      homeMinerSaturated: isHomeMinerSaturated(homeMinerStats),
     }, {buildBodyFromRecipe, selectRemoteAssignment, bodyCost: geneBodyCost});
     const chosen = selectLockedSpawnAction({
       logits, options: spawnChannel.options, mem, gameTime: Game.time,
@@ -355,25 +364,38 @@ module.exports.loop = function () {
         body = ensureBootstrapBody(body, energyAvail, {haulerCount: roleCounts.hauler, carrierCount, unfilledCount: unfilled.length});
       }
       const cost = bodyCost(body);
-      if (cost > 0 && energyAvail >= cost && spawn.spawnCreep(body, opt.role[0] + mem.seq, {memory: creepMem}) === OK) {
+      if (cost > 0 && energyAvail >= cost) {
         const name = opt.role[0] + mem.seq;
-        mem.seq++;
-        mem.spawnsByAction[chosen.action]++;
-        mem.pendingSpawnAction = null;
-        mem.pendingSpawnUntil = 0;
-        if (__CFG.record) console.log('R_EVT:' + JSON.stringify({t: Game.time, k: 'spawn', a: chosen.action, r: opt.role, b: body.length, cost, l: rcl, e: energyAvail, c: energyCap, name, rr: creepMem.rr || null}));
+        const targetPos = pickSpawnTargetPos(opt.role, typeof opt.target === 'string' ? opt.target : null, room, spawn, sources, sites, ctrl);
+        const res = spawnWithDirections(spawn, body, name, {memory: creepMem}, targetPos, room);
+        if (res === OK) {
+          spawnedThisTick = true;
+          mem.seq++;
+          mem.spawnsByAction[chosen.action]++;
+          mem.pendingSpawnAction = null;
+          mem.pendingSpawnUntil = 0;
+          if (__CFG.record) console.log('R_EVT:' + JSON.stringify({t: Game.time, k: 'spawn', a: chosen.action, r: opt.role, b: body.length, cost, l: rcl, e: energyAvail, c: energyCap, name, rr: creepMem.rr || null}));
+        }
       }
     }
   }
 
+  const homeCreepsCount = creeps.filter(c => !c.room || !c.room.name || c.room.name === room.name).length;
+  tryRenewCreep(spawn, creeps, policy, room, spawnedThisTick || spawn.spawning, homeCreepsCount);
+  for (const c of creeps) {
+    if (!c.spawning && canRecycleCreep(c, __CFG.maxTicks, Game.time, policy)) c.memory.retired = true;
+  }
+
   const workerCtx = {
     homeRoomName: room.name, homeRoom: room, spawn, mem, creeps, sources, activeSources,
-    unfilled, drops, sourceContainers, allSourceContainers: sourceContainers,
+    unfilled, drops, tombstones, ruins, sourceContainers, allSourceContainers: sourceContainers,
     depositTargets, withdrawTargets, repairContainers, repairRoads, sites, ctrl, upgradeContainer,
     homeEnergyAvailable: room.energyAvailable, homeEnergyCapacity: energyCap, policy,
+    trafficCtx: createTrafficContext(creeps), maxTicks: __CFG.maxTicks,
   };
   runWorkers(workerCtx);
-  if (typeof runRemoteWorkers === 'function' && (mem.remotes.length > 0 || roleCounts.remoteHarvester > 0)) runRemoteWorkers(workerCtx);
+  if (typeof runRemoteWorkers === 'function' && (mem.remotes.length > 0 || roleCounts.remoteHarvester > 0 || roleCounts.remoteHauler > 0 || roleCounts.reserver > 0)) runRemoteWorkers(workerCtx);
+  flushTraffic(workerCtx.trafficCtx);
 
   if (__CFG.record && (Game.time === 1 || Game.time === __CFG.maxTicks || Game.time % __CFG.sampleEvery === 0)) {
     const frame = {
@@ -414,6 +436,7 @@ module.exports.loop = function () {
         remoteContainerEnabled: policy.remoteContainerEnabled, homeContainerEnabled: policy.homeContainerEnabled,
         trunkRoadEnabled: policy.trunkRoadEnabled, upgradeDeliveryBias: Number(policy.upgradeDeliveryBias.toFixed(4)),
         actionTemp: Number(policy.actionTemp.toFixed(4)), spawnPatience: policy.spawnPatience, spawnReserveRatio: Number(policy.spawnReserveRatio.toFixed(4)),
+        renewTriggerTTL: policy.renewTriggerTTL, recycleEnabled: policy.recycleEnabled,
       },
     }));
   }
