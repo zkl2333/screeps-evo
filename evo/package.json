@@ -15,7 +15,7 @@
     "report": "node scripts/build-report.mjs",
     "baseline": "node scripts/run-baseline.mjs",
     "export-bot": "node scripts/export-bot.mjs",
-    "test": "node --test test/evo.test.mjs test/v3-step1.test.mjs test/v3-step2.test.mjs test/v3-step3.test.mjs test/multiseed-speedup.test.mjs",
+    "test": "node --test test/evo.test.mjs test/v3-step1.test.mjs test/v3-step2.test.mjs test/v3-step3.test.mjs test/multiseed-speedup.test.mjs test/cpu-pinning.test.mjs",
     "benchmarks:v3-step3": "npm run benchmarks"
   },
   "keywords": [

@@ -1,6 +1,6 @@
-import {spawn} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
 import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
-import {tmpdir} from 'node:os';
+import {availableParallelism, tmpdir} from 'node:os';
 import {basename, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {
@@ -86,6 +86,7 @@ function printUsage() {
   --elites <n>            精英直通数量（默认 ${EVO_CONFIG.elites}，支持 0 表示无精英直通，按种群规模封顶）
   --immigrants <n>        每代随机新血数量（默认 ${EVO_CONFIG.immigrants}）
   --no-world-cache        关闭 tick-0 世界快照缓存，回退纯 --world --seed 造图模式（A/B 对照用）
+  --no-pin-cores          关闭 Linux 多核并发下按槽位 taskset 单核绑定（A/B 对照用，默认仍传 --runner-threads 1）
   --out <file>            进化结果输出路径（默认 data/v3-step3-evolution.json）
   --checkpoint-out <file> 每代完整种群断点输出路径（默认 data/checkpoint-latest.json）
   --warm-start <file>     从已有权重/进化结果热启动（拓扑扩张时自动无损扩维）
@@ -98,6 +99,48 @@ function printUsage() {
 6 图预设（EXTENDED_TRAIN_SEEDS）特征:
 ${EXTENDED_TRAIN_SEEDS.map(s => `  Seed ${s.seed}: ${s.desc}`).join('\n')}
 新增互补图: ${newOnly.map(s => s.seed).join(', ')}（全程未触碰盲测 ${SEEDS.blinds.map(s => s.seed).join(', ')}）`);
+}
+
+/**
+ * Resolve the krebs spawn command and arguments. Always ensures `--runner-threads 1`
+ * is present (without duplicating an existing `--runner-threads` flag), and only wraps
+ * with `taskset -c <core>` when pinning is explicitly enabled on Linux with taskset available.
+ */
+export function resolveKrebsSpawnCommand({
+  krebsBin,
+  args = [],
+  cpuSlot = null,
+  cpuCount = 0,
+  platform = process.platform,
+  tasksetAvailable = false,
+  pinCores = true,
+} = {}) {
+  const hasRunnerThreads = args.some(
+    a => a === '--runner-threads' || (typeof a === 'string' && a.startsWith('--runner-threads=')),
+  );
+  const krebsArgs = hasRunnerThreads ? args.slice() : [...args, '--runner-threads', '1'];
+  const shouldPin = (
+    pinCores === true &&
+    platform === 'linux' &&
+    tasksetAvailable === true &&
+    Number.isInteger(cpuSlot) &&
+    cpuSlot >= 0 &&
+    Number.isInteger(cpuCount) &&
+    cpuCount > 0
+  );
+  if (shouldPin) {
+    const core = cpuSlot % cpuCount;
+    return {
+      command: 'taskset',
+      args: ['-c', String(core), krebsBin, ...krebsArgs],
+      pinnedCore: core,
+    };
+  }
+  return {
+    command: krebsBin,
+    args: krebsArgs,
+    pinnedCore: null,
+  };
 }
 
 /**
@@ -146,7 +189,16 @@ export function runOneEval(bundle, seed, maxTicks, world = DEFAULT_WORLD, runOpt
       rejectPromise(err);
       return;
     }
-    const child = spawn(KREBS_BIN, args, {
+    const {command, args: spawnArgs} = resolveKrebsSpawnCommand({
+      krebsBin: KREBS_BIN,
+      args,
+      cpuSlot: runOpts.cpuSlot,
+      cpuCount: runOpts.cpuCount,
+      platform: runOpts.platform,
+      tasksetAvailable: runOpts.tasksetAvailable,
+      pinCores: runOpts.pinCores,
+    });
+    const child = spawn(command, spawnArgs, {
       env: {...process.env, TMPDIR: dir},
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -193,12 +245,12 @@ export async function runPool(tasks, concurrency) {
   let next = 0;
   let stopped = false;
   let firstError = null;
-  async function worker() {
+  async function worker(slot) {
     while (!stopped) {
       const idx = next++;
       if (idx >= tasks.length) return;
       try {
-        results[idx] = await tasks[idx]();
+        results[idx] = await tasks[idx](slot);
       } catch (err) {
         if (!stopped) { stopped = true; firstError = err; }
         return;
@@ -206,7 +258,7 @@ export async function runPool(tasks, concurrency) {
     }
   }
   const pool = [];
-  for (let i = 0; i < Math.min(concurrency, tasks.length); i++) pool.push(worker());
+  for (let i = 0; i < Math.min(concurrency, tasks.length); i++) pool.push(worker(i));
   await Promise.allSettled(pool);
   if (stopped) throw firstError;
   return results;
@@ -448,12 +500,24 @@ async function main() {
     stage1Keep: effectiveKeep,
   };
 
+  const pinCores = !args['no-pin-cores'];
+  const cpuCount = availableParallelism();
+  let tasksetAvailable = false;
+  if (process.platform === 'linux' && pinCores && workers > 1) {
+    const probe = spawnSync('taskset', ['--version'], {stdio: 'ignore'});
+    tasksetAvailable = probe.status === 0;
+  }
+  const pinOpts = {cpuCount, pinCores, tasksetAvailable};
+
   console.log(
     `启动进化训练: 第 ${startGen}..${generations} 代 × ${population} 个体 × ${trainSeeds.length} 训练图 ` +
     `| 世界 ${world} | 并发 ${workers} workers | 单局 ${maxTicks} tick | 拓扑 ${topology.inSize}->${topology.hiddenSize}->${topology.outSize}` +
     (useTwoStage ? ` | 两段式淘汰: ${stage1Ticks}t -> Top ${effectiveKeep} 跑满 ${maxTicks}t` : ' | 全量直跑')
   );
   console.log(`训练种子: [${trainSeeds.join(', ')}] | 盲测种子: ${blindSeed} | krebs: ${KREBS_BIN}`);
+  if (pinCores && process.platform === 'linux' && tasksetAvailable && workers > 1 && cpuCount > 0) {
+    console.log(`CPU 单核绑定已启用: Linux taskset 按 worker 槽位绑定单核（--runner-threads 1，可用核数 ${cpuCount}），避免多进程线程池抢锁`);
+  }
 
   const sessionTmp = mkdtempSync(resolve(SCRATCH_ROOT, 'evo-session-'));
   const guard = guardTempDirCleanup(sessionTmp);
@@ -496,7 +560,7 @@ async function main() {
         const s1BotFiles = writeStageBotFiles(s1Bundles, resolve(sessionTmp, 'bots', `g${gen}-s1`));
         const s1Tasks = [];
         for (let i = 0; i < newcomers.length; i++) {
-          for (const seed of trainSeeds) s1Tasks.push(() => runOneEval(s1Bundles[i], seed, stage1Ticks, world, {worldCache, botFile: s1BotFiles[i], scratchDir: sessionTmp}));
+          for (const seed of trainSeeds) s1Tasks.push(slot => runOneEval(s1Bundles[i], seed, stage1Ticks, world, {worldCache, botFile: s1BotFiles[i], scratchDir: sessionTmp, ...pinOpts, cpuSlot: slot}));
         }
         const s1Evals = await runPool(s1Tasks, workers);
         totalRuns += s1Evals.length;
@@ -514,7 +578,7 @@ async function main() {
         const s2BotFiles = writeStageBotFiles(s2Bundles, resolve(sessionTmp, 'bots', `g${gen}-s2`));
         const s2Tasks = [];
         for (let p = 0; p < promoted.length; p++) {
-          for (const seed of trainSeeds) s2Tasks.push(() => runOneEval(s2Bundles[p], seed, maxTicks, world, {worldCache, botFile: s2BotFiles[p], scratchDir: sessionTmp}));
+          for (const seed of trainSeeds) s2Tasks.push(slot => runOneEval(s2Bundles[p], seed, maxTicks, world, {worldCache, botFile: s2BotFiles[p], scratchDir: sessionTmp, ...pinOpts, cpuSlot: slot}));
         }
         const s2Evals = await runPool(s2Tasks, workers);
         totalRuns += s2Evals.length;
@@ -533,7 +597,7 @@ async function main() {
         const botFiles = writeStageBotFiles(bundles, resolve(sessionTmp, 'bots', `g${gen}-all`));
         const tasks = [];
         for (let i = 0; i < newcomers.length; i++) {
-          for (const seed of trainSeeds) tasks.push(() => runOneEval(bundles[i], seed, maxTicks, world, {worldCache, botFile: botFiles[i], scratchDir: sessionTmp}));
+          for (const seed of trainSeeds) tasks.push(slot => runOneEval(bundles[i], seed, maxTicks, world, {worldCache, botFile: botFiles[i], scratchDir: sessionTmp, ...pinOpts, cpuSlot: slot}));
         }
         const evals = await runPool(tasks, workers);
         totalRuns += evals.length;
@@ -670,9 +734,9 @@ async function main() {
     const bestBundle = buildBotBundle(globalBest.weights, {maxTicks, record: false}, topology);
     const bestLongBundle = buildBotBundle(globalBest.weights, {maxTicks: 15000, record: false}, topology);
     const bestBotFile = writeStageBotFiles([bestBundle, bestLongBundle], resolve(sessionTmp, 'bots', 'final'));
-    const blindRun = await runOneEval(bestBundle, blindSeed, maxTicks, world, {botFile: bestBotFile[0], scratchDir: sessionTmp});
-    const blindExtraRun = await runOneEval(bestBundle, extraBlindSeed, maxTicks, world, {botFile: bestBotFile[0], scratchDir: sessionTmp});
-    const blindRun15k = maxTicks === 15000 ? blindRun : await runOneEval(bestLongBundle, blindSeed, 15000, world, {botFile: bestBotFile[1], scratchDir: sessionTmp});
+    const blindRun = await runOneEval(bestBundle, blindSeed, maxTicks, world, {botFile: bestBotFile[0], scratchDir: sessionTmp, ...pinOpts, cpuSlot: null});
+    const blindExtraRun = await runOneEval(bestBundle, extraBlindSeed, maxTicks, world, {botFile: bestBotFile[0], scratchDir: sessionTmp, ...pinOpts, cpuSlot: null});
+    const blindRun15k = maxTicks === 15000 ? blindRun : await runOneEval(bestLongBundle, blindSeed, 15000, world, {botFile: bestBotFile[1], scratchDir: sessionTmp, ...pinOpts, cpuSlot: null});
     const finalRuns = [blindRun, blindExtraRun, blindRun15k];
     totalRuns += maxTicks === 15000 ? 2 : 3;
     totalErrors += finalRuns.reduce((s, r) => s + (r.errors || 0), 0);
