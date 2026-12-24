@@ -1,13 +1,22 @@
 /**
- * evo-v4 roleless runtime loop:
- * spawn brain -> infra brain & heat map -> foot scorer (0-MOVE first, then mobile/tugs)
- * -> 3 concurrent hand slots -> flushTraffic -> EVO_END telemetry.
+ * evo-v4 roleless multi-room runtime loop:
+ * world intel -> 22-dim spawn/infra brain -> per-room heat map & focused infra
+ * -> 19-dim foot scorer (0-MOVE first, then mobile/tugs) -> 4 concurrent hand slots
+ * -> flushTraffic -> EVO_END telemetry with built structures & remote mining metrics.
  */
 import {composeContinuousBody, formatBodyRecipe, forwardSpawnAndInfra, v4Clamp01} from './genome-v4.js';
-import {createTrafficContext, flushTraffic, pv4Cheb, pv4OkCode, pv4WallMask, requestMoveTo} from './physics-v4.js';
+import {createTrafficContext, flushTraffic, pv4OkCode, pv4WallMask, requestMoveTo} from './physics-v4.js';
 import {executeTugStep, spawnWithDirections} from './tug-v4.js';
-import {runInfraStep, recordHeatMap} from './infra-v4.js';
-import {runCreepHandSlots, v4BuildFootCandidates, v4CreepStats, v4EnergyOf, v4IsNearAny, v4ScoreAndPickFoot} from './hands-v4.js';
+import {recordHeatMapByRoom, runInfraStep} from './infra-v4.js';
+import {
+  runCreepHandSlots,
+  v4BuildFootCandidates,
+  v4CreepStats,
+  v4EnergyOf,
+  v4IsNearAny,
+  v4ScoreAndPickFoot,
+} from './hands-v4.js';
+import {sameRoomCheb, updateWorldIntel, worldOpenAdjCount} from './world-v4.js';
 
 const V4_RCL_COST = [0, 200, 45000, 135000, 405000, 1215000, 3645000, 10935000];
 
@@ -24,11 +33,15 @@ function v4InitMemory(roomName) {
       rcl2Tick: null, rcl3Tick: null, rcl4Tick: null, rcl5Tick: null,
       swampRatio: null, uniqueBodies: {}, zeroMoveSpawned: 0, pullActions: 0,
       concurrentHandFootTicks: 0, dualHandTicks: 0,
-      harvestedEnergy: 0, deliveredSpawnEnergy: 0,
+      harvestedEnergy: 0, remoteHarvestedEnergy: 0, deliveredSpawnEnergy: 0,
+      reserveActions: 0,
       extPlaced: 0, contPlaced: 0, storagePlaced: 0, roadsPlaced: 0,
-      heat: {},
+      heat: {}, intel: {}, siteProg: {},
     };
   }
+  if (!Memory.v4.intel || typeof Memory.v4.intel !== 'object') Memory.v4.intel = {};
+  if (!Memory.v4.heat || typeof Memory.v4.heat !== 'object') Memory.v4.heat = {};
+  if (!Memory.v4.siteProg || typeof Memory.v4.siteProg !== 'object') Memory.v4.siteProg = {};
   return Memory.v4;
 }
 
@@ -37,8 +50,7 @@ function v4ComputeSwampRatio(room) {
   if (!terrain) return 0;
   const wallM = pv4WallMask();
   const swampM = typeof TERRAIN_MASK_SWAMP !== 'undefined' ? TERRAIN_MASK_SWAMP : 2;
-  let walkable = 0;
-  let swamp = 0;
+  let walkable = 0, swamp = 0;
   for (let y = 1; y <= 48; y++) {
     for (let x = 1; x <= 48; x++) {
       const t = terrain.get(x, y);
@@ -50,24 +62,11 @@ function v4ComputeSwampRatio(room) {
   return walkable > 0 ? swamp / walkable : 0;
 }
 
-function v4OpenAdjCount(pos, terrain) {
-  const wallM = pv4WallMask();
-  let n = 0;
-  for (let dy = -1; dy <= 1; dy++) {
-    for (let dx = -1; dx <= 1; dx++) {
-      if (dx === 0 && dy === 0) continue;
-      const nx = pos.x + dx;
-      const ny = pos.y + dy;
-      if (nx < 1 || ny < 1 || nx > 48 || ny > 48) continue;
-      if (terrain && terrain.get(nx, ny) === wallM) continue;
-      n++;
-    }
-  }
-  return Math.max(1, n);
-}
-
 function v4BuildSpawnInputs(ctx) {
-  const {room, spawn, ctrl, sources, creeps, sites, structs, drops, mem} = ctx;
+  const {
+    room, spawn, ctrl, homeSources, remoteSources, allDrops,
+    homeStructs, allStructs, allSites, creeps, mem, worldInfo,
+  } = ctx;
   const rcl = ctrl.level || 1;
   const progRatio = ctrl.progressTotal > 0 ? ctrl.progress / ctrl.progressTotal : 0;
   const eAvail = room.energyAvailable || 0;
@@ -76,47 +75,89 @@ function v4BuildSpawnInputs(ctx) {
   const storT = typeof STRUCTURE_STORAGE !== 'undefined' ? STRUCTURE_STORAGE : 'storage';
   const roadT = typeof STRUCTURE_ROAD !== 'undefined' ? STRUCTURE_ROAD : 'road';
 
-  let totalWork = 0, totalCarry = 0, totalMove = 0, immobileCount = 0, spawnNearImmobile = 0, srcSatWork = 0;
+  let totalWork = 0, totalCarry = 0, totalMove = 0, activeClaimParts = 0;
+  let immobileCount = 0, spawnNearImmobile = 0, homeSrcSatWork = 0, remoteSrcSatWork = 0;
   for (const c of creeps) {
     const st = v4CreepStats(c);
     totalWork += st.work;
     totalCarry += st.carryParts;
     totalMove += st.move;
+    activeClaimParts += st.claim;
     if (st.isImmobile) {
       immobileCount++;
-      if (!c.spawning && spawn && pv4Cheb(c.pos, spawn.pos) <= 2 && c.memory && !c.memory.atGoal) spawnNearImmobile++;
+      if (!c.spawning && spawn && sameRoomCheb(c.pos, spawn.pos) <= 2 && c.memory && !c.memory.atGoal) {
+        spawnNearImmobile++;
+      }
     }
-    if (!c.spawning && st.work > 0 && v4IsNearAny(c.pos, sources, 1)) srcSatWork += st.work;
+    if (!c.spawning && st.work > 0) {
+      if (v4IsNearAny(c.pos, homeSources, 1)) homeSrcSatWork += st.work;
+      else if (v4IsNearAny(c.pos, remoteSources, 1)) remoteSrcSatWork += st.work;
+    }
   }
 
-  let groundAndContEnergy = 0, bufferEnergy = 0, maintainTotal = 0, damagedCount = 0;
-  for (const d of drops) groundAndContEnergy += d.amount || 0;
-  for (const s of structs) {
+  let allGroundAndSrcContEnergy = 0, maintainTotal = 0, damagedCount = 0;
+  for (const d of allDrops) allGroundAndSrcContEnergy += d.amount || 0;
+  const allSafeSources = homeSources.concat(remoteSources);
+  for (const s of allStructs) {
     if (s.structureType === contT) {
-      if (v4IsNearAny(s.pos, sources, 1)) groundAndContEnergy += v4EnergyOf(s);
-      if (pv4Cheb(s.pos, ctrl.pos) <= 3) bufferEnergy += v4EnergyOf(s);
+      if (v4IsNearAny(s.pos, allSafeSources, 1)) allGroundAndSrcContEnergy += v4EnergyOf(s);
       maintainTotal++;
       if (s.hitsMax > 0 && s.hits < s.hitsMax * 0.6) damagedCount++;
-    } else if (s.structureType === storT) {
-      bufferEnergy += v4EnergyOf(s);
     } else if (s.structureType === roadT) {
       maintainTotal++;
       if (s.hitsMax > 0 && s.hits < s.hitsMax * 0.6) damagedCount++;
     }
   }
 
+  let homeBufferEnergy = 0;
+  for (const s of homeStructs) {
+    if (s.structureType === storT) homeBufferEnergy += v4EnergyOf(s);
+    else if (s.structureType === contT && sameRoomCheb(s.pos, ctrl.pos) <= 3) homeBufferEnergy += v4EnergyOf(s);
+  }
+
   let constructionRemaining = 0;
-  for (const si of sites) constructionRemaining += Math.max(0, (si.progressTotal || 0) - (si.progress || 0));
-  const maxTicks = (__CFG && __CFG.maxTicks) || 4000;
+  for (const si of allSites) constructionRemaining += Math.max(0, (si.progressTotal || 0) - (si.progress || 0));
+
+  const remoteSafeSources = worldInfo.remoteSafeSources || 0;
+  const totalKnownSafeSources = homeSources.length + remoteSafeSources;
+  const reservableCount = worldInfo.reservableRemoteCount || 0;
   return [
-    v4Clamp01(rcl / 8), v4Clamp01(progRatio), v4Clamp01(eAvail / eCap), v4Clamp01(eCap / 1800),
-    v4Clamp01(Game.time / maxTicks), v4Clamp01(mem.swampRatio || 0), v4Clamp01(creeps.length / 20),
-    v4Clamp01(totalWork / Math.max(1, sources.length * 8)), v4Clamp01(totalCarry / 40), v4Clamp01(totalMove / 40),
-    v4Clamp01(immobileCount / 10), v4Clamp01(spawnNearImmobile / 4),
-    v4Clamp01(srcSatWork / Math.max(1, sources.length * 5)), v4Clamp01(groundAndContEnergy / 2000),
-    v4Clamp01((eCap - eAvail) / eCap), v4Clamp01(constructionRemaining / 5000),
-    v4Clamp01(bufferEnergy / 10000), v4Clamp01(maintainTotal > 0 ? damagedCount / maintainTotal : 0),
+    v4Clamp01(rcl / 8),
+    v4Clamp01(progRatio),
+    v4Clamp01(eAvail / eCap),
+    v4Clamp01(eCap / 1800),
+    v4Clamp01(mem.swampRatio || 0),
+    v4Clamp01(creeps.length / 30),
+    v4Clamp01(totalWork / Math.max(1, totalKnownSafeSources * 6)),
+    v4Clamp01(totalCarry / 50),
+    v4Clamp01(totalMove / 50),
+    v4Clamp01(immobileCount / 10),
+    v4Clamp01(spawnNearImmobile / 4),
+    v4Clamp01(homeSrcSatWork / Math.max(1, homeSources.length * 5)),
+    v4Clamp01(allGroundAndSrcContEnergy / 3000),
+    v4Clamp01((eCap - eAvail) / eCap),
+    v4Clamp01(constructionRemaining / 6000),
+    v4Clamp01(homeBufferEnergy / 20000),
+    v4Clamp01(maintainTotal > 0 ? damagedCount / maintainTotal : 0),
+    v4Clamp01(worldInfo.unseenExitRatio || 0),
+    v4Clamp01(remoteSafeSources / 8),
+    v4Clamp01(remoteSrcSatWork / Math.max(1, remoteSafeSources * 5)),
+    v4Clamp01(worldInfo.remoteUnreservedRatio || 0),
+    v4Clamp01(activeClaimParts / Math.max(1, reservableCount * 2)),
   ];
+}
+
+function v4CollectRoomObjects(r) {
+  const find = (c) => (typeof c !== 'undefined' && typeof r.find === 'function' ? (r.find(c) || []) : []);
+  return {
+    room: r,
+    sources: find(typeof FIND_SOURCES !== 'undefined' ? FIND_SOURCES : undefined),
+    structs: find(typeof FIND_STRUCTURES !== 'undefined' ? FIND_STRUCTURES : undefined),
+    sites: find(typeof FIND_CONSTRUCTION_SITES !== 'undefined' ? FIND_CONSTRUCTION_SITES : undefined),
+    drops: find(typeof FIND_DROPPED_RESOURCES !== 'undefined' ? FIND_DROPPED_RESOURCES : undefined),
+    tombs: find(typeof FIND_TOMBSTONES !== 'undefined' ? FIND_TOMBSTONES : undefined),
+    ruins: find(typeof FIND_RUINS !== 'undefined' ? FIND_RUINS : undefined),
+  };
 }
 
 function runTickV4(genome, cfg) {
@@ -136,34 +177,63 @@ function runTickV4(genome, cfg) {
   if (rcl >= 5 && mem.rcl5Tick === null) mem.rcl5Tick = Game.time;
   if (mem.swampRatio === null) mem.swampRatio = v4ComputeSwampRatio(room);
 
-  const sources = room.find(FIND_SOURCES) || [];
-  const structs = room.find(FIND_STRUCTURES) || [];
-  const sites = room.find(FIND_CONSTRUCTION_SITES) || [];
-  const drops = typeof FIND_DROPPED_RESOURCES !== 'undefined' ? (room.find(FIND_DROPPED_RESOURCES) || []) : [];
-  const tombs = typeof FIND_TOMBSTONES !== 'undefined' ? (room.find(FIND_TOMBSTONES) || []) : [];
-  const ruins = typeof FIND_RUINS !== 'undefined' ? (room.find(FIND_RUINS) || []) : [];
-  const creeps = Object.keys(Game.creeps || {}).map(k => Game.creeps[k]).filter(Boolean);
-  const livingCreeps = creeps.filter(c => !c.spawning && c.room && c.room.name === room.name);
+  const worldInfo = updateWorldIntel(mem, room);
+  const homeObj = v4CollectRoomObjects(room);
+  const remoteObjs = worldInfo.visibleSafeRooms.map(v4CollectRoomObjects);
+  const visibleRoomSet = new Set([room.name, ...remoteObjs.map(o => o.room.name)]);
 
-  const spawnInputs = v4BuildSpawnInputs({room, spawn, ctrl, sources, creeps, sites, structs, drops, mem});
+  const sources = homeObj.sources.slice();
+  const remoteSources = [];
+  const structs = homeObj.structs.slice();
+  const sites = homeObj.sites.slice();
+  const drops = homeObj.drops.slice();
+  const tombs = homeObj.tombs.slice();
+  const ruins = homeObj.ruins.slice();
+  for (const ro of remoteObjs) {
+    sources.push(...ro.sources);
+    remoteSources.push(...ro.sources);
+    structs.push(...ro.structs);
+    sites.push(...ro.sites);
+    drops.push(...ro.drops);
+    tombs.push(...ro.tombs);
+    ruins.push(...ro.ruins);
+  }
+
+  const creeps = Object.keys(Game.creeps || {}).map(k => Game.creeps[k]).filter(Boolean);
+  const livingCreeps = creeps.filter(c => !c.spawning && c.pos);
+
+  const spawnInputs = v4BuildSpawnInputs({
+    room, spawn, ctrl, homeSources: homeObj.sources, remoteSources,
+    allDrops: drops, homeStructs: homeObj.structs, allStructs: structs,
+    allSites: sites, creeps, mem, worldInfo,
+  });
   const {spawnOut, infraOut} = forwardSpawnAndInfra(genome, spawnInputs);
   mem._lastInfraOut = infraOut;
 
   let hasSelfMobileHelper = false;
+  let spawnNearImmobile = 0;
   for (const c of creeps) {
     const st = v4CreepStats(c);
-    if (st.move >= 1 && (st.work >= 1 || st.carryParts >= 1)) { hasSelfMobileHelper = true; break; }
+    if (st.move >= 1 && (st.work >= 1 || st.carryParts >= 1)) hasSelfMobileHelper = true;
+    if (st.isImmobile && !c.spawning && spawn && sameRoomCheb(c.pos, spawn.pos) <= 2 && c.memory && !c.memory.atGoal) {
+      spawnNearImmobile++;
+    }
   }
 
   if (!spawn.spawning) {
     const decision = composeContinuousBody(
       spawnOut, room.energyAvailable || 0, room.energyCapacityAvailable || 300,
-      hasSelfMobileHelper, {waitTicks: mem.spawnWaitTicks || 0, patienceTicks: genome.scalars.patienceTicks},
+      hasSelfMobileHelper, {
+        waitTicks: mem.spawnWaitTicks || 0,
+        patienceTicks: genome.scalars.patienceTicks,
+        canSpawnClaim: worldInfo.reservableRemoteCount > 0,
+        spawnNearImmobile,
+      },
     );
     if (decision.action === 'wait') {
       mem.spawnWaitTicks = (mem.spawnWaitTicks || 0) + 1;
     } else if (decision.action === 'spawn' && decision.body.length > 0) {
-      const targetPos = sources.length ? sources[0].pos : ctrl.pos;
+      const targetPos = homeObj.sources.length ? homeObj.sources[0].pos : ctrl.pos;
       const res = spawnWithDirections(spawn, decision.body, 'c' + (mem.seq + 1), {memory: {}}, targetPos, room);
       if (res === pv4OkCode()) {
         mem.seq++;
@@ -177,18 +247,59 @@ function runTickV4(genome, cfg) {
     }
   }
 
-  const heatExcludedSet = new Set([spawn.pos.x + ',' + spawn.pos.y, ctrl.pos.x + ',' + ctrl.pos.y]);
-  for (const s of sources) heatExcludedSet.add(s.pos.x + ',' + s.pos.y);
-  recordHeatMap(mem.heat, livingCreeps, heatExcludedSet, genome.scalars.fatigueRoadWeight);
-  if (Game.time % 5 === 0) runInfraStep(room, spawn, sources, ctrl, structs, sites, genome, mem, heatExcludedSet);
+  const heatExcludedByRoom = {};
+  const homeExcl = new Set([spawn.pos.x + ',' + spawn.pos.y, ctrl.pos.x + ',' + ctrl.pos.y]);
+  for (const s of homeObj.sources) homeExcl.add(s.pos.x + ',' + s.pos.y);
+  heatExcludedByRoom[room.name] = homeExcl;
+  const remoteInfos = [];
+  for (const ro of remoteObjs) {
+    const excl = new Set();
+    for (const s of ro.sources) excl.add(s.pos.x + ',' + s.pos.y);
+    if (ro.room.controller) excl.add(ro.room.controller.pos.x + ',' + ro.room.controller.pos.y);
+    heatExcludedByRoom[ro.room.name] = excl;
+    const hasOwnCreep = livingCreeps.some(c => c.pos.roomName === ro.room.name);
+    remoteInfos.push({room: ro.room, sources: ro.sources, structs: ro.structs, sites: ro.sites, hasOwnCreep});
+  }
+  recordHeatMapByRoom(mem.heat, livingCreeps, heatExcludedByRoom, genome.scalars.fatigueRoadWeight);
+  if (Game.time % 5 === 0) {
+    runInfraStep(room, spawn, homeObj.sources, ctrl, homeObj.structs, homeObj.sites, genome, mem, heatExcludedByRoom, remoteInfos);
+  }
 
   const tc = createTrafficContext(livingCreeps, room.name);
-  const terrain = room.getTerrain ? room.getTerrain() : null;
   const srcOpenAdj = new Map();
-  for (const s of sources) srcOpenAdj.set(s.id, v4OpenAdjCount(s.pos, terrain));
+  const srcRoomById = new Map();
+  const homeTerrain = room.getTerrain ? room.getTerrain() : null;
+  for (const s of homeObj.sources) {
+    srcOpenAdj.set(s.id, worldOpenAdjCount(s.pos, homeTerrain));
+    srcRoomById.set(s.id, room.name);
+  }
+  for (const ro of remoteObjs) {
+    const rt = ro.room.getTerrain ? ro.room.getTerrain() : null;
+    for (const s of ro.sources) {
+      srcOpenAdj.set(s.id, worldOpenAdjCount(s.pos, rt));
+      srcRoomById.set(s.id, ro.room.name);
+    }
+  }
+
+  const contOccupants = new Map();
+  const activeRemoteRooms = new Set();
+  for (const c of livingCreeps) {
+    const rn = (c.pos && c.pos.roomName) || (c.room && c.room.name) || '';
+    contOccupants.set(`${rn}:${c.pos.x},${c.pos.y}`, c.id || c.name);
+    if (rn && rn !== room.name) activeRemoteRooms.add(rn);
+    if (c.memory && c.memory.lt && srcRoomById.has(c.memory.lt)) {
+      const sr = srcRoomById.get(c.memory.lt);
+      if (sr !== room.name) activeRemoteRooms.add(sr);
+    }
+  }
+
   const claimedCounts = new Map();
   const claimedEnergy = new Map();
-  const ctx = {room, spawn, ctrl, sources, structs, sites, drops, tombs, ruins, livingCreeps, mem, srcOpenAdj};
+  const ctx = {
+    room, spawn, ctrl, sources, structs, sites, drops, tombs, ruins,
+    livingCreeps, mem, srcOpenAdj, contOccupants, intel: mem.intel,
+    visibleRoomSet, activeRemoteRooms,
+  };
   const immobileList = [];
   const mobileList = [];
   const statsMap = new Map();
@@ -199,7 +310,7 @@ function runTickV4(genome, cfg) {
   }
   const contT = typeof STRUCTURE_CONTAINER !== 'undefined' ? STRUCTURE_CONTAINER : 'container';
   const storT = typeof STRUCTURE_STORAGE !== 'undefined' ? STRUCTURE_STORAGE : 'storage';
-  const hasNearContEnergy = (c) => structs.some(s => (s.structureType === contT || s.structureType === storT) && pv4Cheb(c.pos, s.pos) <= 1 && v4EnergyOf(s) >= 20);
+  const hasNearContEnergy = (c) => structs.some(s => (s.structureType === contT || s.structureType === storT) && sameRoomCheb(c.pos, s.pos) <= 1 && v4EnergyOf(s) >= 20);
   const claimPick = (pick, st) => {
     if (!pick) return;
     claimedCounts.set(pick.id, (claimedCounts.get(pick.id) || 0) + 1);
@@ -210,24 +321,24 @@ function runTickV4(genome, cfg) {
   const tugTargets = [];
   for (const c of immobileList) {
     const st = statsMap.get(c);
-    const pick = v4ScoreAndPickFoot(c, st, v4BuildFootCandidates(ctx, claimedCounts, claimedEnergy), genome, genome.scalars.claimScale, true);
+    const pick = v4ScoreAndPickFoot(c, st, v4BuildFootCandidates(ctx, claimedCounts, claimedEnergy), genome, genome.scalars.claimScale, true, contOccupants);
     if (c.memory) c.memory.lt = pick ? pick.id : null;
     if (!pick) continue;
     claimPick(pick, st);
-    const atGoal = pv4Cheb(c.pos, pick.pos) <= pick.range;
+    const atGoal = sameRoomCheb(c.pos, pick.pos) <= pick.range;
     if (c.memory) c.memory.atGoal = atGoal;
     if (!atGoal) {
       tugTargets.push({
         id: 'tug:' + (c.id || c.name), type: 5, pos: c.pos, range: 1, passenger: c,
         desiredGoal: {pos: pick.pos, range: pick.range}, valueNorm: v4Clamp01(st.work / 5),
-        claimedLoad: 0, urgency: pv4Cheb(c.pos, spawn.pos) <= 2 ? 1 : 0.3, claimed: false,
+        claimedLoad: 0, urgency: sameRoomCheb(c.pos, spawn.pos) <= 2 ? 1 : 0.3, claimed: false,
       });
     }
   }
   for (const c of mobileList) {
     const st = statsMap.get(c);
     const cands = v4BuildFootCandidates(ctx, claimedCounts, claimedEnergy).concat(tugTargets);
-    const pick = v4ScoreAndPickFoot(c, st, cands, genome, genome.scalars.claimScale, hasNearContEnergy(c));
+    const pick = v4ScoreAndPickFoot(c, st, cands, genome, genome.scalars.claimScale, hasNearContEnergy(c), contOccupants);
     if (c.memory) c.memory.lt = pick ? pick.id : null;
     if (!pick) continue;
     if (pick.type === 5) { pick.claimed = true; executeTugStep(c, pick.passenger, pick.desiredGoal, tc); }
@@ -242,15 +353,20 @@ function runTickV4(genome, cfg) {
   const movedNames = new Set();
   for (const m of movedList) { movedNames.add(m.name); if (m.pull) mem.pullActions++; }
   for (const c of livingCreeps) {
-    const name = c.name || c.id;
-    const hr = handResults.get(name);
+    const hr = handResults.get(c.name || c.id);
     if (!hr) continue;
     if (hr.handCount >= 2) mem.dualHandTicks++;
-    if ((movedNames.has(name) && hr.handCount >= 1) || hr.handCount >= 2) mem.concurrentHandFootTicks++;
+    if ((movedNames.has(c.name || c.id) && hr.handCount >= 1) || hr.handCount >= 2) mem.concurrentHandFootTicks++;
   }
 
-  const maxTicks = (cfg && cfg.maxTicks) || 4000;
+  const maxTicks = (cfg && cfg.maxTicks) || 12000;
   if (Game.time === maxTicks) {
+    const extT = typeof STRUCTURE_EXTENSION !== 'undefined' ? STRUCTURE_EXTENSION : 'extension';
+    const roadT = typeof STRUCTURE_ROAD !== 'undefined' ? STRUCTURE_ROAD : 'road';
+    const extBuilt = homeObj.structs.filter(s => s.structureType === extT).length;
+    const storageBuilt = homeObj.structs.filter(s => s.structureType === storT).length;
+    const contBuilt = structs.filter(s => s.structureType === contT).length;
+    const roadsBuilt = structs.filter(s => s.structureType === roadT).length;
     const cum = v4CumProgress(rcl, progress);
     const bonus = (tick, mult) => (tick !== null && tick >= 1 && tick <= maxTicks ? (maxTicks - tick) * mult : 0);
     const rcl2Bonus = bonus(mem.rcl2Tick, 0.05);
@@ -267,11 +383,15 @@ function runTickV4(genome, cfg) {
       creeps: creeps.length, totalSpawned: mem.seq, uniqueBodies: mem.uniqueBodies,
       zeroMoveSpawned: mem.zeroMoveSpawned, pullActions: mem.pullActions,
       concurrentHandFootTicks: mem.concurrentHandFootTicks, dualHandTicks: mem.dualHandTicks,
-      harvestedEnergy: mem.harvestedEnergy, deliveredSpawnEnergy: mem.deliveredSpawnEnergy,
+      harvestedEnergy: mem.harvestedEnergy, remoteHarvestedEnergy: mem.remoteHarvestedEnergy || 0,
+      deliveredSpawnEnergy: mem.deliveredSpawnEnergy,
       extPlaced: mem.extPlaced, contPlaced: mem.contPlaced, storagePlaced: mem.storagePlaced, roadsPlaced: mem.roadsPlaced,
+      extBuilt, contBuilt, storageBuilt, roadsBuilt, energyCap: room.energyCapacityAvailable || 0,
+      remotesSeen: worldInfo.remotesSeen, remotesReserved: worldInfo.remotesReserved,
+      reserveActions: mem.reserveActions || 0,
       sites: sites.length, swampRatio: Number((mem.swampRatio || 0).toFixed(4)),
     }));
   }
 }
 
-export {runTickV4, v4ComputeSwampRatio, v4CumProgress};
+export {runTickV4, v4BuildSpawnInputs, v4ComputeSwampRatio, v4CumProgress};

@@ -3,6 +3,8 @@
  * Zero role concepts, zero cross-game dirty module state (caches keyed by tick & roomName).
  */
 
+import {inwardBounceStep, isBoundaryTile, sameRoomCheb, worldCheb} from './world-v4.js';
+
 const PV4_DIRS = [[0, -1, 1], [1, -1, 2], [1, 0, 3], [1, 1, 4], [0, 1, 5], [-1, 1, 6], [-1, 0, 7], [-1, -1, 8]];
 const PV4_CM_CACHE = new Map();
 const PV4_STRUCT_CACHE = new Map();
@@ -15,7 +17,7 @@ function pv4EnergyType() { return typeof RESOURCE_ENERGY !== 'undefined' ? RESOU
 function pv4OkCode() { return typeof OK !== 'undefined' ? OK : 0; }
 function pv4WallMask() { return typeof TERRAIN_MASK_WALL !== 'undefined' ? TERRAIN_MASK_WALL : 1; }
 function pv4SwampMask() { return typeof TERRAIN_MASK_SWAMP !== 'undefined' ? TERRAIN_MASK_SWAMP : 2; }
-function pv4Cheb(a, b) { return Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y)); }
+function pv4Cheb(a, b) { return sameRoomCheb(a, b); }
 function pv4RoomOf(p, fb) { return (p && p.roomName) || fb || 'E1S1'; }
 function pv4CreepRoom(c) { return pv4RoomOf(c && c.pos, c && c.room && c.room.name); }
 function pv4RKey(rn, x, y) { return rn + ':' + x + ',' + y; }
@@ -111,7 +113,7 @@ function lockPullPair(tug, passenger, tc) {
 
 function registerPullPair(tug, passenger, nextPos, tc) {
   if (!tug || !passenger || !nextPos || tug.spawning || passenger.spawning || (tug.fatigue || 0) > 0) return false;
-  if (!tug.pos || !passenger.pos || pv4Cheb(tug.pos, passenger.pos) !== 1) return false;
+  if (!tug.pos || !passenger.pos || sameRoomCheb(tug.pos, passenger.pos) !== 1) return false;
   lockPullPair(tug, passenger, tc);
   tc.pulls.set(pv4KeyCreep(tug), {tug, passenger, nextPos});
   return true;
@@ -167,7 +169,11 @@ function pv4GetCostMatrix(roomName, tierKey, blockCreeps, excludeKey) {
   const st = Number(parts[2]) || 1;
   const cm = new PathFinder.CostMatrix();
   const room = pv4GetRoom(roomName);
-  const terrain = room && room.getTerrain ? room.getTerrain() : null;
+  const terrain = room && room.getTerrain
+    ? room.getTerrain()
+    : (typeof Game !== 'undefined' && Game && Game.map && typeof Game.map.getRoomTerrain === 'function'
+      ? Game.map.getRoomTerrain(roomName)
+      : null);
   for (let y = 0; y < 50; y++) {
     for (let x = 0; x < 50; x++) {
       const t = terrain ? terrain.get(x, y) : 0;
@@ -248,8 +254,8 @@ function pv4NextStep(creep, targetPos, range, tierKey, blockCreeps) {
     const path = entry.path;
     for (let i = 0; i < path.length; i++) {
       if (path[i].x !== creep.pos.x || path[i].y !== creep.pos.y || (path[i].roomName && path[i].roomName !== cRoom)) continue;
-      if (i + 1 < path.length && pv4Cheb(creep.pos, path[i + 1]) <= 1) return path[i + 1];
-      if (i === path.length - 1 && pv4Cheb(creep.pos, targetPos) <= range) return null;
+      if (i + 1 < path.length && worldCheb(creep.pos, path[i + 1], cRoom, path[i + 1].roomName || cRoom) <= 1) return path[i + 1];
+      if (i === path.length - 1 && sameRoomCheb(creep.pos, targetPos, cRoom, tRoom) <= range) return null;
       break;
     }
   }
@@ -261,8 +267,8 @@ function pv4NextStep(creep, targetPos, range, tierKey, blockCreeps) {
     try {
       const res = PathFinder.search(origin, {pos: pv4MakePos(targetPos.x, targetPos.y, tRoom), range}, {
         roomCallback,
-        maxRooms: crossRoom ? 16 : 1,
-        maxOps: 1500,
+        maxRooms: crossRoom ? 8 : 1,
+        maxOps: crossRoom ? 3000 : 1500,
         plainCost: Number(tierKey.split(',')[1]) || 1,
         swampCost: Number(tierKey.split(',')[2]) || 1,
         ignoreCreeps: !blockCreeps,
@@ -270,7 +276,7 @@ function pv4NextStep(creep, targetPos, range, tierKey, blockCreeps) {
       if (res && Array.isArray(res.path)) {
         path = res.path
           .map(p => ({x: p.x, y: p.y, roomName: p.roomName || cRoom}))
-          .filter((p, idx) => idx > 0 || p.x !== creep.pos.x || p.y !== creep.pos.y);
+          .filter((p, idx) => idx > 0 || p.x !== creep.pos.x || p.y !== creep.pos.y || p.roomName !== cRoom);
       }
     } catch (_) { path = null; }
   }
@@ -279,7 +285,7 @@ function pv4NextStep(creep, targetPos, range, tierKey, blockCreeps) {
     return path[0];
   }
   PV4_PATH_CACHE.delete(pKey);
-  return pv4FallbackStep(creep, targetPos, cRoom);
+  return tRoom === cRoom ? pv4FallbackStep(creep, targetPos, cRoom) : null;
 }
 
 function requestMoveTo(creep, targetPos, range, tc) {
@@ -288,18 +294,26 @@ function requestMoveTo(creep, targetPos, range, tc) {
   const cRoom = pv4CreepRoom(creep);
   const norm = {x: tp.x, y: tp.y, roomName: pv4RoomOf(tp, cRoom)};
   const r = range === undefined || range === null ? 1 : range;
-  if (norm.roomName === cRoom && pv4Cheb(creep.pos, norm) <= r) return true;
+  if (norm.roomName === cRoom && sameRoomCheb(creep.pos, norm, cRoom, norm.roomName) <= r) return true;
   const phys = computeMovePhysics(creep);
   if (!phys.mobile) return false;
   const k = pv4KeyCreep(creep);
   if (tc.pullLocked.has(k)) return false;
+  if (norm.roomName === cRoom && isBoundaryTile(creep.pos)) {
+    const nav = tc.rooms ? pv4RoomNavData(cRoom, tc) : {terrain: null, impassable: null};
+    const inward = inwardBounceStep(creep, nav.terrain, nav.impassable);
+    if (inward) {
+      tc.moves.set(k, {creep, nextPos: inward, targetPos: norm, range: r});
+      return true;
+    }
+  }
   const now = pv4Now();
   const pk = pv4RKey(cRoom, creep.pos.x, creep.pos.y);
   const prev = PV4_STUCK.get(k);
   const stuck = prev && prev.tick === now - 1 && prev.posKey === pk && (creep.fatigue || 0) === 0 ? prev.stuck + 1 : 0;
   PV4_STUCK.set(k, {tick: now, posKey: pk, stuck});
   const nextPos = pv4NextStep(creep, norm, r, phys.tierKey, stuck >= 2);
-  if (!nextPos || (nextPos.x === creep.pos.x && nextPos.y === creep.pos.y)) return false;
+  if (!nextPos || (nextPos.x === creep.pos.x && nextPos.y === creep.pos.y && pv4RoomOf(nextPos, cRoom) === cRoom)) return false;
   tc.moves.set(k, {creep, nextPos, targetPos: norm, range: r});
   return true;
 }

@@ -5,7 +5,6 @@
 import {
   PV4_DIRS,
   lockPullPair,
-  pv4Cheb,
   pv4CountPart,
   pv4CreepRoom,
   pv4EnergyType,
@@ -18,6 +17,7 @@ import {
   registerPullPair,
   requestMoveTo,
 } from './physics-v4.js';
+import {sameRoomCheb} from './world-v4.js';
 
 function pv4PullTierKey(tug, passenger) {
   const moveT = typeof MOVE !== 'undefined' ? MOVE : 'move';
@@ -56,8 +56,8 @@ function executeTugStep(tug, passenger, desiredGoal, tc) {
   if (tug.spawning || passenger.spawning) return {mode: 'none'};
   const goalPos = desiredGoal.pos.pos || desiredGoal.pos;
   const goalRange = desiredGoal.range !== undefined ? desiredGoal.range : 1;
-  if (pv4Cheb(passenger.pos, goalPos) <= goalRange) return {mode: 'arrived'};
-  const dist = pv4Cheb(tug.pos, passenger.pos);
+  if (sameRoomCheb(passenger.pos, goalPos) <= goalRange) return {mode: 'arrived'};
+  const dist = sameRoomCheb(tug.pos, passenger.pos);
   if (dist > 1) {
     lockPullPair(null, passenger, tc);
     requestMoveTo(tug, passenger.pos, 1, tc);
@@ -86,14 +86,14 @@ function executeTugStep(tug, passenger, desiredGoal, tc) {
   }
 
   let nextPos = null;
-  if (pv4Cheb(tug.pos, goalPos) <= goalRange) {
+  if (sameRoomCheb(tug.pos, goalPos) <= goalRange) {
     let bestScore = -Infinity;
     for (const [dx, dy] of PV4_DIRS) {
       const nx = tug.pos.x + dx;
       const ny = tug.pos.y + dy;
       if (nx === passenger.pos.x && ny === passenger.pos.y) continue;
       if (!isWalkable(nx, ny) || occ.has(nx + ',' + ny)) continue;
-      const inGoal = pv4Cheb({x: nx, y: ny}, goalPos) <= goalRange;
+      const inGoal = sameRoomCheb({x: nx, y: ny, roomName}, goalPos) <= goalRange;
       const onRoad = nav.roadSet.has(nx + ',' + ny);
       const score = (inGoal ? 0 : 100) + (onRoad ? 15 : 0);
       if (score > bestScore) { bestScore = score; nextPos = {x: nx, y: ny, roomName}; }
@@ -105,10 +105,10 @@ function executeTugStep(tug, passenger, desiredGoal, tc) {
 
   const tierKey = pv4PullTierKey(tug, passenger);
   const step = pv4NextStep(tug, goalPos, goalRange, tierKey, stuck >= 2);
-  if (step && (step.x !== passenger.pos.x || step.y !== passenger.pos.y) && pv4Cheb(tug.pos, step) === 1 && (stuck < 2 || !occ.has(step.x + ',' + step.y))) {
+  if (step && (step.x !== passenger.pos.x || step.y !== passenger.pos.y) && sameRoomCheb(tug.pos, step) === 1 && (stuck < 2 || !occ.has(step.x + ',' + step.y))) {
     nextPos = step;
   } else {
-    const curD = pv4Cheb(tug.pos, goalPos);
+    const curD = sameRoomCheb(tug.pos, goalPos);
     const maxDelta = stuck >= 3 ? 1 : 0;
     let bestScore = -Infinity;
     for (const [dx, dy] of PV4_DIRS) {
@@ -116,7 +116,7 @@ function executeTugStep(tug, passenger, desiredGoal, tc) {
       const ny = tug.pos.y + dy;
       if (nx === passenger.pos.x && ny === passenger.pos.y) continue;
       if (!isWalkable(nx, ny) || occ.has(nx + ',' + ny)) continue;
-      const nd = pv4Cheb({x: nx, y: ny}, goalPos);
+      const nd = sameRoomCheb({x: nx, y: ny, roomName}, goalPos);
       if (nd > curD + maxDelta) continue;
       const score = (curD - nd) * 20 + (nav.roadSet.has(nx + ',' + ny) ? 5 : 0);
       if (score > bestScore) { bestScore = score; nextPos = {x: nx, y: ny, roomName}; }
@@ -152,7 +152,7 @@ function spawnWithDirections(spawn, body, name, opts, targetPos, roomArg) {
       const ny = sp.y + dy;
       if (nx < 1 || ny < 1 || nx > 48 || ny > 48) continue;
       if ((terrain && terrain.get(nx, ny) === pv4WallMask()) || blocked.has(nx + ',' + ny)) continue;
-      dirs.push({code, d: pv4Cheb({x: nx, y: ny}, tp)});
+      dirs.push({code, d: sameRoomCheb({x: nx, y: ny}, tp)});
     }
     dirs.sort((a, b) => (a.d - b.d) || (a.code - b.code));
     if (dirs.length) base.directions = dirs.map(o => o.code);

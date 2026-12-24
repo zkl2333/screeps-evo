@@ -7,14 +7,15 @@ const V4_PART_COSTS = {
   work: 100,
   carry: 50,
   move: 50,
+  claim: 600,
 };
 
-const V4_SPAWN_IN = 18;
+const V4_SPAWN_IN = 22;
 const V4_SPAWN_HID = 16;
-const V4_SPAWN_OUT = 5;
+const V4_SPAWN_OUT = 6;
 const V4_INFRA_OUT = 5; // [skip, ext, container, storage, road]
 
-const V4_FOOT_IN = 16;
+const V4_FOOT_IN = 19;
 const V4_FOOT_HID = 16;
 const V4_FOOT_OUT = 1;
 
@@ -34,13 +35,13 @@ const V4_SLICES = (() => {
     off += n;
     return [start, n];
   };
-  const spawnW1 = take(V4_SPAWN_IN * V4_SPAWN_HID); // 288
+  const spawnW1 = take(V4_SPAWN_IN * V4_SPAWN_HID); // 352
   const spawnB1 = take(V4_SPAWN_HID); // 16
-  const spawnW2 = take(V4_SPAWN_HID * V4_SPAWN_OUT); // 80
-  const spawnB2 = take(V4_SPAWN_OUT); // 5
+  const spawnW2 = take(V4_SPAWN_HID * V4_SPAWN_OUT); // 96
+  const spawnB2 = take(V4_SPAWN_OUT); // 6
   const infraW = take(V4_SPAWN_HID * V4_INFRA_OUT); // 80
   const infraB = take(V4_INFRA_OUT); // 5
-  const footW1 = take(V4_FOOT_IN * V4_FOOT_HID); // 256
+  const footW1 = take(V4_FOOT_IN * V4_FOOT_HID); // 304
   const footB1 = take(V4_FOOT_HID); // 16
   const footW2 = take(V4_FOOT_HID * V4_FOOT_OUT); // 16
   const footB2 = take(V4_FOOT_OUT); // 1
@@ -58,7 +59,7 @@ const V4_SLICES = (() => {
     handWork, handTake, handTransfer,
     fieldExt, fieldContainer, fieldStorage,
     scalars,
-    total: off, // 820
+    total: off, // 949
   };
 })();
 
@@ -205,16 +206,19 @@ function scoreSpatialField(fieldWeights, feats) {
 function formatBodyRecipe(body) {
   let w = 0;
   let c = 0;
+  let k = 0;
   let m = 0;
   for (let i = 0; i < body.length; i++) {
     const p = (body[i] && body[i].type) || body[i];
     if (p === 'work') w++;
     else if (p === 'carry') c++;
+    else if (p === 'claim') k++;
     else if (p === 'move') m++;
   }
   let s = '';
   if (w > 0) s += w + 'W';
   if (c > 0) s += c + 'C';
+  if (k > 0) s += k + 'K';
   if (m > 0) s += m + 'M';
   return s || 'EMPTY';
 }
@@ -231,13 +235,14 @@ function bodyCost(body) {
 /**
  * Assemble a continuous 1..50 part body strictly within energyAvail.
  * When hasSelfMobileHelper === false, enforces the single physical survival floor:
- * ignore spawnDrive & budget wait, guarantee MOVE + CARRY (and WORK when budget >= 200).
- * When hasSelfMobileHelper === true, ReLU weights allow exact 0 counts (e.g. 0-MOVE or pure-MOVE).
+ * ignore spawnDrive, budget wait, and force wClaim = 0.
+ * When hasSelfMobileHelper === true, ReLU weights allow exact 0 counts (e.g. 0-MOVE or pure-CLAIM).
  */
 function composeContinuousBody(out, energyAvail, energyCap, hasSelfMobileHelper, opts = {}) {
   const workT = typeof WORK !== 'undefined' ? WORK : 'work';
   const carryT = typeof CARRY !== 'undefined' ? CARRY : 'carry';
   const moveT = typeof MOVE !== 'undefined' ? MOVE : 'move';
+  const claimT = typeof CLAIM !== 'undefined' ? CLAIM : 'claim';
 
   const avail = Math.max(0, Math.floor(energyAvail || 0));
   const cap = Math.max(100, Math.floor(energyCap || 300));
@@ -245,27 +250,29 @@ function composeContinuousBody(out, energyAvail, energyCap, hasSelfMobileHelper,
   const wWork = Math.max(0, (out[1] || 0) + 0.35);
   const wCarry = Math.max(0, (out[2] || 0) + 0.35);
   const wMove = Math.max(0, (out[3] || 0) + 0.35);
-  const budgetRatio = 0.15 + 0.85 * v4Sigmoid(out[4] || 0);
+  let wClaim = (opts.canSpawnClaim && cap >= 650) ? Math.max(0, (out[4] || 0) - 0.15) : 0;
+  const budgetRatio = 0.15 + 0.85 * v4Sigmoid(out[5] || 0);
   const targetBudget = Math.max(150, Math.round(cap * budgetRatio));
   const waitTicks = opts.waitTicks || 0;
   const patienceTicks = opts.patienceTicks !== undefined ? opts.patienceTicks : 120;
 
-  let counts = {work: 0, carry: 0, move: 0};
+  let counts = {work: 0, carry: 0, move: 0, claim: 0};
   let emergency = false;
   let budget = Math.min(avail, targetBudget);
 
   if (!hasSelfMobileHelper) {
     emergency = true;
+    wClaim = 0;
     budget = avail;
     if (cap < 200) {
       if (avail < 100) {
-        return {action: 'wait', body: [], recipe: 'EMPTY', cost: 0, targetBudget, emergency: true, spawnDrive, weights: {wWork, wCarry, wMove}};
+        return {action: 'wait', body: [], recipe: 'EMPTY', cost: 0, targetBudget, emergency: true, spawnDrive, weights: {wWork, wCarry, wMove, wClaim}};
       }
       counts.carry = 1;
       counts.move = 1;
     } else {
       if (avail < 200) {
-        return {action: 'wait', body: [], recipe: 'EMPTY', cost: 0, targetBudget, emergency: true, spawnDrive, weights: {wWork, wCarry, wMove}};
+        return {action: 'wait', body: [], recipe: 'EMPTY', cost: 0, targetBudget, emergency: true, spawnDrive, weights: {wWork, wCarry, wMove, wClaim}};
       }
       counts.work = 1;
       counts.carry = 1;
@@ -273,32 +280,57 @@ function composeContinuousBody(out, energyAvail, energyCap, hasSelfMobileHelper,
     }
   } else {
     if (spawnDrive < 0) {
-      return {action: 'idle', body: [], recipe: 'EMPTY', cost: 0, targetBudget, emergency: false, spawnDrive, weights: {wWork, wCarry, wMove}};
+      return {action: 'idle', body: [], recipe: 'EMPTY', cost: 0, targetBudget, emergency: false, spawnDrive, weights: {wWork, wCarry, wMove, wClaim}};
     }
     if (avail < targetBudget && waitTicks < patienceTicks) {
-      return {action: 'wait', body: [], recipe: 'EMPTY', cost: 0, targetBudget, emergency: false, spawnDrive, weights: {wWork, wCarry, wMove}};
+      return {action: 'wait', body: [], recipe: 'EMPTY', cost: 0, targetBudget, emergency: false, spawnDrive, weights: {wWork, wCarry, wMove, wClaim}};
     }
     budget = Math.min(avail, targetBudget);
-    if (wWork + wCarry + wMove <= 0) {
-      return {action: 'idle', body: [], recipe: 'EMPTY', cost: 0, targetBudget, emergency: false, spawnDrive, weights: {wWork, wCarry, wMove}};
+    if (wWork + wCarry + wMove + wClaim <= 0) {
+      return {action: 'idle', body: [], recipe: 'EMPTY', cost: 0, targetBudget, emergency: false, spawnDrive, weights: {wWork, wCarry, wMove, wClaim}};
     }
   }
 
-  let spent = counts.work * V4_PART_COSTS.work + counts.carry * V4_PART_COSTS.carry + counts.move * V4_PART_COSTS.move;
-  let totalParts = counts.work + counts.carry + counts.move;
-
+  const pureCarryNeedMove = !emergency && wWork <= 0 && wClaim <= 0 && wCarry > 0;
+  const spawnJammedNeedMove = !emergency && (opts.spawnNearImmobile || 0) >= 2;
   const activeWeights = {
     work: wWork > 0 ? wWork : (emergency && cap >= 200 ? 0.35 : 0),
     carry: wCarry > 0 ? wCarry : (emergency ? 0.35 : 0),
-    move: wMove > 0 ? wMove : (emergency ? 0.35 : 0),
+    move: wMove > 0 ? wMove : ((emergency || pureCarryNeedMove || spawnJammedNeedMove) ? 0.35 : 0),
+    claim: !emergency && wClaim > 0 ? wClaim : 0,
   };
-  const weightSum = activeWeights.work + activeWeights.carry + activeWeights.move;
+  const weightSum = activeWeights.work + activeWeights.carry + activeWeights.move + activeWeights.claim;
+
+  if (!emergency && activeWeights.claim > 0 && budget >= 650 && weightSum > 0) {
+    const shareEnough = (activeWeights.claim / weightSum) * budget >= V4_PART_COSTS.claim;
+    const dominantClaim = activeWeights.claim >= activeWeights.work && activeWeights.claim >= activeWeights.carry;
+    if (shareEnough || dominantClaim) {
+      counts.claim = 1;
+      counts.move = 1;
+    }
+  }
+  if (pureCarryNeedMove && counts.claim === 0) {
+    if (budget < 100) {
+      return {action: 'wait', body: [], recipe: 'EMPTY', cost: 0, targetBudget, emergency: false, spawnDrive, weights: {wWork, wCarry, wMove, wClaim}};
+    }
+    counts.carry = 1;
+    counts.move = 1;
+  } else if (spawnJammedNeedMove && counts.move === 0) {
+    if (budget < 50) {
+      return {action: 'wait', body: [], recipe: 'EMPTY', cost: 0, targetBudget, emergency: false, spawnDrive, weights: {wWork, wCarry, wMove, wClaim}};
+    }
+    counts.move = 1;
+  }
+
+  let spent = counts.work * V4_PART_COSTS.work + counts.carry * V4_PART_COSTS.carry +
+    counts.move * V4_PART_COSTS.move + counts.claim * V4_PART_COSTS.claim;
+  let totalParts = counts.work + counts.carry + counts.move + counts.claim;
 
   while (totalParts < 50 && weightSum > 0) {
     const remaining = budget - spent;
     let bestType = null;
     let bestRatio = Infinity;
-    for (const type of ['work', 'carry', 'move']) {
+    for (const type of ['work', 'carry', 'move', 'claim']) {
       const w = activeWeights[type];
       if (w <= 0) continue;
       if (V4_PART_COSTS[type] > remaining) continue;
@@ -318,10 +350,11 @@ function composeContinuousBody(out, energyAvail, energyCap, hasSelfMobileHelper,
   const body = [];
   for (let i = 0; i < counts.work; i++) body.push(workT);
   for (let i = 0; i < counts.carry; i++) body.push(carryT);
+  for (let i = 0; i < counts.claim; i++) body.push(claimT);
   for (let i = 0; i < counts.move; i++) body.push(moveT);
 
   if (body.length === 0) {
-    return {action: 'wait', body: [], recipe: 'EMPTY', cost: 0, targetBudget, emergency, spawnDrive, weights: {wWork, wCarry, wMove}};
+    return {action: 'wait', body: [], recipe: 'EMPTY', cost: 0, targetBudget, emergency, spawnDrive, weights: {wWork, wCarry, wMove, wClaim}};
   }
 
   return {
@@ -332,7 +365,7 @@ function composeContinuousBody(out, energyAvail, energyCap, hasSelfMobileHelper,
     targetBudget,
     emergency,
     spawnDrive,
-    weights: {wWork, wCarry, wMove},
+    weights: {wWork, wCarry, wMove, wClaim},
   };
 }
 

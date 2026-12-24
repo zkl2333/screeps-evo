@@ -21,9 +21,11 @@ function resolveKrebsBin() {
 
 export const KREBS_BIN = resolveKrebsBin();
 export const DEFAULT_WORLD = '3x3';
-export const MAX_TICKS = 4000;
-export const DEFAULT_STAGE1_TICKS = 2000;
+export const MAX_TICKS = 12000;
+export const DEFAULT_STAGE1_TICKS = 3500;
 export const DEFAULT_STAGE1_KEEP = 6;
+export const BOOTSTRAP_FUNNEL = {mode: 'bootstrap', rung1: 3500, rung2: 7500, rung3: 12000};
+export const LONG_FUNNEL = {mode: 'long', rung1: 4000, rung2: 10000, rung3: 25000};
 
 export const SEEDS = {
   train: [
@@ -147,6 +149,7 @@ function stripModuleSyntax(src) {
 
 const genomeSrc = readFileSync(resolve(PROJECT_ROOT, 'src/genome-v4.js'), 'utf8');
 const safetySrc = readFileSync(resolve(PROJECT_ROOT, 'src/safety-v4.js'), 'utf8');
+const worldSrc = readFileSync(resolve(PROJECT_ROOT, 'src/world-v4.js'), 'utf8');
 const physicsSrc = readFileSync(resolve(PROJECT_ROOT, 'src/physics-v4.js'), 'utf8');
 const tugSrc = readFileSync(resolve(PROJECT_ROOT, 'src/tug-v4.js'), 'utf8');
 const infraSrc = readFileSync(resolve(PROJECT_ROOT, 'src/infra-v4.js'), 'utf8');
@@ -163,6 +166,7 @@ export function buildBotBundle(weights, cfg = {}) {
     `const __CFG = ${JSON.stringify(fullCfg)};`,
     stripModuleSyntax(genomeSrc),
     stripModuleSyntax(safetySrc),
+    stripModuleSyntax(worldSrc),
     stripModuleSyntax(physicsSrc),
     stripModuleSyntax(tugSrc),
     stripModuleSyntax(infraSrc),
