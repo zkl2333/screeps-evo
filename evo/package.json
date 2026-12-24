@@ -14,9 +14,11 @@
     "replay": "node scripts/record-replays.mjs",
     "report": "node scripts/build-report.mjs",
     "export-bot": "node scripts/export-bot.mjs",
-    "test": "node --test test/evo.test.mjs test/v3-step1.test.mjs",
+    "test": "node --test test/evo.test.mjs test/v3-step1.test.mjs test/v3-step2.test.mjs",
     "evolve:v3": "node scripts/evolve.mjs",
-    "benchmarks:v3": "node scripts/run-v3-benchmarks.mjs --v2-ref f14cc42f210412d54486367513b8498b69043f03"
+    "evolve:v3-step2": "node scripts/evolve.mjs --world 3x3 --pop 20 --gens 16 --workers 8 --ticks 10000 --stage1-ticks 3800 --stage1-keep 6 --out data/v3-step2-evolution.json",
+    "benchmarks:v3": "node scripts/run-v3-benchmarks.mjs --v2-ref f14cc42f210412d54486367513b8498b69043f03",
+    "benchmarks:v3-step2": "node scripts/run-v3-step2-benchmarks.mjs --input data/v3-step2-evolution.json"
   },
   "keywords": [
     "screeps",

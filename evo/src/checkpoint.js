@@ -26,9 +26,10 @@ export function validateNetSpec(net) {
 
 export function validateWeights(weights, net) {
   const expected = weightCountForNet(net);
-  if (!Array.isArray(weights) || (weights.length !== expected && weights.length !== expected + GENE_COUNT)) {
+  const validLengths = [expected, expected + 22, expected + GENE_COUNT];
+  if (!Array.isArray(weights) || !validLengths.includes(weights.length)) {
     throw new Error(
-      `Weights length mismatch: expected ${expected} or ${expected + GENE_COUNT} for ${net.inSize}->${net.hiddenSize}->${net.outSize}, got ${Array.isArray(weights) ? weights.length : typeof weights}`
+      `Weights length mismatch: expected ${validLengths.join(' or ')} for ${net.inSize}->${net.hiddenSize}->${net.outSize}, got ${Array.isArray(weights) ? weights.length : typeof weights}`
     );
   }
   for (let i = 0; i < weights.length; i++) {
@@ -108,7 +109,8 @@ export function widenWeights(weights, oldNet, newNet) {
   const oldB2Off = oldW2Off + oldSpec.hiddenSize * oldSpec.outSize;
 
   const oldTotal = weightCountForNet(oldSpec);
-  const hasStrategyGenes = weights.length === oldTotal + GENE_COUNT;
+  const oldTailCount = weights.length - oldTotal;
+  const hasStrategyGenes = oldTailCount > 0;
   const newTotal = weightCountForNet(newSpec);
   const out = new Array(newTotal + (hasStrategyGenes ? GENE_COUNT : 0)).fill(0);
   const newB1Off = newSpec.inSize * newSpec.hiddenSize;
@@ -136,7 +138,7 @@ export function widenWeights(weights, oldNet, newNet) {
   }
 
   if (hasStrategyGenes) {
-    for (let i = 0; i < GENE_COUNT; i++) out[newTotal + i] = weights[oldTotal + i];
+    for (let i = 0; i < Math.min(oldTailCount, GENE_COUNT); i++) out[newTotal + i] = weights[oldTotal + i];
   }
   return out;
 }

@@ -119,8 +119,9 @@ function deliverToUpgradeZone(creep, ctx) {
 
 function deliverHaulerLoad(creep, ctx) {
   const bias = (ctx.policy && ctx.policy.upgradeDeliveryBias) || 0;
-  const lowHomeEnergy = ctx.homeEnergyAvailable !== undefined && ctx.homeEnergyAvailable < 350;
-  const preferUpgrade = bias > 0.15 && !lowHomeEnergy;
+  const reserveRatio = (ctx.policy && ctx.policy.spawnReserveRatio !== undefined) ? ctx.policy.spawnReserveRatio : 0.5;
+  const needSpawnReserve = ctx.unfilled.length > 0 && ctx.homeEnergyCapacity > 0 && (ctx.homeEnergyAvailable / ctx.homeEnergyCapacity) < reserveRatio;
+  const preferUpgrade = bias > 0.15 && !needSpawnReserve;
   if (preferUpgrade && deliverToUpgradeZone(creep, ctx)) return;
   if (deliverToUnfilled(creep, ctx)) return;
   if (ctx.depositTargets && ctx.depositTargets.length > 0) {

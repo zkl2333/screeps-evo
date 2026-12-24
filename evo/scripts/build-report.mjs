@@ -24,7 +24,7 @@ function buildHtml(data) {
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Screeps 宏观总指挥流 · v3-step1 自由原语进化画布</title>
+<title>Screeps 宏观总指挥流 · v3-step2 纯 Speedrun 双通道进化画布</title>
 <style>
   :root {
     --bg: #070b14;
@@ -178,7 +178,7 @@ function buildHtml(data) {
 <div class="wrap">
   <header class="hero">
     <div>
-      <h1>Screeps 宏观总指挥流 · v3-step1 自由原语进化画布</h1>
+      <h1>Screeps 宏观总指挥流 · v3-step2 纯 Speedrun 双通道进化画布</h1>
       <p class="hero-sub" id="heroSub">宏观总指挥神经网络（22 → 28 tanh → 15）在真实 <code>krebs</code> Rust 沙盒中自主摸索发育、基建与外矿扩张策略</p>
     </div>
     <div class="badges">
@@ -622,8 +622,13 @@ function buildHtml(data) {
     if (best.blindExtraRun && meta.seeds.extraBlind) rows.push({map: meta.seeds.extraBlind.shortLabel + '（新盲测）', role: 'AI 最强代 (G' + best.gen + ')', cls: 'ai', r: best.blindExtraRun, hl: true});
     if (DATA.benchmarks && DATA.benchmarks.v2Champion) {
       const v2 = DATA.benchmarks.v2Champion;
-      if (v2.at10000) rows.push({map: bSeed.shortLabel + '（10,000t 对照）', role: 'v2 冠军（历史源码复跑）', cls: 'base', r: v2.at10000});
-      if (v2.at15000) rows.push({map: bSeed.shortLabel + '（15,000t 对照）', role: 'v2 冠军（历史源码复跑）', cls: 'base', r: v2.at15000});
+      if (v2.at10000) rows.push({map: bSeed.shortLabel + '（10,000t 对照）', role: 'v2 冠军（历史源码复跑）', cls: 'base', r: {...v2.at10000, score: v2.at10000.scoreCurrentFormula ?? v2.at10000.score}});
+      if (v2.at15000) rows.push({map: bSeed.shortLabel + '（15,000t 对照）', role: 'v2 冠军（历史源码复跑）', cls: 'base', r: {...v2.at15000, score: v2.at15000.scoreCurrentFormula ?? v2.at15000.score}});
+    }
+    if (DATA.benchmarks && DATA.benchmarks.v3Step1Champion) {
+      const s1 = DATA.benchmarks.v3Step1Champion;
+      if (s1.blind10k) rows.push({map: bSeed.shortLabel + '（v3-step1 对照）', role: 'v3-step1 冠军（原运行时）', cls: 'base', r: {...s1.blind10k, score: s1.blind10k.scoreCurrentFormula ?? s1.blind10k.score}});
+      if (s1.blind15k) rows.push({map: bSeed.shortLabel + '（v3-step1 15,000t）', role: 'v3-step1 冠军（原运行时）', cls: 'base', r: {...s1.blind15k, score: s1.blind15k.scoreCurrentFormula ?? s1.blind15k.score}});
     }
     if (DATA.benchmarks && DATA.benchmarks.humanWorldRecord) {
       const h = DATA.benchmarks.humanWorldRecord;
@@ -1152,9 +1157,9 @@ function buildHtml(data) {
     <div class="note-card">
       <h4>神经网络与纯结果打分</h4>
       <ul>
-        <li>\${topo.inSize} 维归一化输入 → \${topo.hiddenSize} 隐藏节点 (<code>tanh</code>) → \${topo.outSize} 动作 <code>argmax</code></li>
-        <li>权重总数 \${fmt(nWeights)} 个\${meta.warmStartFrom ? '，由 <code>' + meta.warmStartFrom + '</code> 无损零初始化扩维热启动' : ''}</li>
-        <li>纯结果计分：累计控制器总进度 + RCL 2(×2) / 3(×10) / 4(×25) / 5(×60) 竞速加分</li>
+        <li>\${topo.inSize} 维归一化输入 → \${topo.hiddenSize} 隐藏节点 (<code>tanh</code>) → \${topo.outSize} 通道 logits；基建/扩张与母巢孵化双物理合法通道按温度 τ 采样</li>
+        <li>权重总数 \${fmt(nWeights)} 个\${meta.warmStartFrom ? '，由 <code>' + meta.warmStartFrom + '</code> 无损零初始化扩维热启动' : '（纯随机白板起步）'}</li>
+        <li>纯客观 Speedrun 计分（Stage 1/2 同源）：累计控制器总进度 + RCL 2(×0.05) / 3(×12) / 4(×35) / 5(×100) 竞速加分；对照行统一折算为该公式</li>
         <li>底层 4 主房兵种 + 3 外矿兵种纯执行体力活，零硬编码兵种人数上限</li>
       </ul>
     </div>
@@ -1163,7 +1168,7 @@ function buildHtml(data) {
       <ul>
         <li>\${meta.config.generations} 代 × \${meta.config.population} 个体，总对局 \${meta.totalRuns} 局，总报错 \${meta.totalErrors}</li>
         <li>\${meta.stage1Ticks ? '两段式关卡淘汰：全员跑 ' + fmt(meta.stage1Ticks) + 't → Top ' + meta.stage1Keep + ' 跑满 ' + fmt(meta.maxTicks) + 't' : '全员直跑 ' + fmt(meta.maxTicks) + 't'}</li>
-        <li>Elite Top \${meta.config.elites} 保留 + 锦标赛选择 + 均匀交叉 + 自适应高斯变异 + \${meta.config.immigrants} 名随机新血</li>
+        <li>Elite Top \${meta.config.elites} 保留 + 锦标赛选择 + 隐藏神经元整块交叉 / 尾部实数混合交叉 + 尾部强化高斯变异 + \${meta.config.immigrants} 名随机新血</li>
       </ul>
     </div>
   \`;
@@ -1174,7 +1179,10 @@ function buildHtml(data) {
 }
 
 function main() {
-  const evo = loadJson('data/evolution.json');
+  const args = process.argv.slice(2);
+  const opt = {};
+  for (let i = 0; i < args.length; i += 2) opt[args[i].replace(/^--/, '')] = args[i + 1];
+  const evo = loadJson(opt.input || 'data/evolution.json');
   const baseline = loadOptionalJson('data/baseline.json');
   const replayIndex = loadJson('replays/index.json');
   const replays = replayIndex.replays.map(r => loadJson(r.file || `replays/${r.id}.json`));
@@ -1213,11 +1221,12 @@ function main() {
     `harvester @300/550/800/1300/1800：` + [300, 550, 800, 1300, 1800].map(b => fmtBody(buildBodyFromRecipe('harvester', b, decoded.recipes.harvester))).join(' / '),
     `upgrader @300/550/800/1300/1800：` + [300, 550, 800, 1300, 1800].map(b => fmtBody(buildBodyFromRecipe('upgrader', b, decoded.recipes.upgrader))).join(' / '),
     `hauler @300/550/800/1300/1800：` + [300, 550, 800, 1300, 1800].map(b => fmtBody(buildBodyFromRecipe('hauler', b, decoded.recipes.hauler))).join(' / '),
-    `预算比例：主房 ${decoded.spawnBudgetRatio.toFixed(3)}、外矿 ${decoded.remoteBudgetRatio.toFixed(3)}；扩展配额封顶比例 maxExtRatio=${decoded.maxExtRatio.toFixed(3)}`,
+    `预算比例：主房 ${decoded.spawnBudgetRatio.toFixed(3)}、外矿 ${decoded.remoteBudgetRatio.toFixed(3)}；扩展上限 maxExtCap=${decoded.maxExtCap}（比例 ${decoded.maxExtRatio.toFixed(3)}）`,
+    `采样与孵化基因：温度 τ=${decoded.actionTemp.toFixed(3)}，蓄力耐心=${decoded.spawnPatience}t，母巢保能水位 spawnReserveRatio=${decoded.spawnReserveRatio.toFixed(3)}`,
     `落点引力：wSpawn=${decoded.placement.wSpawn.toFixed(2)}, wSource=${decoded.placement.wSource.toFixed(2)}, wCtrl=${decoded.placement.wCtrl.toFixed(2)}, wExit=${decoded.placement.wExit.toFixed(2)}, wParity=${decoded.placement.wParity.toFixed(2)}`,
     `开关：主房矿容器=${decoded.homeContainerEnabled}，外矿容器=${decoded.remoteContainerEnabled}，主干路=${decoded.trunkRoadEnabled}，直投升级偏好=${decoded.upgradeDeliveryBias.toFixed(2)}`,
   ];
-  const benchmarks = loadOptionalJson('data/v3-step1-benchmarks.json');
+  const benchmarks = loadOptionalJson(opt.benchmarks || 'data/v3-step2-benchmarks.json');
   const payload = {
     benchmarks,
     policyLines,

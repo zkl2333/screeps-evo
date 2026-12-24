@@ -1,8 +1,8 @@
 /**
- * v3-step1 连续策略基因组：MLP 权重尾部追加 22 个 [-6, 6] 连续基因。
+ * v3-step2 连续策略基因组：MLP 权重尾部追加 25 个 [-6, 6] 连续基因（兼容 22 基因尾部补零）。
  * 纯函数、零 Screeps 全局依赖；基因值 0 一律映射到无偏中性中心。
  */
-const GENE_COUNT = 22;
+const GENE_COUNT = 25;
 const GENE_NAMES = [
   'minerWorkBias', 'minerCarryBias', 'minerMoveBias',
   'upgraderWorkBias', 'upgraderCarryBias', 'upgraderMoveBias',
@@ -11,6 +11,7 @@ const GENE_NAMES = [
   'spawnBudgetRatio', 'remoteBudgetRatio',
   'wSpawn', 'wSource', 'wCtrl', 'wExit', 'wParity',
   'maxExtRatio', 'remoteContainer', 'homeContainer', 'trunkRoad',
+  'actionTemp', 'spawnPatience', 'spawnReserveBias',
 ];
 const GENE_PART_COST = {work: 100, carry: 50, move: 50, claim: 600};
 const DEFAULT_GENE_NET = {inSize: 22, hiddenSize: 28, outSize: 15};
@@ -61,11 +62,13 @@ function recipeFromGenes(g, wi, ci, mi, bi) {
 function decodeGenome(weights, netSpec = DEFAULT_GENE_NET) {
   if (!Array.isArray(weights)) throw new Error('decodeGenome expects a weight array');
   const mlpCount = geneNetWeightCount(netSpec);
-  if (weights.length !== mlpCount && weights.length !== mlpCount + GENE_COUNT) {
-    throw new Error(`weights length mismatch: expected ${mlpCount} (legacy MLP) or ${mlpCount + GENE_COUNT} (MLP+strategy genes), got ${weights.length}`);
+  const validLengths = [mlpCount, mlpCount + 22, mlpCount + GENE_COUNT];
+  if (!validLengths.includes(weights.length)) {
+    throw new Error(`weights length mismatch: expected ${validLengths.join(' or ')} for MLP/22-gene/25-gene genome, got ${weights.length}`);
   }
   const mlpWeights = weights.slice(0, mlpCount);
-  const strategyGenes = weights.length === mlpCount ? new Array(GENE_COUNT).fill(0) : weights.slice(mlpCount);
+  const strategyGenes = weights.slice(mlpCount);
+  while (strategyGenes.length < GENE_COUNT) strategyGenes.push(0);
   const haulerCarry = geneTanh(strategyGenes[9]);
   const haulerMove = geneTanh(strategyGenes[10]);
   const recipes = {
@@ -83,6 +86,7 @@ function decodeGenome(weights, netSpec = DEFAULT_GENE_NET) {
     wExit: geneTanh(strategyGenes[16]),
     wParity: geneTanh(strategyGenes[17]),
   };
+  const maxExtCap = Math.round(30 * Math.pow(geneSigmoid(strategyGenes[18]), 1.6));
   return {
     mlpWeights,
     strategyGenes,
@@ -90,11 +94,15 @@ function decodeGenome(weights, netSpec = DEFAULT_GENE_NET) {
     spawnBudgetRatio: recipes.harvester.spawnBudgetRatio,
     remoteBudgetRatio: recipes.remoteHarvester.spawnBudgetRatio,
     placement,
-    maxExtRatio: geneSigmoid(strategyGenes[18]),
+    maxExtCap,
+    maxExtRatio: maxExtCap / 30,
     remoteContainerEnabled: geneSigmoid(strategyGenes[19]) > 0.5,
     homeContainerEnabled: geneSigmoid(strategyGenes[20]) > 0.5,
     trunkRoadEnabled: geneSigmoid(strategyGenes[21]) > 0.5,
     upgradeDeliveryBias: placement.wCtrl,
+    actionTemp: 0.05 + 2.45 * Math.pow(geneSigmoid(strategyGenes[22]), 2),
+    spawnPatience: Math.round(15 + 135 * geneSigmoid(strategyGenes[23])),
+    spawnReserveRatio: geneSigmoid(strategyGenes[24]),
   };
 }
 

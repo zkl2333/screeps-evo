@@ -5,7 +5,7 @@ import {basename, resolve} from 'node:path';
 import {
   buildBotBundle,
   createRng,
-  crossoverUniform,
+  crossoverGenome,
   DEFAULT_STAGE1_KEEP,
   DEFAULT_STAGE1_TICKS,
   DEFAULT_WORLD,
@@ -14,7 +14,7 @@ import {
   computeStage1Score,
   KREBS_BIN,
   MAX_TICKS,
-  mutateGaussian,
+  mutateGenome,
   NET,
   netWeightCount,
   PROJECT_ROOT,
@@ -346,7 +346,11 @@ async function main() {
 
   const mlpWeightCount = netWeightCount(topology);
   const wCount = mlpWeightCount + GENE_COUNT;
-  pop = pop.map(w => (w.length === mlpWeightCount ? w.concat(new Array(GENE_COUNT).fill(0)) : w.slice()));
+  pop = pop.map(w => {
+    const tail = w.slice(mlpWeightCount);
+    while (tail.length < GENE_COUNT) tail.push(0);
+    return w.slice(0, mlpWeightCount).concat(tail.slice(0, GENE_COUNT));
+  });
 
   const useTwoStage = stage1Ticks > 0 && stage1Ticks < maxTicks && stage1Keep < population;
   const effectiveKeep = useTwoStage ? Math.min(stage1Keep, population) : population;
@@ -508,8 +512,8 @@ async function main() {
     while (nextPop.length < population) {
       const p1 = tournamentPick(ranked, rng, 3);
       const p2 = tournamentPick(ranked, rng, 3);
-      const child = crossoverUniform(p1.weights, p2.weights, rng);
-      nextPop.push(mutateGaussian(child, rng, mutRate, mutSigma));
+      const child = crossoverGenome(p1.weights, p2.weights, rng, topology);
+      nextPop.push(mutateGenome(child, rng, mutRate, mutSigma, topology));
     }
     pop = nextPop;
 

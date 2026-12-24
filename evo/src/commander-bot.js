@@ -1,6 +1,6 @@
 /**
- * v3-step1 宏观总指挥运行时：MLP（默认 22->28->15）选 15 个宏观动作，尾部连续基因控制底层物理原语。
- * 兼容旧纯 MLP 权重（decodeGenome 自动补零策略基因）及 v1 拓扑。
+ * v3-step2 宏观总指挥运行时：基建/扩张与母巢孵化双物理通道独立决策，纯合法集温度采样。
+ * 兼容旧纯 MLP（1079）与 v3-step1（1101）权重，自动补零新增尾部策略基因。
  */
 const __RCL_COST = [0, 200, 45000, 135000, 405000, 1215000, 3645000, 10935000];
 const __ROLE_LIST = [
@@ -9,7 +9,7 @@ const __ROLE_LIST = [
 ];
 const __V2_MAX_SITES = 20;
 const __V2_ROAD_BATCH = 4;
-const __V2_MAX_REMOTES = 4;
+const __V2_MAX_REMOTES = 8;
 
 function __cumProgress(rcl, progress) {
   let total = progress > 0 ? progress : 0;
@@ -17,7 +17,7 @@ function __cumProgress(rcl, progress) {
   return total;
 }
 
-function __forward(inputs) {
+function __forwardLogits(inputs) {
   const {inSize, hiddenSize, outSize} = __NET_SPEC;
   const w = __WEIGHTS;
   const h = new Array(hiddenSize);
@@ -30,14 +30,23 @@ function __forward(inputs) {
     for (let i = 0; i < inSize; i++) sum += inputs[i] * w[row + i];
     h[j] = Math.tanh(sum);
   }
-  let bestIdx = 0;
-  let bestVal = -Infinity;
+  const logits = new Array(outSize);
   for (let k = 0; k < outSize; k++) {
     let sum = w[b2Off + k];
     const row = w2Off + k * hiddenSize;
     for (let j = 0; j < hiddenSize; j++) sum += h[j] * w[row + j];
-    if (sum > bestVal) {
-      bestVal = sum;
+    logits[k] = sum;
+  }
+  return logits;
+}
+
+function __forward(inputs) {
+  const logits = __forwardLogits(inputs);
+  let bestIdx = 0;
+  let bestVal = -Infinity;
+  for (let k = 0; k < logits.length; k++) {
+    if (logits[k] > bestVal) {
+      bestVal = logits[k];
       bestIdx = k;
     }
   }
@@ -52,6 +61,7 @@ function __initMemory(outSize) {
       actionTicks: new Array(outSize).fill(0), swampRatio: null,
       roadPlan: null, roadPlanRemotesCount: 0, remotes: [],
       remoteEnergyDelivered: 0, contPlaced: 0, roadsPlaced: 0, storagePlaced: 0,
+      pendingSpawnAction: null, pendingSpawnUntil: 0,
     };
   }
   const mem = Memory.evo;
@@ -67,21 +77,9 @@ function __initMemory(outSize) {
   if (mem.rcl4Tick === undefined) mem.rcl4Tick = null;
   if (mem.rcl5Tick === undefined) mem.rcl5Tick = null;
   if (mem.remoteEnergyDelivered === undefined) mem.remoteEnergyDelivered = 0;
+  if (mem.pendingSpawnAction === undefined) mem.pendingSpawnAction = null;
+  if (mem.pendingSpawnUntil === undefined) mem.pendingSpawnUntil = 0;
   return mem;
-}
-
-function __buildOccupiedSet(spawn, ctrl, sources, structures, sites) {
-  const occupied = new Set();
-  if (spawn) occupied.add(tileKey(spawn.pos.x, spawn.pos.y));
-  for (let i = 0; i < structures.length; i++) {
-    if (structures[i].structureType !== STRUCTURE_ROAD) {
-      occupied.add(tileKey(structures[i].pos.x, structures[i].pos.y));
-    }
-  }
-  for (let i = 0; i < sites.length; i++) occupied.add(tileKey(sites[i].pos.x, sites[i].pos.y));
-  if (ctrl) occupied.add(tileKey(ctrl.pos.x, ctrl.pos.y));
-  for (let i = 0; i < sources.length; i++) occupied.add(tileKey(sources[i].pos.x, sources[i].pos.y));
-  return occupied;
 }
 
 function __isNearAny(pos, list, range) {
@@ -297,127 +295,73 @@ module.exports.loop = function () {
     clamp01(remoteWorkerCount / 12), damagedRatio, clamp01(energyCap / 1800),
   ].slice(0, __NET_SPEC.inSize);
 
-  const action = __forward(inputs);
-  mem.actionTicks[action] = (mem.actionTicks[action] || 0) + 1;
+  const logits = __forwardLogits(inputs);
+  const maxExt = (CONTROLLER_STRUCTURES.extension && CONTROLLER_STRUCTURES.extension[rcl]) || 0;
+  if (policy.trunkRoadEnabled && (!Array.isArray(mem.roadPlan) || mem.roadPlanRemotesCount !== mem.remotes.length)) {
+    mem.roadPlan = planTrunkRoads(room, spawn, ctrl, sources, mem.remotes);
+    mem.roadPlanRemotesCount = mem.remotes.length;
+    roadPlan = mem.roadPlan;
+  }
+  const builtRoadSet = new Set(roads.map(r => tileKey(r.pos.x, r.pos.y)));
+  const hasRoadRemaining = Array.isArray(roadPlan) && roadPlan.some(p => !builtRoadSet.has(tileKey(p.x, p.y)));
+  const hasSourceWithoutContainer = sources.some(src =>
+    !sourceContainers.some(c => c.pos.getRangeTo(src) <= 1) &&
+    !sites.some(st => st.structureType === STRUCTURE_CONTAINER && st.pos.getRangeTo(src) <= 1)
+  );
+  const upgradeTargetAvailable = (rcl < 4 && ctrl && !upgradeContainer && !upgradeContainerSite) || (rcl >= 4 && !storage && !storageSite);
+  const hasRemoteCandidate = mem.remotes.length < __V2_MAX_REMOTES && getOrderedExits(room.name).some(name => !mem.remotes.some(e => e.name === name));
 
-  if (action === 7) {
-    const maxExt = (CONTROLLER_STRUCTURES.extension && CONTROLLER_STRUCTURES.extension[rcl]) || 0;
-    const maxAllowed = Math.min(maxExt, Math.round(maxExt * policy.maxExtRatio));
-    if (extensions.length + extSites.length < maxAllowed && extSites.length < 5 && sites.length < __V2_MAX_SITES && Game.time >= (mem.nextExtTry || 0)) {
-      const occupied = __buildOccupiedSet(spawn, ctrl, sources, allStructures, sites);
-      const pos = findExtensionPos(room, spawn, occupied, {weights: policy.placement, sources, ctrl, activeRemoteNames: mem.remotes.map(e => e.name)});
-      mem.nextExtTry = Game.time + (pos ? 5 : 50);
-      if (pos && room.createConstructionSite(pos.x, pos.y, STRUCTURE_EXTENSION) === OK) {
-        mem.extPlaced++;
-        mem.spawnsByAction[7]++;
-        if (__CFG.record) console.log('R_EVT:' + JSON.stringify({t: Game.time, k: 'ext', a: 7, x: pos.x, y: pos.y, l: rcl, e: energyAvail, c: energyCap, n: extensions.length + extSites.length + 1}));
-      }
-    }
-  } else if (action === 8 && policy.homeContainerEnabled) {
-    if (sites.length < __V2_MAX_SITES) {
-      const occupied = __buildOccupiedSet(spawn, ctrl, sources, allStructures, sites);
-      for (let i = 0; i < sources.length; i++) {
-        const src = sources[i];
-        const hasCont = sourceContainers.some(c => c.pos.getRangeTo(src) <= 1) || sites.some(st => st.structureType === STRUCTURE_CONTAINER && st.pos.getRangeTo(src) <= 1);
-        if (hasCont) continue;
-        const pos = findSourceContainerPos(room, src, spawn, occupied);
-        if (pos && room.createConstructionSite(pos.x, pos.y, STRUCTURE_CONTAINER) === OK) {
-          mem.contPlaced = (mem.contPlaced || 0) + 1;
-          mem.spawnsByAction[8]++;
-          if (__CFG.record) console.log('R_EVT:' + JSON.stringify({t: Game.time, k: 'cont', a: 8, x: pos.x, y: pos.y, l: rcl, e: energyAvail, c: energyCap}));
-          break;
-        }
-      }
-    }
-  } else if (action === 9 && policy.trunkRoadEnabled) {
-    if (!Array.isArray(mem.roadPlan) || mem.roadPlanRemotesCount !== mem.remotes.length) {
-      mem.roadPlan = planTrunkRoads(room, spawn, ctrl, sources, mem.remotes);
-      mem.roadPlanRemotesCount = mem.remotes.length;
-      roadPlan = mem.roadPlan;
-    }
-    if (roadPlan.length > 0 && sites.length < __V2_MAX_SITES) {
-      const res = placeTrunkRoadSites(room, roadPlan, roads, sites, __V2_ROAD_BATCH, __V2_MAX_SITES);
-      if (res.placed > 0) {
-        mem.roadsPlaced = (mem.roadsPlaced || 0) + res.placed;
-        mem.spawnsByAction[9]++;
-        if (__CFG.record) console.log('R_EVT:' + JSON.stringify({t: Game.time, k: 'road', a: 9, n: res.placed, l: rcl, e: energyAvail, c: energyCap}));
-      }
-    }
-  } else if (action === 10 && sites.length < __V2_MAX_SITES) {
-    const occupied = __buildOccupiedSet(spawn, ctrl, sources, allStructures, sites);
-    if (rcl < 4 && ctrl && !upgradeContainer && !upgradeContainerSite) {
-      const pos = findUpgradeContainerPos(room, ctrl, spawn, occupied);
-      if (pos && room.createConstructionSite(pos.x, pos.y, STRUCTURE_CONTAINER) === OK) {
-        mem.contPlaced = (mem.contPlaced || 0) + 1;
-        mem.spawnsByAction[10]++;
-        if (__CFG.record) console.log('R_EVT:' + JSON.stringify({t: Game.time, k: 'ucont', a: 10, x: pos.x, y: pos.y, l: rcl, e: energyAvail, c: energyCap}));
-      }
-    } else if (rcl >= 4 && !storage && !storageSite) {
-      const pos = findStoragePos(room, spawn, occupied);
-      if (pos && isContainerSpotSafe(room, pos.x, pos.y, occupied) && room.createConstructionSite(pos.x, pos.y, STRUCTURE_STORAGE) === OK) {
-        mem.storagePlaced = (mem.storagePlaced || 0) + 1;
-        mem.spawnsByAction[10]++;
-        if (__CFG.record) console.log('R_EVT:' + JSON.stringify({t: Game.time, k: 'storage', a: 10, x: pos.x, y: pos.y, l: rcl, e: energyAvail, c: energyCap}));
-      }
-    }
-  } else if (action === 11) {
-    const activated = activateNextRemote(room.name, mem, __V2_MAX_REMOTES);
-    if (activated) {
-      mem.spawnsByAction[11]++;
-      if (__CFG.record) console.log('R_EVT:' + JSON.stringify({t: Game.time, k: 'remote', a: 11, rm: activated, l: rcl, e: energyAvail, c: energyCap}));
-    }
-  } else if (!spawn.spawning && ((action >= 1 && action <= 6) || (action >= 12 && action <= 14))) {
-    if ((action === 12 || action === 13) && mem.remotes.length === 0) activateNextRemote(room.name, mem, __V2_MAX_REMOTES);
-    const rStats = (action >= 12 && action <= 14) ? __remoteStats(mem, creeps, spawn) : [];
-    let role = null;
-    let body = null;
-    const creepMem = {w: false};
+  const infraLegal = getInfraLegalActions({
+    rcl, maxExt, maxExtCap: policy.maxExtCap, extCount: extensions.length, extSiteCount: extSites.length,
+    sitesCount: sites.length, maxSites: __V2_MAX_SITES, gameTime: Game.time, nextExtTry: mem.nextExtTry || 0,
+    homeContainerEnabled: policy.homeContainerEnabled, hasSourceWithoutContainer,
+    trunkRoadEnabled: policy.trunkRoadEnabled, hasRoadRemaining, upgradeTargetAvailable,
+    remotesCount: mem.remotes.length, maxRemotes: __V2_MAX_REMOTES, nextRemoteTry: mem.nextRemoteTry || 0, hasRemoteCandidate,
+  });
+  const seed = mixDecisionSeed(Game.time, energyAvail, mem.seq, rcl);
+  const infraAction = sampleLegalAction(logits, infraLegal, policy.actionTemp, seed, 0x2f6e2b1);
+  if (infraAction !== null && infraAction !== 0) {
+    mem.actionTicks[infraAction] = (mem.actionTicks[infraAction] || 0) + 1;
+    executeInfraAction(infraAction, {
+      room, spawn, ctrl, sources, allStructures, sites, extCount: extensions.length, extSiteCount: extSites.length,
+      roads, sourceContainers, mem, policy, rcl, energyAvail, energyCap, upgradeContainer, upgradeContainerSite,
+      storage, storageSite, now: Game.time, cfg: __CFG, roadBatch: __V2_ROAD_BATCH, maxSites: __V2_MAX_SITES, maxRemotes: __V2_MAX_REMOTES,
+    });
+  }
 
-    if (action === 1 || action === 5) role = 'harvester';
-    else if (action === 2) role = 'hauler';
-    else if (action === 3 || action === 6) role = 'upgrader';
-    else if (action === 4) role = 'builder';
-    else if (action === 12) {
-      const target = selectRemoteAssignment('remoteHarvester', rStats, energyAvail);
-      if (target) {
-        role = 'remoteHarvester';
-        creepMem.rr = target;
-        const entry = mem.remotes.find(e => e.name === target);
+  if (!spawn.spawning) {
+    const rStats = mem.remotes.length > 0 ? __remoteStats(mem, creeps, spawn) : [];
+    const localWorkers = roleCounts.harvester + roleCounts.hauler + roleCounts.upgrader + roleCounts.builder;
+    const spawnChannel = getSpawnChannelInfo({
+      energyAvail, energyCap, localWorkers, creepsCount: creeps.length, sitesCount: sites.length,
+      repairTargetsCount: repairContainers.length + repairRoads.length, remotesCount: mem.remotes.length, rStats, policy,
+    }, {buildBodyFromRecipe, selectRemoteAssignment, bodyCost: geneBodyCost});
+    const chosen = selectLockedSpawnAction({
+      logits, options: spawnChannel.options, mem, gameTime: Game.time,
+      patienceTicks: policy.spawnPatience, tau: policy.actionTemp, seed,
+    });
+    if (chosen.action !== null) mem.actionTicks[chosen.action] = (mem.actionTicks[chosen.action] || 0) + 1;
+    if (chosen.option && chosen.option.role) {
+      const opt = chosen.option;
+      let body = opt.body;
+      const creepMem = {w: false, role: opt.role};
+      if (opt.target) creepMem.rr = opt.target;
+      if (opt.action === 12 && opt.target) {
+        const entry = mem.remotes.find(e => e.name === opt.target);
         if (entry) creepMem.si = __pickSourceSlotIndex(entry, creeps);
       }
-    } else if (action === 13) {
-      const target = selectRemoteAssignment('remoteHauler', rStats, energyAvail);
-      if (target) {
-        role = 'remoteHauler';
-        creepMem.rr = target;
-      }
-    } else if (action === 14) {
-      const target = selectRemoteAssignment('reserver', rStats, energyAvail);
-      if (target) {
-        role = 'reserver';
-        creepMem.rr = target;
-      }
-    }
-
-    if (role) {
-      const budgetForAction = (action === 5 || action === 6 || action >= 12) ? energyCap : energyAvail;
-      body = buildBodyFromRecipe(role, budgetForAction, policy.recipes[role]);
-      if (role === 'harvester' && body) {
+      if (opt.role === 'harvester') {
         const carrierCount = creeps.filter(c => c.store.getCapacity && c.store.getCapacity() > 0).length;
         body = ensureBootstrapBody(body, energyAvail, {haulerCount: roleCounts.hauler, carrierCount, unfilledCount: unfilled.length});
       }
-    }
-
-    if (role && body) {
       const cost = bodyCost(body);
-      if (cost > 0 && energyAvail >= cost) {
-        creepMem.role = role;
-        const name = role[0] + mem.seq;
-        if (spawn.spawnCreep(body, name, {memory: creepMem}) === OK) {
-          mem.seq++;
-          mem.spawnsByAction[action]++;
-          if (__CFG.record) console.log('R_EVT:' + JSON.stringify({t: Game.time, k: 'spawn', a: action, r: role, b: body.length, cost, l: rcl, e: energyAvail, c: energyCap, name, rr: creepMem.rr || null}));
-        }
+      if (cost > 0 && energyAvail >= cost && spawn.spawnCreep(body, opt.role[0] + mem.seq, {memory: creepMem}) === OK) {
+        const name = opt.role[0] + mem.seq;
+        mem.seq++;
+        mem.spawnsByAction[chosen.action]++;
+        mem.pendingSpawnAction = null;
+        mem.pendingSpawnUntil = 0;
+        if (__CFG.record) console.log('R_EVT:' + JSON.stringify({t: Game.time, k: 'spawn', a: chosen.action, r: opt.role, b: body.length, cost, l: rcl, e: energyAvail, c: energyCap, name, rr: creepMem.rr || null}));
       }
     }
   }
@@ -426,7 +370,7 @@ module.exports.loop = function () {
     homeRoomName: room.name, homeRoom: room, spawn, mem, creeps, sources, activeSources,
     unfilled, drops, sourceContainers, allSourceContainers: sourceContainers,
     depositTargets, withdrawTargets, repairContainers, repairRoads, sites, ctrl, upgradeContainer,
-    homeEnergyAvailable: room.energyAvailable, policy,
+    homeEnergyAvailable: room.energyAvailable, homeEnergyCapacity: energyCap, policy,
   };
   runWorkers(workerCtx);
   if (typeof runRemoteWorkers === 'function' && (mem.remotes.length > 0 || roleCounts.remoteHarvester > 0)) runRemoteWorkers(workerCtx);
@@ -448,10 +392,10 @@ module.exports.loop = function () {
   if (Game.time === __CFG.maxTicks) {
     const cum = __cumProgress(rcl, progress);
     const bonus = (tick, mult) => (tick !== null && tick >= 1 && tick <= __CFG.maxTicks ? (__CFG.maxTicks - tick) * mult : 0);
-    const rcl2Bonus = bonus(mem.rcl2Tick, 2);
-    const rcl3Bonus = bonus(mem.rcl3Tick, 10);
-    const rcl4Bonus = bonus(mem.rcl4Tick, 25);
-    const rcl5Bonus = bonus(mem.rcl5Tick, 60);
+    const rcl2Bonus = bonus(mem.rcl2Tick, 0.05);
+    const rcl3Bonus = bonus(mem.rcl3Tick, 12);
+    const rcl4Bonus = bonus(mem.rcl4Tick, 35);
+    const rcl5Bonus = bonus(mem.rcl5Tick, 100);
     console.log('EVO_END:' + JSON.stringify({
       tick: Game.time, rcl, progress, progressTotal, cumProgress: cum,
       rcl2Bonus, rcl3Bonus, rcl4Bonus, rcl5Bonus,
@@ -466,9 +410,10 @@ module.exports.loop = function () {
       damagedRatio: Number(damagedRatio.toFixed(4)), sites: sites.length, creeps: creeps.length,
       roleCounts, spawnsByAction: mem.spawnsByAction, actionTicks: mem.actionTicks, totalSpawned: mem.seq,
       policyInfo: {
-        recipes: policy.recipes, placement: policy.placement, maxExtRatio: Number(policy.maxExtRatio.toFixed(4)),
+        recipes: policy.recipes, placement: policy.placement, maxExtCap: policy.maxExtCap, maxExtRatio: Number(policy.maxExtRatio.toFixed(4)),
         remoteContainerEnabled: policy.remoteContainerEnabled, homeContainerEnabled: policy.homeContainerEnabled,
         trunkRoadEnabled: policy.trunkRoadEnabled, upgradeDeliveryBias: Number(policy.upgradeDeliveryBias.toFixed(4)),
+        actionTemp: Number(policy.actionTemp.toFixed(4)), spawnPatience: policy.spawnPatience, spawnReserveRatio: Number(policy.spawnReserveRatio.toFixed(4)),
       },
     }));
   }

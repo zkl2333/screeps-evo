@@ -80,10 +80,10 @@ export function computeScore({
 }) {
   const cum = cumulativeProgress(rcl, progress);
   const bonus = (tick, mult) => (tick !== null && tick >= 1 && tick <= maxTicks ? (maxTicks - tick) * mult : 0);
-  const rcl2Bonus = bonus(rcl2Tick, 2);
-  const rcl3Bonus = bonus(rcl3Tick, 10);
-  const rcl4Bonus = bonus(rcl4Tick, 25);
-  const rcl5Bonus = bonus(rcl5Tick, 60);
+  const rcl2Bonus = bonus(rcl2Tick, 0.05);
+  const rcl3Bonus = bonus(rcl3Tick, 12);
+  const rcl4Bonus = bonus(rcl4Tick, 35);
+  const rcl5Bonus = bonus(rcl5Tick, 100);
   return {
     cumProgress: cum,
     rcl2Bonus,
@@ -154,18 +154,17 @@ export const WEIGHT_COUNT = netWeightCount(NET); // 1079（纯 MLP）
 export const GENOME_WEIGHT_COUNT = WEIGHT_COUNT + GENE_COUNT; // 1101（MLP + 22 策略基因）
 
 export function computeStage1Score(run) {
-  const remoteBonus = Math.min(5000, Math.max(0, run.remoteEnergyDelivered || 0) * 1.5);
-  return (run.score || 0) + remoteBonus;
+  return run.score || 0;
 }
 
 export const ACTION_LABELS = [
-  '按兵不动（攒能量）',
-  '孵化小号 harvester（200）',
-  '孵化小号 hauler（200）',
-  '孵化小号 upgrader（200）',
-  '孵化小号 builder（200）',
-  '满配孵化大号 harvester（≤1800）',
-  '满配孵化大号 upgrader（≤1800）',
+  '母巢待命蓄能',
+  '现钱孵化 harvester',
+  '按容量预算孵化 hauler',
+  '现钱孵化 upgrader',
+  '按容量预算孵化 builder',
+  '按容量预算孵化 harvester',
+  '按容量预算孵化 upgrader',
   '放置 1 个扩展工地',
   '放置主房矿点容器工地',
   '铺设一段主干路（≤4格）',
@@ -251,6 +250,56 @@ export function mutateGaussian(weights, rng, rate, sigma) {
   return out;
 }
 
+export function crossoverGenome(a, b, rng, netSpec = NET) {
+  const len = Math.min(a.length, b.length);
+  const mlpCount = Math.min(netWeightCount(netSpec), len);
+  const child = new Array(len);
+  const {inSize, hiddenSize, outSize} = netSpec;
+  const b1Off = inSize * hiddenSize;
+  const w2Off = b1Off + hiddenSize;
+  const b2Off = w2Off + hiddenSize * outSize;
+  for (let j = 0; j < hiddenSize; j++) {
+    const fromA = rng() < 0.5;
+    const src = fromA ? a : b;
+    for (let i = 0; i < inSize; i++) {
+      const idx = j * inSize + i;
+      if (idx < mlpCount) child[idx] = src[idx];
+    }
+    if (b1Off + j < mlpCount) child[b1Off + j] = src[b1Off + j];
+    for (let k = 0; k < outSize; k++) {
+      const idx = w2Off + k * hiddenSize + j;
+      if (idx < mlpCount) child[idx] = src[idx];
+    }
+  }
+  for (let k = 0; k < outSize && b2Off + k < mlpCount; k++) {
+    child[b2Off + k] = (rng() < 0.5 ? a : b)[b2Off + k];
+  }
+  for (let i = mlpCount; i < len; i++) {
+    if (rng() < 0.5) {
+      const alpha = -0.15 + 1.3 * rng();
+      child[i] = Math.max(-6, Math.min(6, Number((alpha * a[i] + (1 - alpha) * b[i]).toFixed(5))));
+    } else {
+      child[i] = (rng() < 0.5 ? a : b)[i];
+    }
+  }
+  return child;
+}
+
+export function mutateGenome(weights, rng, rate, sigma, netSpec = NET) {
+  const out = weights.slice();
+  const mlpCount = netWeightCount(netSpec);
+  const tailRate = Math.min(0.45, Math.max(0.18, rate * 2.5));
+  const tailSigma = Math.max(0.25, sigma * 1.15);
+  for (let i = 0; i < out.length; i++) {
+    const isGene = i >= mlpCount;
+    if (rng() < (isGene ? tailRate : rate)) {
+      const s = isGene ? tailSigma : sigma;
+      out[i] = Math.max(-6, Math.min(6, Number((out[i] + gaussian(rng) * s).toFixed(5))));
+    }
+  }
+  return out;
+}
+
 function stripExports(src) {
   return src
     .replace(/^module\.exports\s*=\s*\{[\s\S]*?\};?\s*$/gm, '')
@@ -258,6 +307,7 @@ function stripExports(src) {
 }
 
 const genomeSrc = readFileSync(resolve(PROJECT_ROOT, 'src/genome.js'), 'utf8');
+const actionMaskSrc = readFileSync(resolve(PROJECT_ROOT, 'src/action-mask.js'), 'utf8');
 const placementSrc = readFileSync(resolve(PROJECT_ROOT, 'src/placement.js'), 'utf8');
 const plannerSrc = readFileSync(resolve(PROJECT_ROOT, 'src/planner-v2.js'), 'utf8');
 const workerSrc = readFileSync(resolve(PROJECT_ROOT, 'src/worker-roles.js'), 'utf8');
@@ -269,9 +319,9 @@ const commanderSrc = readFileSync(resolve(PROJECT_ROOT, 'src/commander-bot.js'),
  */
 export function buildBotBundle(weights, cfg = {}, netSpec = NET) {
   const expected = netWeightCount(netSpec);
-  const validLen = Array.isArray(weights) && (weights.length === expected || weights.length === expected + GENE_COUNT);
-  if (!validLen) {
-    throw new Error(`weights length mismatch: expected ${expected} or ${expected + GENE_COUNT} for topology ${netSpec.inSize}->${netSpec.hiddenSize}->${netSpec.outSize}, got ${Array.isArray(weights) ? weights.length : typeof weights}`);
+  const validLengths = [expected, expected + 22, expected + GENE_COUNT];
+  if (!Array.isArray(weights) || !validLengths.includes(weights.length)) {
+    throw new Error(`weights length mismatch: expected ${validLengths.join(' or ')} for topology ${netSpec.inSize}->${netSpec.hiddenSize}->${netSpec.outSize}, got ${Array.isArray(weights) ? weights.length : typeof weights}`);
   }
   const fullCfg = {
     maxTicks: MAX_TICKS,
@@ -284,6 +334,7 @@ export function buildBotBundle(weights, cfg = {}, netSpec = NET) {
     `const __WEIGHTS = ${JSON.stringify(weights)};`,
     `const __CFG = ${JSON.stringify(fullCfg)};`,
     stripExports(genomeSrc),
+    stripExports(actionMaskSrc),
     stripExports(placementSrc),
     stripExports(plannerSrc),
     stripExports(workerSrc),

@@ -49,15 +49,16 @@ describe('scoring functions', () => {
   it('computes computeScore with RCL2/RCL3 speed bonuses and boundary handling', () => {
     const s1 = computeScore({rcl: 2, progress: 1000, rcl2Tick: 500, rcl3Tick: null, maxTicks: 3000});
     assert.equal(s1.cumProgress, 1200);
-    assert.equal(s1.rcl2Bonus, 5000);
+    assert.equal(s1.rcl2Bonus, 125);
     assert.equal(s1.rcl3Bonus, 0);
-    assert.equal(s1.score, 6200);
+    assert.equal(s1.score, 1325);
 
     const s2 = computeScore({rcl: 3, progress: 500, rcl2Tick: 400, rcl3Tick: 2000, maxTicks: 3000});
     assert.equal(s2.cumProgress, 45700);
-    assert.equal(s2.rcl2Bonus, 5200);
-    assert.equal(s2.rcl3Bonus, 10000);
-    assert.equal(s2.score, 60900);
+    assert.equal(s2.rcl2Bonus, 130);
+    assert.equal(s2.rcl3Bonus, 12000);
+    assert.equal(s2.score, 57830);
+    assert.ok(s2.rcl2Bonus < s2.cumProgress * 0.01, 'RCL2 早达分不得掩盖真实控制器能量进度');
 
     // Out-of-range milestone ticks yield zero bonus
     const s3 = computeScore({rcl: 2, progress: 100, rcl2Tick: 0, rcl3Tick: 3001, maxTicks: 3000});
@@ -66,7 +67,7 @@ describe('scoring functions', () => {
     assert.equal(s3.score, 300);
   });
 
-  it('computes RCL4 (x25) and RCL5 (x60) speed bonuses accurately on 15000-tick runs', () => {
+  it('computes RCL4 (x35) and RCL5 (x100) speed bonuses accurately on 15000-tick runs', () => {
     const res = computeScore({
       rcl: 5,
       progress: 1200,
@@ -77,10 +78,10 @@ describe('scoring functions', () => {
       maxTicks: 15000,
     });
     const expectedCum = 200 + 45000 + 135000 + 405000 + 1200;
-    const expectedR2 = (15000 - 500) * 2;
-    const expectedR3 = (15000 - 2500) * 10;
-    const expectedR4 = (15000 - 7000) * 25;
-    const expectedR5 = (15000 - 12000) * 60;
+    const expectedR2 = (15000 - 500) * 0.05;
+    const expectedR3 = (15000 - 2500) * 12;
+    const expectedR4 = (15000 - 7000) * 35;
+    const expectedR5 = (15000 - 12000) * 100;
     assert.equal(res.cumProgress, expectedCum);
     assert.equal(res.rcl2Bonus, expectedR2);
     assert.equal(res.rcl3Bonus, expectedR3);

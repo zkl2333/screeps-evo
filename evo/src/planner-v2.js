@@ -341,7 +341,63 @@ function computeDamagedRatio(rooms) {
   return total > 0 ? clamp01(damaged / total) : 0;
 }
 
+function executeInfraAction(action, ctx) {
+  const {room, spawn, ctrl, sources, allStructures, sites, roads, sourceContainers, mem, policy, rcl, energyAvail, energyCap, now, cfg} = ctx;
+  const occ = new Set();
+  if (spawn) occ.add(tileKey(spawn.pos.x, spawn.pos.y));
+  for (const s of allStructures) if (s.structureType !== STRUCTURE_ROAD) occ.add(tileKey(s.pos.x, s.pos.y));
+  for (const s of sites) occ.add(tileKey(s.pos.x, s.pos.y));
+  if (ctrl) occ.add(tileKey(ctrl.pos.x, ctrl.pos.y));
+  for (const s of sources) occ.add(tileKey(s.pos.x, s.pos.y));
+  const ev = obj => { if (cfg.record) console.log('R_EVT:' + JSON.stringify(obj)); };
+  const logBase = {t: now, l: rcl, e: energyAvail, c: energyCap};
+  if (action === 7) {
+    const pos = findExtensionPos(room, spawn, occ, {weights: policy.placement, sources, ctrl, activeRemoteNames: mem.remotes.map(e => e.name)});
+    mem.nextExtTry = now + (pos ? 5 : 50);
+    if (pos && room.createConstructionSite(pos.x, pos.y, STRUCTURE_EXTENSION) === OK) {
+      mem.extPlaced++;
+      mem.spawnsByAction[7]++;
+      ev({...logBase, k: 'ext', a: 7, x: pos.x, y: pos.y, n: ctx.extCount + ctx.extSiteCount + 1});
+    }
+  } else if (action === 8) {
+    for (let i = 0; i < sources.length; i++) {
+      const src = sources[i];
+      if (sourceContainers.some(c => c.pos.getRangeTo(src) <= 1) || sites.some(st => st.structureType === STRUCTURE_CONTAINER && st.pos.getRangeTo(src) <= 1)) continue;
+      const pos = findSourceContainerPos(room, src, spawn, occ);
+      if (pos && room.createConstructionSite(pos.x, pos.y, STRUCTURE_CONTAINER) === OK) {
+        mem.contPlaced = (mem.contPlaced || 0) + 1;
+        mem.spawnsByAction[8]++;
+        ev({...logBase, k: 'cont', a: 8, x: pos.x, y: pos.y});
+        break;
+      }
+    }
+  } else if (action === 9) {
+    const res = placeTrunkRoadSites(room, mem.roadPlan, roads, sites, ctx.roadBatch, ctx.maxSites);
+    if (res.placed > 0) {
+      mem.roadsPlaced = (mem.roadsPlaced || 0) + res.placed;
+      mem.spawnsByAction[9]++;
+      ev({...logBase, k: 'road', a: 9, n: res.placed});
+    }
+  } else if (action === 10) {
+    const isU = rcl < 4 && ctrl && !ctx.upgradeContainer && !ctx.upgradeContainerSite;
+    const pos = isU ? findUpgradeContainerPos(room, ctrl, spawn, occ) : (!ctx.storage && !ctx.storageSite ? findStoragePos(room, spawn, occ) : null);
+    const type = isU ? STRUCTURE_CONTAINER : STRUCTURE_STORAGE;
+    if (pos && (isU || isContainerSpotSafe(room, pos.x, pos.y, occ)) && room.createConstructionSite(pos.x, pos.y, type) === OK) {
+      if (isU) mem.contPlaced = (mem.contPlaced || 0) + 1; else mem.storagePlaced = (mem.storagePlaced || 0) + 1;
+      mem.spawnsByAction[10]++;
+      ev({...logBase, k: isU ? 'ucont' : 'storage', a: 10, x: pos.x, y: pos.y});
+    }
+  } else if (action === 11) {
+    const activated = activateNextRemote(room.name, mem, ctx.maxRemotes);
+    if (activated) {
+      mem.spawnsByAction[11]++;
+      ev({...logBase, k: 'remote', a: 11, rm: activated});
+    } else mem.nextRemoteTry = now + 200;
+  }
+}
+
 export {
+  executeInfraAction,
   clamp01,
   tileKey,
   bodyCost,
