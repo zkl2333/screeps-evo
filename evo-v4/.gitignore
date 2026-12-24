@@ -1,0 +1,3 @@
+data/*-ckpt.json
+data/checkpoint-*.json
+*.log

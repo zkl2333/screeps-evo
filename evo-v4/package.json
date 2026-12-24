@@ -1,0 +1,14 @@
+{
+  "name": "screeps-evo-v4",
+  "version": "0.1.0",
+  "description": "Roleless continuous-body and 1-foot-3-hand concurrent neuroevolution prototype on krebs.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "evolve": "node scripts/evolve.mjs --seeds 3,2 --pop 24 --elites 4 --immigrants 4 --gens 6 --ticks 4000 --stage1-ticks 2000 --stage1-keep 6 --workers 8 --out data/v4-pilot.json --checkpoint-out data/v4-pilot-ckpt.json"
+  }
+}
