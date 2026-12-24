@@ -30,6 +30,13 @@ import {
   seedPopulationFromWarmStart,
   widenWeights,
 } from '../src/checkpoint.js';
+import {
+  buildNewcomerEvalList,
+  finalizeGenerationRanked,
+  pickNextCarriedElites,
+  resolveCarriedElites,
+  selectNewcomerPromotions,
+} from '../src/selection.js';
 
 const SCRATCH_ROOT = process.env.SCREEPS_EVO_TMP
   ? resolve(process.env.SCREEPS_EVO_TMP, 'evo-tmp')
@@ -284,6 +291,7 @@ async function main() {
   let priorElapsedSec = 0;
   let warmStartLabel = null;
   let resumedFromLabel = null;
+  let carriedState = null;
 
   if (args.resume) {
     const resumeFile = resolve(process.cwd(), args.resume);
@@ -314,6 +322,9 @@ async function main() {
     priorElapsedSec = ckpt.elapsedSec ?? 0;
     warmStartLabel = ckpt.warmStartFrom ?? null;
     resumedFromLabel = basename(resumeFile);
+    if (Array.isArray(ckpt.carriedElites)) {
+      carriedState = {elites: ckpt.carriedElites, meta: ckpt.carriedMeta || {world, maxTicks, trainSeeds}};
+    }
     console.log(
       `已从断点恢复: ${resumedFromLabel}（已完成第 ${startGen - 1} 代 -> 续训至第 ${generations} 代，` +
       `世界 ${world}，种群 ${population}，拓扑 ${topology.inSize}->${topology.hiddenSize}->${topology.outSize}）`
@@ -377,37 +388,36 @@ async function main() {
 
   for (let gen = startGen; gen <= generations; gen++) {
     const gStart = Date.now();
+    const currentMeta = {world, maxTicks, trainSeeds};
+    const carried = resolveCarriedElites({
+      pop, elites, carriedElites: carriedState && carriedState.elites,
+      carriedMeta: carriedState && carriedState.meta, currentMeta,
+    }) || [];
+    const newcomers = buildNewcomerEvalList(pop, carried);
     let ranked;
 
     if (useTwoStage) {
-      // Stage 1: fast screening across full population
-      const s1Bundles = pop.map(w => buildBotBundle(w, {maxTicks: stage1Ticks, record: false}, topology));
+      const s1Bundles = newcomers.map(n => buildBotBundle(n.weights, {maxTicks: stage1Ticks, record: false}, topology));
       const s1Tasks = [];
-      for (let i = 0; i < population; i++) {
-        for (const seed of trainSeeds) {
-          s1Tasks.push(() => runOneEval(s1Bundles[i], seed, stage1Ticks, world));
-        }
+      for (let i = 0; i < newcomers.length; i++) {
+        for (const seed of trainSeeds) s1Tasks.push(() => runOneEval(s1Bundles[i], seed, stage1Ticks, world));
       }
       const s1Evals = await runPool(s1Tasks, workers);
       totalRuns += s1Evals.length;
 
       const s1Scored = [];
-      for (let i = 0; i < population; i++) {
+      for (let i = 0; i < newcomers.length; i++) {
         const runs = s1Evals.slice(i * trainSeeds.length, (i + 1) * trainSeeds.length);
         for (const r of runs) totalErrors += r.errors || 0;
-        s1Scored.push(summarizeCandidate(i, pop[i], runs, 1, stage1Ticks));
+        s1Scored.push(summarizeCandidate(i, newcomers[i].weights, runs, 1, stage1Ticks));
       }
       s1Scored.sort((a, b) => b.meanScore - a.meanScore);
 
-      // Stage 2: promote top effectiveKeep to full horizon
-      const promoted = s1Scored.slice(0, effectiveKeep);
-      const eliminated = s1Scored.slice(effectiveKeep);
+      const {promoted, eliminated} = selectNewcomerPromotions(s1Scored, Math.min(effectiveKeep, newcomers.length));
       const s2Tasks = [];
       for (let p = 0; p < promoted.length; p++) {
         const bundle = buildBotBundle(promoted[p].weights, {maxTicks, record: false}, topology);
-        for (const seed of trainSeeds) {
-          s2Tasks.push(() => runOneEval(bundle, seed, maxTicks, world));
-        }
+        for (const seed of trainSeeds) s2Tasks.push(() => runOneEval(bundle, seed, maxTicks, world));
       }
       const s2Evals = await runPool(s2Tasks, workers);
       totalRuns += s2Evals.length;
@@ -418,27 +428,27 @@ async function main() {
         for (const r of runs) totalErrors += r.errors || 0;
         s2Scored.push(summarizeCandidate(promoted[p].idx, promoted[p].weights, runs, 2, maxTicks));
       }
-
-      // Enforce strict Successive Halving isolation invariant
-      ranked = rankTwoStageCandidates([...s2Scored, ...eliminated]);
+      ranked = finalizeGenerationRanked({
+        carried, fullHorizonScored: s2Scored, stage1Eliminated: eliminated, rankTwoStage: rankTwoStageCandidates,
+      });
     } else {
-      const bundles = pop.map(w => buildBotBundle(w, {maxTicks, record: false}, topology));
+      const bundles = newcomers.map(n => buildBotBundle(n.weights, {maxTicks, record: false}, topology));
       const tasks = [];
-      for (let i = 0; i < population; i++) {
-        for (const seed of trainSeeds) {
-          tasks.push(() => runOneEval(bundles[i], seed, maxTicks, world));
-        }
+      for (let i = 0; i < newcomers.length; i++) {
+        for (const seed of trainSeeds) tasks.push(() => runOneEval(bundles[i], seed, maxTicks, world));
       }
       const evals = await runPool(tasks, workers);
       totalRuns += evals.length;
 
-      const scored = [];
-      for (let i = 0; i < population; i++) {
+      const freshScored = [];
+      for (let i = 0; i < newcomers.length; i++) {
         const runs = evals.slice(i * trainSeeds.length, (i + 1) * trainSeeds.length);
         for (const r of runs) totalErrors += r.errors || 0;
-        scored.push(summarizeCandidate(i, pop[i], runs, 2, maxTicks));
+        freshScored.push(summarizeCandidate(i, newcomers[i].weights, runs, 2, maxTicks));
       }
-      ranked = rankTwoStageCandidates(scored);
+      ranked = finalizeGenerationRanked({
+        carried, fullHorizonScored: freshScored, stage1Eliminated: [], rankTwoStage: rankTwoStageCandidates,
+      });
     }
 
     if (gen === 1 && !gen1Typical) {
@@ -477,6 +487,7 @@ async function main() {
     const gSec = ((Date.now() - gStart) / 1000).toFixed(1);
     console.log(
       `Gen ${String(gen).padStart(2, '0')}/${generations} | ` +
+      `直通 ${carried.length}/新人 ${newcomers.length} | ` +
       `最高 ${best.meanScore.toFixed(0).padStart(7)} (进度 ${best.meanCumProgress.toFixed(0)}, RCL${best.maxRcl}, ` +
       `R3=${best.meanRcl3Tick ?? '-'}, R4=${best.meanRcl4Tick ?? '-'}, R5=${best.meanRcl5Tick ?? '-'}) | ` +
       `Top${elites}=${eliteAvg.toFixed(0).padStart(7)} | 基建(容${maxConts}/路${maxRoads}/外${maxRem}) | ` +
@@ -505,9 +516,11 @@ async function main() {
       bestWeights: best.weights,
     });
 
-    // Breed next population (lossless resume safe)
+    // Breed next population (lossless resume safe): carriedElites 与 nextPop 精英前缀严格一一对应
+    const nextCarried = pickNextCarriedElites(ranked, elites);
+    carriedState = {elites: nextCarried.map(e => ({...e})), meta: {world, maxTicks, trainSeeds: trainSeeds.slice()}};
     const nextPop = [];
-    for (let i = 0; i < elites; i++) nextPop.push(ranked[i].weights.slice());
+    for (let i = 0; i < elites; i++) nextPop.push((nextCarried[i] || ranked[i]).weights.slice());
     for (let i = 0; i < immigrants; i++) nextPop.push(randomWeights(rng, 0.7, wCount));
     while (nextPop.length < population) {
       const p1 = tournamentPick(ranked, rng, 3);
@@ -542,6 +555,8 @@ async function main() {
       globalBest,
       gen1Typical,
       history,
+      carriedElites: carriedState ? carriedState.elites : null,
+      carriedMeta: carriedState ? carriedState.meta : null,
     });
   }
 

@@ -681,3 +681,107 @@ describe('v3-step3 选址失败冷却与全高墙带回归', () => {
     assert.ok(mem.nextContTry >= 150, 'executeInfraAction(8) 放置失败必须写入 nextContTry 冷却');
   });
 });
+
+import {
+  resolveCarriedElites,
+  buildNewcomerEvalList,
+  selectNewcomerPromotions,
+  finalizeGenerationRanked,
+  pickNextCarriedElites,
+} from '../src/selection.js';
+
+describe('v3-step3 进化器赛制修复：精英确定性直通 + 纯新人满额海选晋级', () => {
+  const META = {world: '3x3', maxTicks: 10000, trainSeeds: [3, 2, 7]};
+  const rankTwo = (arr) => arr.slice().sort((a, b) => {
+    if ((a.stage ?? 1) !== (b.stage ?? 1)) return (b.stage ?? 1) - (a.stage ?? 1);
+    return b.meanScore - a.meanScore;
+  });
+
+  function mkCarried(n = 4) {
+    return Array.from({length: n}, (_, i) => ({
+      weights: [1000 + i, i + 1], stage: 2, meanScore: 20000 + i * 1000, meanCumProgress: 18000,
+      runs: [{seed: 3, score: 20000}], maxRcl: 2,
+    }));
+  }
+
+  it('红线 1：Stage 1 垫底的慢热长线精英直通合并后仍稳居 ranked[0]，跨代最高单调不降', () => {
+    // 慢热长线精英 10k 均分 50,000 最高，若重跑 Stage 1 只有 3,400t 分数 100 会垫底
+    const slowElite = {weights: [999, 1], stage: 2, meanScore: 50000, meanCumProgress: 48000, runs: [{seed: 3, score: 50000}]};
+    const others = mkCarried(3);
+    const carriedInput = [slowElite, ...others];
+    const pop = [slowElite.weights, ...others.map(o => o.weights), ...Array.from({length: 16}, (_, i) => [2000 + i, i])];
+
+    const carried = resolveCarriedElites({pop, elites: 4, carriedElites: carriedInput, carriedMeta: META, currentMeta: META});
+    assert.ok(carried && carried.length === 4, '有效精英缓存应命中直通');
+    const newcomers = buildNewcomerEvalList(pop, carried);
+    assert.equal(newcomers.length, 16, '只有 16 个新人进入 Stage 1');
+
+    const s1Scored = newcomers.map((n, i) => ({weights: n.weights, stage: 1, meanScore: 10000 - i * 100, meanCumProgress: 5000, runs: []}));
+    const {promoted, eliminated} = selectNewcomerPromotions(s1Scored, 6);
+    assert.equal(promoted.length, 6);
+    assert.equal(eliminated.length, 10);
+    assert.ok(promoted.every(p => newcomers.some(n => n.weights === p.weights)), '晋级者 100% 纯新人');
+
+    const s2Scored = promoted.map((p, i) => ({...p, stage: 2, meanScore: 30000 - i * 500, meanCumProgress: 25000, runs: [{seed: 3, score: 30000}]}));
+    const ranked = finalizeGenerationRanked({carried, fullHorizonScored: s2Scored, stage1Eliminated: eliminated, rankTwoStage: rankTwo});
+    assert.equal(ranked[0].weights, slowElite.weights, '慢热长线精英必须凭 10k 真实均分稳居 ranked[0]');
+    assert.equal(ranked[0].meanScore, 50000);
+    assert.equal(ranked[0].stage, 2);
+    assert.ok(ranked.findIndex(r => r.meanScore === 50000) === 0);
+    const st2Count = ranked.filter(r => r.stage === 2).length;
+    assert.equal(st2Count, 4 + 6, 'stage===2 共 4 老精英 + 6 新决赛选手');
+    ranked.forEach((r, i) => assert.equal(r.idx, i, 'idx 重新干净赋值'));
+  });
+
+  it('红线 2：pop=20/elites=4/keep=6 时 Stage1 仅 16 新人、Stage2 仅 6 新人满额进决赛，nextPop 与缓存一一对应', () => {
+    const carried = mkCarried(4);
+    const pop = [...carried.map(c => c.weights), ...Array.from({length: 16}, (_, i) => [5000 + i, i * 2])];
+    const evalCalls = {s1: 0, s2: 0};
+
+    const matched = resolveCarriedElites({pop, elites: 4, carriedElites: carried, carriedMeta: META, currentMeta: META});
+    const newcomers = buildNewcomerEvalList(pop, matched);
+    assert.equal(newcomers.length, 16);
+
+    // 模拟真实两段式执行对 evaluator 的调用次数
+    const s1Runs = newcomers.map(n => { evalCalls.s1 += META.trainSeeds.length; return {weights: n.weights, stage: 1, meanScore: 1000 + (n.weights[0] - 5000) * 10, runs: []}; });
+    const {promoted, eliminated} = selectNewcomerPromotions(s1Runs.sort((a, b) => b.meanScore - a.meanScore), 6);
+    evalCalls.s2 += promoted.length * META.trainSeeds.length;
+    assert.equal(evalCalls.s1, 16 * 3, 'Stage 1 只跑 16×3=48 局新人');
+    assert.equal(evalCalls.s2, 6 * 3, 'Stage 2 只跑 6×3=18 局新人，老精英零重复评测');
+    assert.equal(promoted.length, 6);
+
+    const s2Scored = promoted.map((p, i) => ({...p, stage: 2, meanScore: 25000 - i * 1000, runs: [{seed: 3, score: 25000}]}));
+    const ranked = finalizeGenerationRanked({carried: matched, fullHorizonScored: s2Scored, stage1Eliminated: eliminated, rankTwoStage: rankTwo});
+    assert.equal(ranked.filter(r => r.stage === 2).length, 10);
+
+    const nextCarried = pickNextCarriedElites(ranked, 4);
+    assert.equal(nextCarried.length, 4);
+    const nextPop = nextCarried.map(e => e.weights.slice());
+    assert.deepEqual(nextPop.map(w => w[0]), nextCarried.map(e => e.weights[0]), 'nextPop 精英前缀与缓存严格同序对应');
+    // 下代再用 nextPop + nextCarried 可继续命中缓存
+    const nextMatched = resolveCarriedElites({pop: [...nextPop, ...pop.slice(4)], elites: 4, carriedElites: nextCarried, carriedMeta: META, currentMeta: META});
+    assert.ok(nextMatched && nextMatched.length === 4);
+
+    // 非两段式全量直跑同样跳过老精英重复评测
+    const nonTsNewcomers = buildNewcomerEvalList(pop, matched);
+    assert.equal(nonTsNewcomers.length, 16);
+  });
+
+  it('红线 3：旧 checkpoint 缺 carriedElites 或 meta/权重不匹配时优雅降级全量重评不报错', () => {
+    const pop = Array.from({length: 20}, (_, i) => [i + 1, i]);
+    for (const bad of [undefined, null, [], [1, 2]]) {
+      const res = resolveCarriedElites({pop, elites: 4, carriedElites: bad, carriedMeta: META, currentMeta: META});
+      assert.equal(res, null);
+      assert.equal(buildNewcomerEvalList(pop, res).length, 20, '降级后 20 人全量评测');
+    }
+    // meta 不匹配回退
+    const car = mkCarried(4);
+    const popMatch = [...car.map(c => c.weights), ...pop];
+    assert.equal(resolveCarriedElites({pop: popMatch, elites: 4, carriedElites: car, carriedMeta: {...META, maxTicks: 15000}, currentMeta: META}), null);
+    assert.equal(resolveCarriedElites({pop: popMatch, elites: 4, carriedElites: car, carriedMeta: META, currentMeta: {...META, world: '2x2'}}), null);
+    assert.equal(resolveCarriedElites({pop: popMatch, elites: 4, carriedElites: car, carriedMeta: META, currentMeta: {...META, trainSeeds: [3, 2, 8]}}), null);
+    // 权重顺序错位也回退，绝不张冠李戴
+    const wrongOrderPop = [...popMatch.slice(0, 4).reverse(), ...popMatch.slice(4)];
+    assert.equal(resolveCarriedElites({pop: wrongOrderPop, elites: 4, carriedElites: car, carriedMeta: META, currentMeta: META}), null);
+  });
+});
