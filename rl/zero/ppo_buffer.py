@@ -137,6 +137,7 @@ class PPOConfig:
     target_kl: float = 0.05
     detach_critic_trunk: bool = True
     adv_std_floor: float = 0.3
+    amp_bf16: bool = False
 
 
 @dataclass
@@ -155,3 +156,4 @@ class PPOLossStats:
     bc_last_room_h: torch.Tensor | None
     bc_last_creep_h: torch.Tensor | None
     head_ents: torch.Tensor | None = None
+    head_ent_active: torch.Tensor | None = None

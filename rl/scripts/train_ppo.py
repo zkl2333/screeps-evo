@@ -31,7 +31,7 @@ from zero.learner_bc import (
 from zero.model import ScreepsZeroNet, count_parameters
 from zero.ppo_actor import HeadTemps, ZeroActorCritic
 from zero.ppo_body import PPO_HEAD_NAMES
-from zero.ppo_loss import DEFAULT_ENTROPY_WEIGHTS, PPOConfig, RolloutBuffer, evaluate_ppo_chunk
+from zero.ppo_loss import DEFAULT_ENTROPY_WEIGHTS, BcRefChunk, PPOConfig, RolloutBuffer, compute_bc_ref_chunk, evaluate_ppo_chunk
 from zero.reward import RewardConfig
 from zero.rollout import evaluate_seeds_parallel, summarize_eval
 from zero.schema import MAX_TICKS, N_MAX_ENTITIES, POST_RCL3_TICKS
@@ -177,6 +177,7 @@ def _collect_rollout(
     reward_cfg: RewardConfig,
     gae_lambda: float,
     device: torch.device,
+    amp_bf16: bool = False,
 ) -> tuple[dict[str, np.ndarray], torch.Tensor, torch.Tensor, dict[str, np.ndarray], torch.Tensor, torch.Tensor, np.ndarray, list[dict[str, Any]]]:
     bsz = vec.num_envs
     buf = RolloutBuffer(rollout_len, bsz)
@@ -190,7 +191,7 @@ def _collect_rollout(
 
     for t in range(rollout_len):
         rm_t = torch.from_numpy(cur_reset).to(device=device)
-        act_np, rec_np, vals, next_rh, next_ch = ac.act_batch(cur_obs, cur_rh, cur_ch, rm_t, temps, device)
+        act_np, rec_np, vals, next_rh, next_ch = ac.act_batch(cur_obs, cur_rh, cur_ch, rm_t, temps, device, amp_bf16=amp_bf16)
         batch_acts = [{k: v[b] for k, v in act_np.items()} for b in range(bsz)]
         next_obs, rew, term, trunc, infos, term_obs_list = vec.step(batch_acts)
 
@@ -224,6 +225,12 @@ def _collect_rollout(
     return data, buf.init_room_h, buf.init_creep_h, cur_obs, cur_rh, cur_ch, cur_reset, episodes
 
 
+def _to_dev_batch(arr: Any, device: torch.device) -> torch.Tensor:
+    if isinstance(arr, torch.Tensor):
+        return arr.to(device=device)
+    return torch.from_numpy(np.ascontiguousarray(arr)).to(device=device)
+
+
 def _run_ppo_update(
     ac: ZeroActorCritic,
     opt: torch.optim.Optimizer,
@@ -237,6 +244,7 @@ def _run_ppo_update(
     actor_enabled: bool = True,
     adv_norm: bool = True,
     entropy_weights: dict[str, float] | None = None,
+    use_bc_cache: bool = True,
 ) -> dict[str, float]:
     bsz, t_len = data["advantages"].shape
     adv_all = data["advantages"].astype(np.float32)
@@ -258,26 +266,48 @@ def _run_ppo_update(
         healthy_rows = wk_c.any(axis=-1) & ca_c.any(axis=-1) & mv_c.any(axis=-1)
         body_healthy = float(healthy_rows.sum() / max(1, int(row_active.sum())))
 
+    data_dev = {k: _to_dev_batch(v, device) for k, v in data.items() if k != "advantages"}
+    adv_t = torch.from_numpy(np.ascontiguousarray(adv_all, dtype=np.float32)).to(device=device)
+    use_bc = actor_enabled and cfg.kl_bc_coef > 0.0 and bc_anchor is not None
+
+    bc_refs: list[BcRefChunk] | None = None
+    if use_bc and use_bc_cache and bc_anchor is not None:
+        bc_refs = []
+        bc_rh = bc_anchor.init_room_hidden(bsz, device)
+        bc_ch = bc_anchor.init_creep_hidden(bsz, N_MAX_ENTITIES, device)
+        for c0 in range(0, t_len, cfg.chunk_len):
+            c1 = min(t_len, c0 + cfg.chunk_len)
+            ref_chunk = {k: v[:, c0:c1] for k, v in data_dev.items()}
+            ref = compute_bc_ref_chunk(
+                bc_anchor, ref_chunk, bc_rh, bc_ch, temps, ac.part_costs,
+                device=device, amp_bf16=cfg.amp_bf16,
+            )
+            bc_refs.append(ref)
+            bc_rh, bc_ch = ref.last_room_h, ref.last_creep_h
+
     pg_l, vf_l, ent_l, kl_l, akl_l, cf_l = [], [], [], [], [], []
-    hent_l: list[np.ndarray] = []
+    n_heads = len(PPO_HEAD_NAMES)
+    hent_sum = np.zeros(n_heads, dtype=np.float64)
+    hent_cnt = np.zeros(n_heads, dtype=np.float64)
+    max_err_v = 0.0
     epochs = cfg.update_epochs if actor_enabled else max(2, cfg.update_epochs)
     stop_early = False
     for ep in range(epochs):
         cur_rh = init_rh.detach().to(device=device)
         cur_ch = init_ch.detach().to(device=device)
-        bc_rh = bc_anchor.init_room_hidden(bsz, device) if bc_anchor is not None else None
-        bc_ch = bc_anchor.init_creep_hidden(bsz, N_MAX_ENTITIES, device) if bc_anchor is not None else None
+        bc_rh = bc_anchor.init_room_hidden(bsz, device) if (use_bc and bc_refs is None and bc_anchor is not None) else None
+        bc_ch = bc_anchor.init_creep_hidden(bsz, N_MAX_ENTITIES, device) if (use_bc and bc_refs is None and bc_anchor is not None) else None
 
-        for c0 in range(0, t_len, cfg.chunk_len):
+        for ci, c0 in enumerate(range(0, t_len, cfg.chunk_len)):
             c1 = min(t_len, c0 + cfg.chunk_len)
-            chunk = {k: torch.from_numpy(v[:, c0:c1]) for k, v in data.items() if k != "advantages"}
-            adv_c = torch.from_numpy(adv_all[:, c0:c1])
+            chunk = {k: v[:, c0:c1] for k, v in data_dev.items()}
             stats = evaluate_ppo_chunk(
                 ac, chunk, cur_rh, cur_ch, temps, cfg,
-                bc_anchor=bc_anchor if (actor_enabled and cfg.kl_bc_coef > 0.0) else None,
+                bc_anchor=bc_anchor if (use_bc and bc_refs is None) else None,
                 bc_init_room_h=bc_rh, bc_init_creep_h=bc_ch,
-                adv_override=adv_c, actor_enabled=actor_enabled,
+                adv_override=adv_t[:, c0:c1], actor_enabled=actor_enabled,
                 entropy_weights=entropy_weights,
+                bc_ref=(bc_refs[ci] if bc_refs is not None else None),
             )
             opt.zero_grad(set_to_none=True)
             stats.total_loss.backward()
@@ -286,19 +316,25 @@ def _run_ppo_update(
 
             cur_rh = stats.last_room_h
             cur_ch = stats.last_creep_h
-            if stats.bc_last_room_h is not None:
+            if bc_refs is None and stats.bc_last_room_h is not None:
                 bc_rh = stats.bc_last_room_h
                 bc_ch = stats.bc_last_creep_h
 
-            if stats.head_ents is not None:
-                hent_l.append(stats.head_ents.detach().cpu().numpy())
-            pg_l.append(float(stats.pg_loss.detach().cpu().item()))
-            vf_l.append(float(stats.vf_loss.detach().cpu().item()))
-            ent_l.append(float(stats.entropy.detach().cpu().item()))
-            kl_l.append(float(stats.kl_bc.detach().cpu().item()))
-            akl_v = float(stats.approx_kl.detach().cpu().item())
+            parts = [torch.stack([stats.pg_loss, stats.vf_loss, stats.entropy, stats.kl_bc, stats.approx_kl, stats.clip_frac, stats.max_ratio_err])]
+            if stats.head_ents is not None and stats.head_ent_active is not None:
+                parts.extend([stats.head_ents, stats.head_ent_active.to(dtype=torch.float32)])
+            vec = torch.cat(parts).detach().cpu().numpy()
+            pg_l.append(float(vec[0]))
+            vf_l.append(float(vec[1]))
+            ent_l.append(float(vec[2]))
+            kl_l.append(float(vec[3]))
+            akl_v = float(vec[4])
             akl_l.append(akl_v)
-            cf_l.append(float(stats.clip_frac.detach().cpu().item()))
+            cf_l.append(float(vec[5]))
+            max_err_v = max(max_err_v, float(vec[6]))
+            if len(vec) >= 7 + 2 * n_heads:
+                hent_sum += vec[7:7 + n_heads] * vec[7 + n_heads:7 + 2 * n_heads]
+                hent_cnt += vec[7 + n_heads:7 + 2 * n_heads]
             if actor_enabled and cfg.target_kl > 0.0 and ep > 0 and akl_v > 1.5 * cfg.target_kl:
                 stop_early = True
                 break
@@ -312,14 +348,14 @@ def _run_ppo_update(
         "kl_bc": float(np.mean(kl_l)) if kl_l else 0.0,
         "akl": float(np.mean(akl_l)) if akl_l else 0.0,
         "clip": float(np.mean(cf_l)) if cf_l else 0.0,
+        "max_err": float(max_err_v),
         "adv_std": adv_std_raw,
         "val_mean": float(data["old_values"].mean()),
         "bodyHealthy": body_healthy,
     }
-    if hent_l:
-        h_mean = np.mean(np.stack(hent_l, axis=0), axis=0)
+    if actor_enabled:
         for i, name in enumerate(PPO_HEAD_NAMES):
-            out_stats[f"ent_{name}"] = float(h_mean[i])
+            out_stats[f"ent_{name}"] = float(hent_sum[i] / hent_cnt[i]) if hent_cnt[i] > 0.0 else 0.0
     return out_stats
 
 
@@ -384,6 +420,18 @@ def parse_ent_weight_overrides(raw: str) -> dict[str, float]:
     return {**DEFAULT_ENTROPY_WEIGHTS, **out}
 
 
+def build_head_temps(rollout_temps: str | list[float] | tuple[float, ...], body_temp: float | None = None) -> HeadTemps:
+    """按 --rollout-temps 构造 HeadTemps；--body-temp 仅覆盖 body 头，不连带 spawn_dir / spawn_ptr。"""
+    rt = [float(x) for x in rollout_temps.split(",")] if isinstance(rollout_temps, str) else [float(x) for x in rollout_temps]
+    assert len(rt) == 5, "--rollout-temps 需要 5 个逗号分隔浮点数：mv/wk/pt,spawn,build,body,bxy"
+    body_t = float(body_temp) if body_temp is not None else rt[3]
+    return HeadTemps(
+        move=rt[0], work=rt[0], creep_ptr=rt[0], spawn_op=rt[1], spawn_dir=rt[3],
+        body=body_t, spawn_ptr=rt[3], tower=rt[1], link=rt[1],
+        build_type=rt[2], build_xy=rt[4], remove=rt[2],
+    )
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="M2 免 V8 并行在线 PPO 竞速训练器。")
     p.add_argument("--init-ckpt", default="checkpoints/m1_bc_best.pt")
@@ -421,7 +469,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--eval-workers", type=int, default=4)
     p.add_argument("--eval-temps", default="0.0,0.0,0.0,0.0,0.0", help="all,spawn,build,body,bxy")
     p.add_argument("--rollout-temps", default="0.8,0.6,0.7,0.25,0.6", help="mv/wk/pt,spawn,build,body,bxy")
-    p.add_argument("--body-temp", type=float, default=None, help="显式覆盖 body_seq 采样温度（rollout 与 TBPTT 共享）。")
+    p.add_argument("--body-temp", type=float, default=None, help="显式覆盖 body_seq 采样温度（rollout 与 TBPTT 共享，不影响 spawn_dir/spawn_ptr）。")
+    p.add_argument("--amp-bf16", dest="amp_bf16", action="store_true", default=False, help="PPO 更新前向开启 bf16 autocast（log_prob/KL/PG/V 损失仍保持 fp32）。")
+    p.add_argument("--no-amp-bf16", dest="amp_bf16", action="store_false", help="关闭 PPO 更新的 bf16 autocast（默认）。")
+    p.add_argument("--amp-bf16-sample", action="store_true", default=False, help="采样 act_batch 开启 bf16 autocast（默认关闭以保持 old_lp 精度）。")
     p.add_argument("--ent-weight-overrides", default="", help="分头归一化熵权重覆盖，如 build_xy=0.0,body_seq=0.1 或 JSON。")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--bench-seconds", type=float, default=0.0)
@@ -447,14 +498,7 @@ def main() -> None:
     train_seeds = custom_train or default_train
     val_seeds = custom_val or default_val
 
-    rt = [float(x) for x in args.rollout_temps.split(",")]
-    assert len(rt) == 5, "--rollout-temps 需要 5 个逗号分隔浮点数：mv/wk/pt,spawn,build,body,bxy"
-    body_t = float(args.body_temp) if args.body_temp is not None else rt[3]
-    temps = HeadTemps(
-        move=rt[0], work=rt[0], creep_ptr=rt[0], spawn_op=rt[1], spawn_dir=body_t,
-        body=body_t, spawn_ptr=body_t, tower=rt[1], link=rt[1],
-        build_type=rt[2], build_xy=rt[4], remove=rt[2],
-    )
+    temps = build_head_temps(args.rollout_temps, args.body_temp)
     try:
         ent_weights = parse_ent_weight_overrides(args.ent_weight_overrides)
     except (ValueError, TypeError, json.JSONDecodeError) as exc:
@@ -523,12 +567,14 @@ def main() -> None:
                 while time.perf_counter() - t_start < args.bench_seconds:
                     ts0 = time.perf_counter()
                     data, irh, ich, obs_np, rh, ch, reset_mask, _ = _collect_rollout(
-                        ac, vec, obs_np, rh, ch, reset_mask, args.rollout_len, temps, reward_cfg, 0.95, device
+                        ac, vec, obs_np, rh, ch, reset_mask, args.rollout_len, temps, reward_cfg, 0.95, device,
+                        amp_bf16=args.amp_bf16_sample,
                     )
                     ts1 = time.perf_counter()
                     cfg = PPOConfig(
                         chunk_len=args.chunk_len, update_epochs=args.update_epochs,
                         kl_bc_coef=0.0 if bc_anchor is None else args.kl_bc_start,
+                        amp_bf16=args.amp_bf16,
                     )
                     _run_ppo_update(ac, actor_opt, data, irh, ich, temps, cfg, device, bc_anchor=bc_anchor, actor_enabled=True)
                     ts2 = time.perf_counter()
@@ -555,12 +601,13 @@ def main() -> None:
                 cfg = PPOConfig(
                     clip_eps=args.clip_eps, vf_coef=args.vf_coef, ent_coef=ent_c,
                     kl_bc_coef=kl_c, chunk_len=args.chunk_len, update_epochs=args.update_epochs,
-                    gamma=reward_cfg.gamma, target_kl=args.target_kl,
+                    gamma=reward_cfg.gamma, target_kl=args.target_kl, amp_bf16=args.amp_bf16,
                 )
 
                 t0 = time.perf_counter()
                 data, irh, ich, obs_np, rh, ch, reset_mask, eps = _collect_rollout(
-                    ac, vec, obs_np, rh, ch, reset_mask, args.rollout_len, temps, reward_cfg, cfg.gae_lambda, device
+                    ac, vec, obs_np, rh, ch, reset_mask, args.rollout_len, temps, reward_cfg, cfg.gae_lambda, device,
+                    amp_bf16=args.amp_bf16_sample,
                 )
                 t1 = time.perf_counter()
                 for param in ac.policy.parameters():

@@ -9,10 +9,10 @@ import torch
 from zero.heads import safe_masked_log_softmax
 from zero.model import ScreepsZeroNet
 from zero.schema import (
-    BODY_PARTS,
     BODY_SEQ_VOCAB_SIZE,
     BODY_STOP_TOKEN,
     MAX_CREEP_SIZE,
+    NUM_BODY_PARTS,
     WORK_OP_RANGE,
     WORK_OPS,
 )
@@ -73,6 +73,25 @@ class HeadTemps:
         return max(1e-3, float(t_map[name]))
 
 
+def masked_cat_eval_from_logp(
+    log_p: torch.Tensor,
+    mask: torch.Tensor,
+    action: torch.Tensor,
+    valid: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """由已算好的 fp32 log_p 计算 (logp, 归一化熵, active, log_p)，避免重复 softmax。"""
+    mask_b = mask.to(dtype=torch.bool)
+    k_valid = mask_b.sum(dim=-1)
+    active = valid.to(dtype=torch.bool) & (k_valid > 1)
+    act_c = action.to(dtype=torch.long).clamp(min=0, max=log_p.shape[-1] - 1)
+    logp = log_p.gather(dim=-1, index=act_c.unsqueeze(-1)).squeeze(-1) * active.to(dtype=torch.float32)
+    probs = log_p.exp() * mask_b.to(dtype=torch.float32)
+    safe_lp = log_p.masked_fill(~mask_b, 0.0)
+    norm = torch.log(k_valid.to(dtype=torch.float32).clamp(min=2.0))
+    ent = (-(probs * safe_lp).sum(dim=-1) / norm).clamp(0.0, 1.0) * active.to(dtype=torch.float32)
+    return logp, ent, active, log_p
+
+
 def masked_cat_eval(
     logits: torch.Tensor,
     mask: torch.Tensor,
@@ -83,26 +102,15 @@ def masked_cat_eval(
     """在 float32 掩码分布下计算 (logp, 归一化熵 H/ln(K_valid), active_mask, log_probs)。候选数 <= 1 时严格置零。"""
     t_eff = max(1e-3, float(temp))
     mask_b = mask.to(dtype=torch.bool)
-    k_valid = mask_b.sum(dim=-1)
     log_p = safe_masked_log_softmax(logits.float() / t_eff, mask_b, dim=-1)
-    active = valid.to(dtype=torch.bool) & (k_valid > 1)
-    act_c = action.to(dtype=torch.long).clamp(min=0, max=logits.shape[-1] - 1)
-    logp = log_p.gather(dim=-1, index=act_c.unsqueeze(-1)).squeeze(-1) * active.to(dtype=torch.float32)
-    probs = log_p.exp() * mask_b.to(dtype=torch.float32)
-    safe_lp = log_p.masked_fill(~mask_b, 0.0)
-    norm = torch.log(k_valid.to(dtype=torch.float32).clamp(min=2.0))
-    ent = (-(probs * safe_lp).sum(dim=-1) / norm).clamp(0.0, 1.0) * active.to(dtype=torch.float32)
-    return logp, ent, active, log_p
+    return masked_cat_eval_from_logp(log_p, mask_b, action, valid)
 
 
-def sample_masked_cat(logits: torch.Tensor, mask: torch.Tensor, temp: float) -> torch.Tensor:
-    """向量化掩码采样（float32 稳定概率，返回 shape=logits.shape[:-1] long）。"""
-    orig_shape = logits.shape[:-1]
-    n_cls = logits.shape[-1]
-    t_eff = max(1e-3, float(temp))
+def sample_cat_from_logp(log_p: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """由已算好的 log_p 向量化掩码采样（与 sample_masked_cat 的概率及 RNG 行为完全一致）。"""
+    n_cls = log_p.shape[-1]
     mask_flat = mask.reshape(-1, n_cls).to(dtype=torch.bool)
-    log_p = safe_masked_log_softmax(logits.float().reshape(-1, n_cls) / t_eff, mask_flat, dim=-1)
-    probs = (log_p.exp() * mask_flat.to(dtype=torch.float32)).clamp(min=0.0)
+    probs = (log_p.reshape(-1, n_cls).exp() * mask_flat.to(dtype=torch.float32)).clamp(min=0.0)
     has_any = mask_flat.any(dim=-1)
     fallback = torch.zeros_like(probs)
     fallback[:, 0] = 1.0
@@ -112,7 +120,17 @@ def sample_masked_cat(logits: torch.Tensor, mask: torch.Tensor, temp: float) -> 
     in_mask = mask_flat.gather(-1, choice.unsqueeze(-1)).squeeze(-1)
     first_valid = mask_flat.to(dtype=torch.int8).argmax(dim=-1)
     choice = torch.where(in_mask | (~has_any), choice, first_valid)
-    return choice.reshape(orig_shape)
+    return choice.reshape(mask.shape[:-1])
+
+
+def sample_masked_cat(logits: torch.Tensor, mask: torch.Tensor, temp: float) -> torch.Tensor:
+    """向量化掩码采样（float32 稳定概率，返回 shape=logits.shape[:-1] long）。"""
+    orig_shape = logits.shape[:-1]
+    n_cls = logits.shape[-1]
+    t_eff = max(1e-3, float(temp))
+    mask_flat = mask.reshape(-1, n_cls).to(dtype=torch.bool)
+    log_p = safe_masked_log_softmax(logits.float().reshape(-1, n_cls) / t_eff, mask_flat, dim=-1)
+    return sample_cat_from_logp(log_p, mask_flat).reshape(orig_shape)
 
 
 def categorical_kl(
@@ -129,17 +147,13 @@ def categorical_kl(
 
 
 def _body_step_mask(step: int, rem: torch.Tensor, part_costs: torch.Tensor) -> torch.Tensor:
-    m = rem.shape[0]
-    mask = torch.zeros((m, BODY_SEQ_VOCAB_SIZE), dtype=torch.bool, device=rem.device)
     if step >= MAX_CREEP_SIZE:
+        mask = torch.zeros((rem.shape[0], BODY_SEQ_VOCAB_SIZE), dtype=torch.bool, device=rem.device)
         mask[:, BODY_STOP_TOKEN] = True
         return mask
-    if step > 0:
-        mask[:, BODY_STOP_TOKEN] = True
-    for pidx in range(len(BODY_PARTS)):
-        mask[:, 1 + pidx] = rem >= part_costs[1 + pidx]
-    mask[:, BODY_STOP_TOKEN] = mask[:, BODY_STOP_TOKEN] | (~mask.any(dim=-1))
-    return mask
+    part_m = rem.unsqueeze(-1) >= part_costs[1:1 + NUM_BODY_PARTS].view(1, -1)
+    stop = (~part_m.any(dim=-1)) | (step > 0)
+    return torch.cat([stop.unsqueeze(-1), part_m], dim=-1)
 
 
 def eval_body_seq(
@@ -153,60 +167,105 @@ def eval_body_seq(
     temp: float,
     bc_policy: ScreepsZeroNet | None = None,
     bc_hs_flat: torch.Tensor | None = None,
+    bc_ref_logps: list[torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Teacher-forced 自回归 body_seq（float32），返回 (mean_logp, mean_ent, has_free, mean_kl)。"""
+    """Teacher-forced 自回归 body_seq（强制 float32），返回 (mean_logp, mean_ent, has_free, mean_kl)。"""
     m = hs_flat.shape[0]
     device = hs_flat.device
     dec = policy.heads.body_decoder
-    bdec = bc_policy.heads.body_decoder if bc_policy is not None else None
+    bdec = bc_policy.heads.body_decoder if (bc_policy is not None and bc_ref_logps is None) else None
     t_eff = max(1e-3, float(temp))
     costs = part_costs.to(device=device)
 
-    h = dec.init_proj(hs_flat.float())
-    bh = None
-    if bdec is not None and bc_hs_flat is not None:
-        with torch.no_grad():
-            bh = bdec.init_proj(bc_hs_flat.float())
-
-    prev_tok = torch.full((m,), dec.bos_token, dtype=torch.long, device=device)
-    rem = energy_avail.to(dtype=torch.long, device=device).clamp(min=0)
-    row_valid = valid_rows.to(dtype=torch.bool)
-    blen = body_len.to(dtype=torch.long, device=device)
-
-    sum_lp = hs_flat.new_zeros((m,), dtype=torch.float32)
-    sum_ent = hs_flat.new_zeros((m,), dtype=torch.float32)
-    sum_kl = hs_flat.new_zeros((m,), dtype=torch.float32)
-    cnt_free = hs_flat.new_zeros((m,), dtype=torch.float32)
-
-    max_steps = min(MAX_CREEP_SIZE + 1, int(body_tok.shape[1]))
-    for step in range(max_steps):
-        if not bool((row_valid & (step < blen)).any()):
-            break
-        x = dec._step_features(prev_tok, step, rem).float()
-        h = dec.cell(x, h)
-        logits = dec.out_proj(h)
-        mask = _body_step_mask(step, rem, costs)
-        active_step = row_valid & (step < blen)
-        tgt = body_tok[:, step].to(dtype=torch.long).clamp(min=0, max=BODY_SEQ_VOCAB_SIZE - 1)
-        lp, ent, free_m, cur_log_p = masked_cat_eval(logits, mask, tgt, active_step, t_eff)
-
-        if bdec is not None and bh is not None:
+    with torch.autocast(device_type=device.type, enabled=False):
+        h = dec.init_proj(hs_flat.float())
+        bh = None
+        if bdec is not None and bc_hs_flat is not None:
             with torch.no_grad():
-                bx = bdec._step_features(prev_tok, step, rem).float()
-                bh = bdec.cell(bx, bh)
-                blogits = bdec.out_proj(bh)
-                bc_log_p = safe_masked_log_softmax(blogits.float() / t_eff, mask, dim=-1)
-            sum_kl = sum_kl + categorical_kl(cur_log_p, bc_log_p, mask, free_m)
+                bh = bdec.init_proj(bc_hs_flat.float())
 
-        sum_lp = sum_lp + lp
-        sum_ent = sum_ent + ent
-        cnt_free = cnt_free + free_m.to(dtype=torch.float32)
-        prev_tok = tgt
-        rem = torch.where(active_step, (rem - costs[prev_tok]).clamp(min=0), rem)
+        prev_tok = torch.full((m,), dec.bos_token, dtype=torch.long, device=device)
+        rem = energy_avail.to(dtype=torch.long, device=device).clamp(min=0)
+        row_valid = valid_rows.to(dtype=torch.bool)
+        blen = body_len.to(dtype=torch.long, device=device)
+
+        sum_lp = hs_flat.new_zeros((m,), dtype=torch.float32)
+        sum_ent = hs_flat.new_zeros((m,), dtype=torch.float32)
+        sum_kl = hs_flat.new_zeros((m,), dtype=torch.float32)
+        cnt_free = hs_flat.new_zeros((m,), dtype=torch.float32)
+
+        max_steps = min(MAX_CREEP_SIZE + 1, int(body_tok.shape[1]))
+        n_steps = min(max_steps, int(torch.where(row_valid, blen, torch.zeros_like(blen)).max().item()))
+        if bc_ref_logps is not None:
+            n_steps = min(n_steps, len(bc_ref_logps))
+
+        for step in range(n_steps):
+            x = dec._step_features(prev_tok, step, rem).float()
+            h = dec.cell(x, h)
+            logits = dec.out_proj(h)
+            mask = _body_step_mask(step, rem, costs)
+            active_step = row_valid & (step < blen)
+            tgt = body_tok[:, step].to(dtype=torch.long).clamp(min=0, max=BODY_SEQ_VOCAB_SIZE - 1)
+            lp, ent, free_m, cur_log_p = masked_cat_eval(logits, mask, tgt, active_step, t_eff)
+
+            if bc_ref_logps is not None:
+                sum_kl = sum_kl + categorical_kl(cur_log_p, bc_ref_logps[step], mask, free_m)
+            elif bdec is not None and bh is not None:
+                with torch.no_grad():
+                    bx = bdec._step_features(prev_tok, step, rem).float()
+                    bh = bdec.cell(bx, bh)
+                    blogits = bdec.out_proj(bh)
+                    bc_log_p = safe_masked_log_softmax(blogits.float() / t_eff, mask, dim=-1)
+                sum_kl = sum_kl + categorical_kl(cur_log_p, bc_log_p, mask, free_m)
+
+            sum_lp = sum_lp + lp
+            sum_ent = sum_ent + ent
+            cnt_free = cnt_free + free_m.to(dtype=torch.float32)
+            prev_tok = tgt
+            rem = torch.where(active_step, (rem - costs[prev_tok]).clamp(min=0), rem)
 
     has_free = cnt_free > 0
     denom = cnt_free.clamp(min=1.0)
     return sum_lp / denom, sum_ent / denom, has_free, sum_kl / denom
+
+
+@torch.no_grad()
+def body_bc_log_probs(
+    policy: ScreepsZeroNet,
+    hs_flat: torch.Tensor,
+    body_tok: torch.Tensor,
+    body_len: torch.Tensor,
+    energy_avail: torch.Tensor,
+    valid_rows: torch.Tensor,
+    part_costs: torch.Tensor,
+    temp: float,
+) -> list[torch.Tensor]:
+    """在 no_grad 下预计算参考策略 teacher-forced 每步 log_p（与 eval_body_seq 的 bc 分支严格一致）。"""
+    m = hs_flat.shape[0]
+    device = hs_flat.device
+    dec = policy.heads.body_decoder
+    t_eff = max(1e-3, float(temp))
+    costs = part_costs.to(device=device)
+    with torch.autocast(device_type=device.type, enabled=False):
+        h = dec.init_proj(hs_flat.float())
+        prev_tok = torch.full((m,), dec.bos_token, dtype=torch.long, device=device)
+        rem = energy_avail.to(dtype=torch.long, device=device).clamp(min=0)
+        row_valid = valid_rows.to(dtype=torch.bool)
+        blen = body_len.to(dtype=torch.long, device=device)
+        max_steps = min(MAX_CREEP_SIZE + 1, int(body_tok.shape[1]))
+        n_steps = min(max_steps, int(torch.where(row_valid, blen, torch.zeros_like(blen)).max().item()))
+        out: list[torch.Tensor] = []
+        for step in range(n_steps):
+            x = dec._step_features(prev_tok, step, rem).float()
+            h = dec.cell(x, h)
+            logits = dec.out_proj(h)
+            mask = _body_step_mask(step, rem, costs)
+            tgt = body_tok[:, step].to(dtype=torch.long).clamp(min=0, max=BODY_SEQ_VOCAB_SIZE - 1)
+            out.append(safe_masked_log_softmax(logits.float() / t_eff, mask, dim=-1))
+            active_step = row_valid & (step < blen)
+            prev_tok = tgt
+            rem = torch.where(active_step, (rem - costs[prev_tok]).clamp(min=0), rem)
+        return out
 
 
 @torch.no_grad()
@@ -241,12 +300,14 @@ def sample_body_batch(
     for step in range(MAX_CREEP_SIZE + 1):
         if not bool(alive.any()):
             break
-        x = dec._step_features(prev_tok, step, rem).float()
-        h = dec.cell(x, h)
-        logits = dec.out_proj(h)
+        with torch.autocast(device_type=device.type, enabled=False):
+            x = dec._step_features(prev_tok, step, rem).float()
+            h = dec.cell(x, h)
+            logits = dec.out_proj(h)
         mask = _body_step_mask(step, rem, costs)
-        tok = sample_masked_cat(logits, mask, t_eff)
-        lp, _, free_m, _ = masked_cat_eval(logits, mask, tok, alive, t_eff)
+        log_p = safe_masked_log_softmax(logits.float() / t_eff, mask, dim=-1)
+        tok = sample_cat_from_logp(log_p, mask)
+        lp, _, free_m, _ = masked_cat_eval_from_logp(log_p, mask, tok, alive)
 
         tokens[:, step] = torch.where(alive, tok, torch.zeros_like(tok))
         lens = lens + alive.to(dtype=torch.long)

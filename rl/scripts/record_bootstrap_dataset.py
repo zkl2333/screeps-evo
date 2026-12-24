@@ -146,6 +146,34 @@ def record_bootstrap_episode(
     }
 
 
+def parse_bootstrap_seeds(raw: str) -> list[int]:
+    """解析显式 --seeds 并做保序去重，全部种子必须满足 0 < seed < 500。"""
+    out: list[int] = []
+    seen: set[int] = set()
+    for tok in raw.split(","):
+        if not tok.strip():
+            continue
+        s = validate_bootstrap_seed(int(tok.strip()))
+        if s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def is_valid_bootstrap_npz(path: Path | str) -> bool:
+    """检查已有分片存在且可读（含核心键并实际解压校验 num_ticks），损坏或缺失返回 False。"""
+    p = Path(path)
+    if not p.is_file() or p.stat().st_size == 0:
+        return False
+    try:
+        with np.load(p, allow_pickle=False) as z:
+            if "seed" not in z.files or "num_ticks" not in z.files:
+                return False
+            return int(z["num_ticks"]) >= 0
+    except Exception:
+        return False
+
+
 def default_bootstrap_seeds(baseline_path: Path, count: int = 36) -> list[int]:
     data = json.loads(baseline_path.read_text(encoding="utf-8"))
     pool = [int(s) for s in data["seedPools"]["train"]["seeds"] if 0 < int(s) < 500]
@@ -157,18 +185,18 @@ def default_bootstrap_seeds(baseline_path: Path, count: int = 36) -> list[int]:
     return sorted(set(chosen))
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description="录制极简全能工过渡轨迹并打包（严格 0 < seed < 500）。")
     p.add_argument("--out-dir", default="data/traces/packed_bootstrap")
     p.add_argument("--baseline", default="data/benchmarks/rcl3_teacher_baseline.json")
     p.add_argument("--count", type=int, default=36)
-    p.add_argument("--seeds", default="", help="显式逗号分隔训练种子（全部必须 0 < s < 500）。")
+    p.add_argument("--seeds", default="", help="显式逗号分隔训练种子（全部必须 0 < s < 500，自动保序去重）。")
     p.add_argument("--max-ticks", type=int, default=900)
     p.add_argument("--extra-after-rcl2", type=int, default=250)
     p.add_argument("--target-creeps", type=int, default=DEFAULT_TARGET_CREEPS)
     p.add_argument("--workers", type=int, default=6)
-    p.add_argument("--force", action="store_true")
-    args = p.parse_args()
+    p.add_argument("--force", action="store_true", help="强制重录已存在且合法的 seed_<N>.npz（默认跳过）。")
+    args = p.parse_args(argv)
 
     root = repo_root()
     out_dir = Path(args.out_dir)
@@ -179,13 +207,24 @@ def main() -> None:
         raise SystemExit("拒绝覆盖现役老师 data/traces/packed/！请改用 packed_bootstrap。")
 
     if args.seeds.strip():
-        seeds = [validate_bootstrap_seed(int(x.strip())) for x in args.seeds.split(",") if x.strip()]
+        seeds = parse_bootstrap_seeds(args.seeds)
     else:
         seeds = default_bootstrap_seeds(root / args.baseline, count=args.count)
     for s in seeds:
         validate_bootstrap_seed(s)
 
-    print(f"Recording {len(seeds)} bootstrap seeds (max={max(seeds)} < 500) -> {out_dir}", file=sys.stderr)
+    to_record: list[int] = []
+    skipped: list[int] = []
+    for s in seeds:
+        if not args.force and is_valid_bootstrap_npz(out_dir / f"seed_{s}.npz"):
+            skipped.append(s)
+        else:
+            to_record.append(s)
+
+    print(
+        f"Recording {len(to_record)}/{len(seeds)} bootstrap seeds (skip {len(skipped)} existing valid, max={max(seeds)} < 500) -> {out_dir}",
+        file=sys.stderr,
+    )
     t0 = time.perf_counter()
     results: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
@@ -194,7 +233,7 @@ def main() -> None:
                 record_bootstrap_episode, s, out_dir,
                 args.max_ticks, args.extra_after_rcl2, args.target_creeps,
             ): s
-            for s in seeds
+            for s in to_record
         }
         for fut in as_completed(futs):
             r = fut.result()
@@ -212,6 +251,7 @@ def main() -> None:
     t2s = [float(r["tRcl2"]) for r in passed if r["tRcl2"] is not None]
     manifest = {
         "count": len(results),
+        "skippedSeeds": skipped,
         "rcl2Passed": len(passed),
         "rcl2PassRate": round(len(passed) / max(1, len(results)), 4),
         "meanTRcl2": round(sum(t2s) / len(t2s), 2) if t2s else None,
