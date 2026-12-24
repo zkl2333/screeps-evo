@@ -58,7 +58,8 @@ function runHarvester(creep, ctx) {
   if (narrow && nextMinerRole('harvester', myWork, strongest, slotInfo.openSlots, strongestRange) !== 'harvester') {
     const cap = ctx.homeEnergyCapacity || (ctx.homeRoom && ctx.homeRoom.energyCapacityAvailable) || 0;
     const policy = ctx.policy || {};
-    if (policy.recycleEnabled && wrBodyCost(creep) < cap * 0.5 && (ctx._upgraderCount || 0) >= 3) {
+    const noMoveOrCarry = !computeMovePhysics(creep).mobile || wrCapacity(creep) === 0;
+    if (noMoveOrCarry || (policy.recycleEnabled && wrBodyCost(creep) < cap * 0.5 && (ctx._upgraderCount || 0) >= 3)) {
       creep.memory.retired = true;
       wrHandleRetired(creep, ctx, tc);
       return;

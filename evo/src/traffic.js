@@ -469,7 +469,10 @@ function flushTraffic(trafficCtx) {
     const isSwap = destKey === oldPassKey;
     if (reserved.has(destKey)) continue;
     const blocker = !isSwap ? occ.get(destKey) : null;
-    if (blocker && !movePlan.has(trKeyCreep(blocker)) && !tryYield(blocker, p.tug, 0, new Set(), new Set())) continue;
+    if (blocker) {
+      const ok = movePlan.has(trKeyCreep(blocker)) ? resolveMover(blocker, []) : tryYield(blocker, p.tug, 0, new Set(), new Set());
+      if (!ok || occ.get(destKey)) continue;
+    }
     occ.delete(oldTugKey); occ.delete(oldPassKey);
     occ.set(destKey, p.tug); occ.set(oldTugKey, p.passenger);
     reserved.add(destKey); reserved.add(oldTugKey);
