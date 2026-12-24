@@ -275,6 +275,33 @@ describe('v3-step3 逆向反例 2：动态配比空满载寻路与双阶段交�
     assert.equal(computeMovePhysics(immobile).mobile, false);
   });
 
+  it('CostMatrix 单格成本核验：y=39..49 全部墙格严格为 255，不穿墙寻路', () => {
+    globalThis.Game = {time: 11, creeps: {}};
+    const wallAt = (x, y) => (y >= 39 ? 1 : 0);
+    const pf = installPathFinder(wallAt);
+    const captured = [];
+    pf.search = (from, goal, opts) => {
+      const cm = opts.roomCallback('E1S1');
+      captured.push(cm);
+      return {path: [], incomplete: true};
+    };
+    const room = {name: 'E1S1', getTerrain: () => ({get: wallAt}), find: () => []};
+    globalThis.Game.rooms = {E1S1: room};
+    try {
+      const c = mkCreep({name: 'w2', x: 10, y: 20});
+      requestMoveTo(c, mkPos(10, 25), 0, createTrafficContext([c]));
+      assert.ok(captured.length >= 1, '应触发 PathFinder 搜索');
+      const cm = captured[0];
+      for (let y = 0; y < 50; y++) {
+        for (let x = 0; x < 50; x++) {
+          if (wallAt(x, y) === 1) assert.equal(cm.get(x, y), 255, `墙格 (${x},${y}) 必须为 255`);
+        }
+      }
+    } finally {
+      delete globalThis.Game;
+    }
+  });
+
   it('空车直线穿沼泽，同 tick 装满 200 能量立即弃缓存改踩公路绕行', () => {
     globalThis.Game = {time: 500, creeps: {}};
     const roadSet = new Set();
@@ -525,6 +552,9 @@ describe('v3-step3 逆向反例 3：手脚双槽并发、防重复充能、墓�
       assert.ok(validateWeights(w, NET), `validateWeights ${len}`);
       assert.doesNotThrow(() => decodeGenome(w, NET), `decodeGenome ${len}`);
       assert.doesNotThrow(() => buildBotBundle(w, {maxTicks: 10}, NET), `buildBotBundle ${len}`);
+      const wid = widenWeights(w, NET, NET);
+      assert.equal(wid.length, len === 1079 ? 1079 : 1106, `widenWeights ${len} 无损兼容`);
+      assert.deepEqual(wid.slice(0, len), w, '同拓扑扩维原权重无损保留');
       const d = decodeGenome(w, NET);
       assert.equal(d.strategyGenes.length, 27);
     }
@@ -628,3 +658,26 @@ function makeBundleSandbox(GameGlobal, bundle) {
   vm.runInContext(bundle, sb);
   return sb;
 }
+
+describe('v3-step3 选址失败冷却与全高墙带回归', () => {
+  it('action 8/10 连续放置失败时进入短冷却退出合法集，成功或到期后恢复', () => {
+    const legalCooling = getInfraLegalActions(baseInfra({gameTime: 120, nextContTry: 170, nextUcTry: 170}));
+    assert.ok(!legalCooling.includes(8), '矿容器选址刚失败不应每 tick 空按');
+    assert.ok(!legalCooling.includes(10), '升级容器/仓库选址刚失败不应每 tick 空按');
+    assert.ok(legalCooling.includes(7), '扩展不受容器冷却影响');
+    const legalReady = getInfraLegalActions(baseInfra({gameTime: 170, nextContTry: 170, nextUcTry: 170}));
+    assert.ok(legalReady.includes(8) && legalReady.includes(10), '冷却到期立即恢复');
+
+    const room = {createConstructionSite: () => -1, getTerrain: () => ({get: () => 0})};
+    const mem = {nextContTry: 0, spawnsByAction: new Array(15).fill(0)};
+    globalThis.isContainerSpotSafe = () => true;
+    try {
+      executeInfraAction(8, {
+        room, spawn: {pos: {x: 25, y: 25}}, ctrl: null, sources: [{pos: {x: 10, y: 10}}], allStructures: [],
+        sites: [], extCount: 0, extSiteCount: 0, roads: [], sourceContainers: [], mem, policy: {},
+        rcl: 2, energyAvail: 300, energyCap: 300, now: 100, cfg: {record: false},
+      });
+    } finally { delete globalThis.isContainerSpotSafe; }
+    assert.ok(mem.nextContTry >= 150, 'executeInfraAction(8) 放置失败必须写入 nextContTry 冷却');
+  });
+});

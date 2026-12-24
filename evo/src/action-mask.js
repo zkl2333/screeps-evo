@@ -15,9 +15,9 @@ function getInfraLegalActions(info) {
   const roadSiteCount = info.roadSiteCount || 0;
   const legal = [0];
   if (info.extCount + info.extSiteCount < maxAllowed && info.extSiteCount < 5 && info.sitesCount < maxSites && info.gameTime >= (info.nextExtTry || 0)) legal.push(7);
-  if (info.homeContainerEnabled && info.sitesCount < maxSites && info.hasSourceWithoutContainer) legal.push(8);
+  if (info.homeContainerEnabled && info.sitesCount < maxSites && info.hasSourceWithoutContainer && info.gameTime >= (info.nextContTry || 0)) legal.push(8);
   if (info.trunkRoadEnabled && roadSiteCount < 6 && info.sitesCount < roadMaxSites && info.hasRoadRemaining) legal.push(9);
-  if (info.sitesCount < maxSites && info.upgradeTargetAvailable) legal.push(10);
+  if (info.sitesCount < maxSites && info.upgradeTargetAvailable && info.gameTime >= (info.nextUcTry || 0)) legal.push(10);
   if (info.remotesCount < info.maxRemotes && info.gameTime >= (info.nextRemoteTry || 0) && info.hasRemoteCandidate) legal.push(11);
   return legal;
 }

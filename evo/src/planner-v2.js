@@ -409,6 +409,7 @@ function executeInfraAction(action, ctx) {
       ev({...logBase, k: 'ext', a: 7, x: pos.x, y: pos.y, n: ctx.extCount + ctx.extSiteCount + 1});
     }
   } else if (action === 8) {
+    let placed = false;
     for (let i = 0; i < sources.length; i++) {
       const src = sources[i];
       if (sourceContainers.some(c => c.pos.getRangeTo(src) <= 1) || sites.some(st => st.structureType === STRUCTURE_CONTAINER && st.pos.getRangeTo(src) <= 1)) continue;
@@ -416,10 +417,12 @@ function executeInfraAction(action, ctx) {
       if (pos && room.createConstructionSite(pos.x, pos.y, STRUCTURE_CONTAINER) === OK) {
         mem.contPlaced = (mem.contPlaced || 0) + 1;
         mem.spawnsByAction[8]++;
+        placed = true;
         ev({...logBase, k: 'cont', a: 8, x: pos.x, y: pos.y});
         break;
       }
     }
+    mem.nextContTry = placed ? 0 : now + 50;
   } else if (action === 9) {
     const blockSet = buildRoadBlockSet(roads, sites, allStructures);
     const res = placeTrunkRoadSites(room, mem.roadPlan, roads, sites, ctx.roadBatch, ctx.roadMaxSites || 22, blockSet);
@@ -435,8 +438,9 @@ function executeInfraAction(action, ctx) {
     if (pos && (isU || isContainerSpotSafe(room, pos.x, pos.y, occ)) && room.createConstructionSite(pos.x, pos.y, type) === OK) {
       if (isU) mem.contPlaced = (mem.contPlaced || 0) + 1; else mem.storagePlaced = (mem.storagePlaced || 0) + 1;
       mem.spawnsByAction[10]++;
+      mem.nextUcTry = 0;
       ev({...logBase, k: isU ? 'ucont' : 'storage', a: 10, x: pos.x, y: pos.y});
-    }
+    } else mem.nextUcTry = now + 50;
   } else if (action === 11) {
     const activated = activateNextRemote(room.name, mem, ctx.maxRemotes);
     if (activated) {

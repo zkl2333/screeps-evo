@@ -320,7 +320,7 @@ module.exports.loop = function () {
   const infraLegal = getInfraLegalActions({
     rcl, maxExt, maxExtCap: policy.maxExtCap, extCount: extensions.length, extSiteCount: extSites.length,
     sitesCount: sites.length, maxSites: __V2_MAX_SITES, roadMaxSites: __V2_ROAD_MAX_SITES, roadSiteCount,
-    gameTime: Game.time, nextExtTry: mem.nextExtTry || 0,
+    gameTime: Game.time, nextExtTry: mem.nextExtTry || 0, nextContTry: mem.nextContTry || 0, nextUcTry: mem.nextUcTry || 0,
     homeContainerEnabled: policy.homeContainerEnabled, hasSourceWithoutContainer,
     trunkRoadEnabled: policy.trunkRoadEnabled, hasRoadRemaining, upgradeTargetAvailable,
     remotesCount: mem.remotes.length, maxRemotes: __V2_MAX_REMOTES, nextRemoteTry: mem.nextRemoteTry || 0, hasRemoteCandidate,

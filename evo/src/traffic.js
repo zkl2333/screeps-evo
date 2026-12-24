@@ -6,7 +6,6 @@ const TR_DIR_TABLE = [[0, -1, 1], [1, -1, 2], [1, 0, 3], [1, 1, 4], [0, 1, 5], [
 const TR_CM_CACHE = new Map();
 let TR_CM_TICK = -1;
 const TR_STRUCT_CACHE = new Map();
-const TR_TERRAIN_CACHE = new Map();
 const TR_PATH_CACHE = new Map();
 const TR_STUCK = new Map();
 const TR_OBJ_IDS = typeof WeakMap !== 'undefined' ? new WeakMap() : null;
@@ -169,15 +168,9 @@ function trGetCostMatrix(roomName, tierKey, blockCreeps, excludeKey) {
   const cm = new PathFinder.CostMatrix();
   const room = trGetRoom(roomName);
   const terrain = room && room.getTerrain ? room.getTerrain() : null;
-  let tArr = TR_TERRAIN_CACHE.get(roomName);
-  if (!tArr && terrain) {
-    tArr = new Uint8Array(2500);
-    for (let y = 0; y < 50; y++) for (let x = 0; x < 50; x++) tArr[(y << 6) | x] = terrain.get(x, y) || 0;
-    TR_TERRAIN_CACHE.set(roomName, tArr);
-  }
   for (let y = 0; y < 50; y++) {
     for (let x = 0; x < 50; x++) {
-      const t = tArr ? tArr[(y << 6) | x] : 0;
+      const t = terrain ? terrain.get(x, y) : 0;
       cm.set(x, y, t === trWallMask() ? 255 : (t === trSwampMask() ? st : pt));
     }
   }
