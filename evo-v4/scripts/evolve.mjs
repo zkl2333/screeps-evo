@@ -88,6 +88,17 @@ function rankCandidates(cands) {
   });
 }
 
+function buildWarmStartPopulation(priorWeights, popSize, rng, totalWeights = TOTAL_WEIGHTS) {
+  if (!Array.isArray(priorWeights) || priorWeights.length !== totalWeights || !priorWeights.every(v => typeof v === 'number' && Number.isFinite(v))) {
+    throw new Error(`Invalid warm-start weights: expected ${totalWeights} finite numbers`);
+  }
+  const warmCount = Math.max(1, Math.floor(popSize * 0.25));
+  const pop = [priorWeights.slice()];
+  for (let i = 1; i < warmCount; i++) pop.push(mutateV4(priorWeights, rng, 0.25, 0.5));
+  while (pop.length < popSize) pop.push(randomWeights(rng, 0.7, totalWeights));
+  return {pop, warmCount, freshCount: pop.length - warmCount};
+}
+
 function assertSameScaleFinalists(cands, expectedTicks) {
   for (const c of cands) {
     if ((c.stage || 1) === 3 && c.ticksEvaluated !== expectedTicks) {
@@ -265,6 +276,14 @@ async function main() {
     currentFinalTicks = ckpt.currentFinalTicks || getFunnelConfig(horizonMode, fixedTicks, autoHorizon).rung3;
     totalErrors = ckpt.totalErrors || 0;
     console.log(`[evo-v4] resumed ${args.resume} at gen ${startGen} (mode=${horizonMode}, finalTicks=${currentFinalTicks})`);
+  } else if (args['warm-start']) {
+    const wsPath = resolve(process.cwd(), String(args['warm-start']));
+    if (!existsSync(wsPath)) throw new Error(`Warm-start file not found: ${wsPath}`);
+    const wsData = JSON.parse(readFileSync(wsPath, 'utf8'));
+    const prior = (wsData.champion && wsData.champion.weights) || (wsData.bestEver && wsData.bestEver.weights) || null;
+    const built = buildWarmStartPopulation(prior, popSize, rng, TOTAL_WEIGHTS);
+    pop = built.pop;
+    console.log(`[evo-v4] warm-start ${args['warm-start']} loaded (prior=${built.warmCount}, fresh=${built.freshCount})`);
   } else {
     for (let i = 0; i < popSize; i++) pop.push(randomWeights(rng, 0.7, TOTAL_WEIGHTS));
   }
@@ -396,7 +415,7 @@ async function main() {
 
     const totalSec = Number(((Date.now() - tStart) / 1000).toFixed(1));
     saveJson(outPath, {
-      version: 'evo-v4-phase2', weightsCount: TOTAL_WEIGHTS, seeds: trainSeeds, world,
+      version: 'evo-v4-phase3', weightsCount: TOTAL_WEIGHTS, seeds: trainSeeds, world,
       gens, popSize, elites, immigrants, autoHorizon, horizonMode, finalTicks: currentFinalTicks,
       totalErrors, totalWallSec: totalSec, history, champion: bestEver,
     });
@@ -406,7 +425,7 @@ async function main() {
   }
 }
 
-export {assertSameScaleFinalists, computePromotionCounts, getFunnelConfig, rankCandidates};
+export {assertSameScaleFinalists, buildWarmStartPopulation, computePromotionCounts, getFunnelConfig, rankCandidates};
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch(err => {

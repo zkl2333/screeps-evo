@@ -150,6 +150,7 @@ function stripModuleSyntax(src) {
 const genomeSrc = readFileSync(resolve(PROJECT_ROOT, 'src/genome-v4.js'), 'utf8');
 const safetySrc = readFileSync(resolve(PROJECT_ROOT, 'src/safety-v4.js'), 'utf8');
 const worldSrc = readFileSync(resolve(PROJECT_ROOT, 'src/world-v4.js'), 'utf8');
+const navSrc = readFileSync(resolve(PROJECT_ROOT, 'src/nav-v4.js'), 'utf8');
 const physicsSrc = readFileSync(resolve(PROJECT_ROOT, 'src/physics-v4.js'), 'utf8');
 const tugSrc = readFileSync(resolve(PROJECT_ROOT, 'src/tug-v4.js'), 'utf8');
 const infraSrc = readFileSync(resolve(PROJECT_ROOT, 'src/infra-v4.js'), 'utf8');
@@ -167,6 +168,7 @@ export function buildBotBundle(weights, cfg = {}) {
     stripModuleSyntax(genomeSrc),
     stripModuleSyntax(safetySrc),
     stripModuleSyntax(worldSrc),
+    stripModuleSyntax(navSrc),
     stripModuleSyntax(physicsSrc),
     stripModuleSyntax(tugSrc),
     stripModuleSyntax(infraSrc),

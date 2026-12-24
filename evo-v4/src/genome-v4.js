@@ -347,6 +347,10 @@ function composeContinuousBody(out, energyAvail, energyCap, hasSelfMobileHelper,
     totalParts++;
   }
 
+  if (!emergency && counts.move === 0 && counts.work === 0 && counts.claim === 0) {
+    return {action: 'wait', body: [], recipe: 'EMPTY', cost: 0, targetBudget, emergency, spawnDrive, weights: {wWork, wCarry, wMove, wClaim}};
+  }
+
   const body = [];
   for (let i = 0; i < counts.work; i++) body.push(workT);
   for (let i = 0; i < counts.carry; i++) body.push(carryT);

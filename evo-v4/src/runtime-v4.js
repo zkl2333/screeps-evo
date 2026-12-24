@@ -36,12 +36,13 @@ function v4InitMemory(roomName) {
       harvestedEnergy: 0, remoteHarvestedEnergy: 0, deliveredSpawnEnergy: 0,
       reserveActions: 0,
       extPlaced: 0, contPlaced: 0, storagePlaced: 0, roadsPlaced: 0,
-      heat: {}, intel: {}, siteProg: {},
+      heat: {}, intel: {}, siteProg: {}, deadSites: {},
     };
   }
   if (!Memory.v4.intel || typeof Memory.v4.intel !== 'object') Memory.v4.intel = {};
   if (!Memory.v4.heat || typeof Memory.v4.heat !== 'object') Memory.v4.heat = {};
   if (!Memory.v4.siteProg || typeof Memory.v4.siteProg !== 'object') Memory.v4.siteProg = {};
+  if (!Memory.v4.deadSites || typeof Memory.v4.deadSites !== 'object') Memory.v4.deadSites = {};
   return Memory.v4;
 }
 
@@ -308,12 +309,32 @@ function runTickV4(genome, cfg) {
     statsMap.set(c, st);
     (st.isImmobile ? immobileList : mobileList).push(c);
   }
+  const seatedWork = new Map();
+  const seatedCount = new Map();
+  const claimedWork = new Map();
+  const enrouteCounts = new Map();
+  for (const c of livingCreeps) {
+    const st = statsMap.get(c);
+    if (!st || st.work <= 0) continue;
+    for (const s of sources) {
+      if (sameRoomCheb(c.pos, s.pos) <= 1) {
+        seatedWork.set(s.id, (seatedWork.get(s.id) || 0) + st.work);
+        seatedCount.set(s.id, (seatedCount.get(s.id) || 0) + 1);
+        break;
+      }
+    }
+  }
+  const satInfo = {seatedWork, seatedCount, claimedWork, enrouteCounts};
   const contT = typeof STRUCTURE_CONTAINER !== 'undefined' ? STRUCTURE_CONTAINER : 'container';
   const storT = typeof STRUCTURE_STORAGE !== 'undefined' ? STRUCTURE_STORAGE : 'storage';
   const hasNearContEnergy = (c) => structs.some(s => (s.structureType === contT || s.structureType === storT) && sameRoomCheb(c.pos, s.pos) <= 1 && v4EnergyOf(s) >= 20);
-  const claimPick = (pick, st) => {
+  const claimPick = (pick, st, creep) => {
     if (!pick) return;
     claimedCounts.set(pick.id, (claimedCounts.get(pick.id) || 0) + 1);
+    if (pick.type === 0 && creep && sameRoomCheb(creep.pos, pick.rawSourcePos || pick.srcPos || pick.pos) > 1) {
+      claimedWork.set(pick.id, (claimedWork.get(pick.id) || 0) + st.work);
+      enrouteCounts.set(pick.id, (enrouteCounts.get(pick.id) || 0) + 1);
+    }
     if (pick.type === 1) claimedEnergy.set(pick.id, (claimedEnergy.get(pick.id) || 0) + st.free);
     if (pick.type === 2) claimedEnergy.set(pick.id, (claimedEnergy.get(pick.id) || 0) + st.energy);
   };
@@ -321,10 +342,10 @@ function runTickV4(genome, cfg) {
   const tugTargets = [];
   for (const c of immobileList) {
     const st = statsMap.get(c);
-    const pick = v4ScoreAndPickFoot(c, st, v4BuildFootCandidates(ctx, claimedCounts, claimedEnergy), genome, genome.scalars.claimScale, true, contOccupants);
+    const pick = v4ScoreAndPickFoot(c, st, v4BuildFootCandidates(ctx, claimedCounts, claimedEnergy), genome, genome.scalars.claimScale, true, contOccupants, satInfo);
     if (c.memory) c.memory.lt = pick ? pick.id : null;
     if (!pick) continue;
-    claimPick(pick, st);
+    claimPick(pick, st, c);
     const atGoal = sameRoomCheb(c.pos, pick.pos) <= pick.range;
     if (c.memory) c.memory.atGoal = atGoal;
     if (!atGoal) {
@@ -338,11 +359,11 @@ function runTickV4(genome, cfg) {
   for (const c of mobileList) {
     const st = statsMap.get(c);
     const cands = v4BuildFootCandidates(ctx, claimedCounts, claimedEnergy).concat(tugTargets);
-    const pick = v4ScoreAndPickFoot(c, st, cands, genome, genome.scalars.claimScale, hasNearContEnergy(c), contOccupants);
+    const pick = v4ScoreAndPickFoot(c, st, cands, genome, genome.scalars.claimScale, hasNearContEnergy(c), contOccupants, satInfo);
     if (c.memory) c.memory.lt = pick ? pick.id : null;
     if (!pick) continue;
     if (pick.type === 5) { pick.claimed = true; executeTugStep(c, pick.passenger, pick.desiredGoal, tc); }
-    else { claimPick(pick, st); requestMoveTo(c, pick.pos, pick.range, tc); }
+    else { claimPick(pick, st, c); requestMoveTo(c, pick.pos, pick.range, tc); }
   }
 
   const tickLocks = {creepTransfers: new Set()};

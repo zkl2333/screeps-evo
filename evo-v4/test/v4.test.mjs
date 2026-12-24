@@ -26,6 +26,7 @@ import {runCreepHandSlots, v4BuildFootCandidates, v4CreepStats, v4ScoreAndPickFo
 import {parseRoomCoord, sameRoomCheb, updateWorldIntel, worldCheb} from '../src/world-v4.js';
 import {
   assertSameScaleFinalists,
+  buildWarmStartPopulation,
   computePromotionCounts,
   getFunnelConfig,
   rankCandidates,
@@ -182,7 +183,8 @@ test('focused building caps, completion priority, stale site removal, and contai
   globalThis.STRUCTURE_EXTENSION = 'extension';
   globalThis.Game = {time: 2000, rooms: {}, creeps: {}};
   try {
-    // 1) structSites >= 2 blocks new extension/container placement while roadSites < 4 allows roads
+    // 1) Isolated site caps: extOrStorSites >= 2 blocks ext/storage but NOT container;
+    //    only when contSites >= 1 as well does it fall back to roads.
     const created = [];
     const room = {
       name: 'W1N1',
@@ -194,26 +196,40 @@ test('focused building caps, completion priority, stale site removal, and contai
       _lastInfraOut: [0, 10, 9, 8, 5], // prefers ext -> cont -> stor -> road
       heat: {W1N1: {'18,18': 20, '19,19': 18}},
       siteProg: {},
+      deadSites: {},
     };
     const genome = decodeGenomeV4(new Array(TOTAL_WEIGHTS).fill(0));
     const twoStructSites = [
       {id: 'e1', structureType: 'extension', progress: 100, progressTotal: 3000, pos: {x: 10, y: 10, roomName: 'W1N1'}, room},
       {id: 'e2', structureType: 'extension', progress: 200, progressTotal: 3000, pos: {x: 12, y: 10, roomName: 'W1N1'}, room},
     ];
+    const resCont = runInfraStep(
+      room, {pos: {x: 8, y: 8, roomName: 'W1N1'}}, [{id: 's1', pos: {x: 5, y: 5, roomName: 'W1N1'}}],
+      {level: 2, my: true, pos: {x: 20, y: 20, roomName: 'W1N1'}}, [], twoStructSites, genome, mem, {W1N1: new Set()}, [],
+    );
+    assert.equal(resCont.action, 'container', 'Container slot must be isolated from extension slots');
+    assert.equal(resCont.placed, 1);
+    assert.ok(sameRoomCheb({x: resCont.x, y: resCont.y, roomName: 'W1N1'}, {x: 5, y: 5, roomName: 'W1N1'}) <= 1);
+
+    created.length = 0;
+    const twoExtOneCont = twoStructSites.concat([
+      {id: 'ct0', structureType: 'container', progress: 100, progressTotal: 5000, pos: {x: 6, y: 5, roomName: 'W1N1'}, room},
+    ]);
     const res = runInfraStep(
       room, {pos: {x: 8, y: 8, roomName: 'W1N1'}}, [{id: 's1', pos: {x: 5, y: 5, roomName: 'W1N1'}}],
-      {level: 2, pos: {x: 20, y: 20, roomName: 'W1N1'}}, [], twoStructSites, genome, mem, {W1N1: new Set()}, [],
+      {level: 2, my: true, pos: {x: 20, y: 20, roomName: 'W1N1'}}, [], twoExtOneCont, genome, mem, {W1N1: new Set()}, [],
     );
-    assert.equal(res.action, 'road', 'Must fall back to road when structSites >= 2');
+    assert.equal(res.action, 'road', 'Must fall back to road when extOrStorSites >= 2 and contSites >= 1');
     assert.equal(res.placed, 2);
     assert.ok(created.every(c => c.t === 'road'));
 
-    // 2) Stale site cleanup removes site stuck for >= 1500 ticks
+    // 2) Stale site cleanup removes site stuck for >= 1500 ticks and blacklists coordinates
     let removed = false;
-    const staleMem = {siteProg: {st1: {p: 0, t: 400}}};
-    const cl = cleanupStaleSites([{id: 'st1', progress: 0, remove: () => { removed = true; }}], staleMem, 2000, 1500);
+    const staleMem = {roomName: 'W1N1', siteProg: {st1: {p: 0, t: 400}}, deadSites: {}};
+    const cl = cleanupStaleSites([{id: 'st1', progress: 0, pos: {x: 6, y: 5, roomName: 'W1N1'}, remove: () => { removed = true; }}], staleMem, 2000, 1500);
     assert.equal(removed, true);
     assert.equal(cl.kept.length, 0);
+    assert.equal(staleMem.deadSites['W1N1:6,5'], 6000);
 
     // 3) Completion-first valueNorm: 80% progress site > 0% progress site
     const cands = v4BuildFootCandidates({
@@ -458,4 +474,115 @@ test('phase2 audit fixes: dark remote Type 0, full-carry unlock, dead-crate guar
   const resX = executeTugStep(tugX, passX, {pos: {x: 20, y: 20, roomName: 'W2N1'}, range: 1}, createTrafficContext([tugX, passX], 'W1N1'));
   assert.notEqual(resX.mode, 'arrived', 'Cross-room same xy must not report arrived');
   assert.equal(resX.mode, 'approach');
+});
+
+test('phase3 fixes: RCL1 guard, container zone & dead-site cooldown, saturation mask, 1C guard, nav-v4 split, warm-start', () => {
+  // 1) RCL 1 never places structures/containers
+  const room = {
+    name: 'W1N1',
+    getTerrain: () => ({get: () => 0}),
+    find: () => [],
+    createConstructionSite: () => { throw new Error('Must not place sites at RCL 1'); },
+  };
+  const genome = decodeGenomeV4(new Array(TOTAL_WEIGHTS).fill(0));
+  const r1 = runInfraStep(
+    room, {pos: {x: 10, y: 10, roomName: 'W1N1'}}, [{id: 's1', pos: {x: 5, y: 5, roomName: 'W1N1'}}],
+    {level: 1, my: true, pos: {x: 20, y: 20, roomName: 'W1N1'}}, [], [], genome, {_lastInfraOut: [0, 10, 10, 10, 10]}, {}, [],
+  );
+  assert.deepEqual(r1, {action: 'skip', placed: 0});
+
+  // Container priority guard: when ext quota remains and 0 ext sites active, container/road choice redirects to ext
+  const placedTypes = [];
+  const prevLimits = globalThis.CONTROLLER_STRUCTURES;
+  globalThis.CONTROLLER_STRUCTURES = {extension: {2: 5}, container: {2: 5}, storage: {2: 0}};
+  try {
+    const rExt = runInfraStep(
+      {name: 'W1N1', getTerrain: () => ({get: () => 0}), find: () => [], createConstructionSite: (x, y, t) => { placedTypes.push(t); return 0; }},
+      {pos: {x: 10, y: 10, roomName: 'W1N1'}}, [{id: 's1', pos: {x: 5, y: 5, roomName: 'W1N1'}}],
+      {level: 2, my: true, pos: {x: 20, y: 20, roomName: 'W1N1'}}, [], [], genome,
+      {_lastInfraOut: [0, -1, 10, -1, 5], deadSites: {}, siteProg: {}}, {}, [],
+    );
+    assert.equal(rExt.action, 'ext');
+    assert.deepEqual(placedTypes, ['extension']);
+  } finally {
+    globalThis.CONTROLLER_STRUCTURES = prevLimits;
+  }
+
+  // Container placement strictly restricted to near source (<=1) or my controller (<=3) and skips deadSites
+  const farBias = [-10, -10, 0, -10, 0, 0, 0]; // tries to push away from spawn/source/ctrl toward (46,46)
+  const contPick = selectSpatialPlacement('container', farBias, {
+    spawn: {pos: {x: 10, y: 10, roomName: 'W1N1'}},
+    sources: [{pos: {x: 12, y: 12, roomName: 'W1N1'}}],
+    ctrl: {my: true, pos: {x: 25, y: 25, roomName: 'W1N1'}},
+    contAndStorage: [], exitTiles: [], occupied: new Set(),
+    deadSites: {'W1N1:13,13': 5000}, now: 1000, roomName: 'W1N1',
+    isWall: () => false, isSwamp: () => false,
+  });
+  assert.ok(contPick, 'Container must still find a valid functional-zone tile');
+  const nearSrc = sameRoomCheb(contPick, {x: 12, y: 12, roomName: 'W1N1'}) <= 1;
+  const nearCtrl = sameRoomCheb(contPick, {x: 25, y: 25, roomName: 'W1N1'}) <= 3;
+  assert.ok(nearSrc || nearCtrl, `Container placed outside functional zone: (${contPick.x},${contPick.y})`);
+  assert.notDeepEqual({x: contPick.x, y: contPick.y}, {x: 13, y: 13}, 'Must skip blacklisted dead site coordinate');
+
+  // 2) Source physical saturation mask redirects outside creeps while keeping seated miners
+  const gSat = decodeGenomeV4(new Array(TOTAL_WEIGHTS).fill(0.1));
+  gSat.scalars.footStickiness = 5;
+  const satInfo = {
+    seatedWork: new Map([['s1', 6]]),
+    seatedCount: new Map([['s1', 2]]),
+    claimedWork: new Map(),
+    enrouteCounts: new Map(),
+  };
+  const srcCand = {id: 's1', type: 0, pos: {x: 5, y: 5, roomName: 'W1N1'}, srcPos: {x: 5, y: 5, roomName: 'W1N1'}, rawSourcePos: {x: 5, y: 5, roomName: 'W1N1'}, openAdj: 4, range: 1, valueNorm: 1, claimedLoad: 0, urgency: 0};
+  const dropCand = {id: 'd1', type: 1, pos: {x: 8, y: 8, roomName: 'W1N1'}, range: 1, valueNorm: 1, claimedLoad: 0, urgency: 1};
+  const outsider = {id: 'out', name: 'out', pos: {x: 10, y: 10, roomName: 'W1N1'}, memory: {lt: 's1'}, body: ['work', 'carry', 'move'], store: makeStore(0, 50)};
+  const seated = {id: 'in', name: 'in', pos: {x: 6, y: 5, roomName: 'W1N1'}, memory: {lt: 's1'}, body: ['work', 'work'], store: makeStore(0, 0)};
+  assert.equal(v4ScoreAndPickFoot(outsider, v4CreepStats(outsider), [srcCand, dropCand], gSat, 1, false, new Map(), satInfo).id, 'd1');
+  assert.equal(v4ScoreAndPickFoot(seated, v4CreepStats(seated), [srcCand, dropCand], gSat, 1, false, new Map(), satInfo).id, 's1');
+
+  // openAdj seat limit also masks outsider when work < 6
+  const satSeatFull = {
+    seatedWork: new Map([['s1', 2]]), seatedCount: new Map([['s1', 1]]),
+    claimedWork: new Map([['s1', 2]]), enrouteCounts: new Map([['s1', 1]]),
+  };
+  const srcTight = {...srcCand, openAdj: 2};
+  assert.equal(v4ScoreAndPickFoot(outsider, v4CreepStats(outsider), [srcTight, dropCand], gSat, 1, false, new Map(), satSeatFull).id, 'd1');
+
+  // Spawn/extension urgency floor (0.55 + 0.45*eUrgency) and large drop urgency
+  const urgCands = v4BuildFootCandidates({
+    room: {name: 'W1N1', energyAvailable: 300, energyCapacityAvailable: 300},
+    ctrl: {id: 'hc', pos: {x: 20, y: 20, roomName: 'W1N1'}, ticksToDowngrade: 5000},
+    sources: [], drops: [{id: 'bigD', amount: 150, pos: {x: 7, y: 7, roomName: 'W1N1'}}],
+    tombs: [], ruins: [],
+    structs: [{id: 'sp1', structureType: 'spawn', pos: {x: 10, y: 10, roomName: 'W1N1'}, store: makeStore(250, 300)}],
+    sites: [],
+  }, new Map(), new Map());
+  assert.ok(urgCands.find(c => c.id === 'put:sp1').urgency >= 0.55);
+  assert.ok(Math.abs(urgCands.find(c => c.id === 'bigD').urgency - 0.9) < 1e-6);
+
+  // 3) avail=50 with wWork>0, wCarry>0, wMove=0 must return wait, never 1C dead crate
+  const no1C = composeContinuousBody([1, 0.5, 0.5, -2, -2, 10], 50, 300, true, {canSpawnClaim: false});
+  assert.equal(no1C.action, 'wait');
+  assert.equal(no1C.body.length, 0);
+
+  // 4) nav-v4 split integrity, < 470 lines across all src/*.js, TOTAL_WEIGHTS === 949
+  assert.equal(TOTAL_WEIGHTS, 949);
+  const srcDir = resolve(import.meta.dirname, '../src');
+  const srcFiles = readdirSync(srcDir).filter(f => f.endsWith('.js'));
+  assert.ok(srcFiles.includes('nav-v4.js'));
+  for (const file of srcFiles) {
+    const lineCount = readFileSync(resolve(srcDir, file), 'utf8').trimEnd().split('\n').length;
+    assert.ok(lineCount < 470, `src/${file} has ${lineCount} lines (must be < 470)`);
+  }
+  const bundle = buildBotBundle(randomWeights(createRng(42), 0.7, TOTAL_WEIGHTS), {maxTicks: 12000});
+  assert.doesNotThrow(() => new Function('module', bundle));
+
+  // 5) warm-start 25% prior + 75% fresh random
+  const prior = randomWeights(createRng(7), 0.5, TOTAL_WEIGHTS);
+  const ws = buildWarmStartPopulation(prior, 24, createRng(99), TOTAL_WEIGHTS);
+  assert.equal(ws.warmCount, 6);
+  assert.equal(ws.freshCount, 18);
+  assert.equal(ws.pop.length, 24);
+  assert.deepEqual(ws.pop[0], prior);
+  assert.notDeepEqual(ws.pop[1], prior);
 });

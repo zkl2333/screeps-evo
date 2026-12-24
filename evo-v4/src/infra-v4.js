@@ -90,6 +90,9 @@ function selectSpatialPlacement(kind, fieldWeights, ctx) {
   const occupied = ctx.occupied || new Set();
   const siteBlocked = ctx.siteBlocked || occupied;
   const reqAdj = ctx.requireAdjTo || null;
+  const deadSites = ctx.deadSites || null;
+  const now = ctx.now !== undefined ? ctx.now : 0;
+  const roomName = ctx.roomName || (ctx.spawn.pos && ctx.spawn.pos.roomName) || '';
   const checker = makeSafetyChecker({
     width: 50, height: 50, isWall, occupied,
     spawn: ctx.spawn, sources: ctx.sources || [], exitTiles: ctx.exitTiles || [],
@@ -98,6 +101,12 @@ function selectSpatialPlacement(kind, fieldWeights, ctx) {
   for (let y = 3; y <= 46; y++) {
     for (let x = 3; x <= 46; x++) {
       if (reqAdj && sameRoomCheb({x, y}, reqAdj) !== 1) continue;
+      if (kind === 'container') {
+        const nearSrc = ctx.sources && infIsNearAny({x, y}, ctx.sources, 1);
+        const nearCtrl = ctx.ctrl && ctx.ctrl.my && sameRoomCheb({x, y}, ctx.ctrl.pos) <= 3;
+        if (!nearSrc && !nearCtrl) continue;
+      }
+      if (deadSites && roomName && (deadSites[`${roomName}:${x},${y}`] || 0) > now) continue;
       const k = infPosKey(x, y);
       if (isWall(x, y) || siteBlocked.has(k)) continue;
       if (ctx.sources && infIsNearAny({x, y}, ctx.sources, 0)) continue;
@@ -142,6 +151,10 @@ function selectHeatRoadTiles(heatObj, ctx, threshold = 6, maxCount = 2) {
 
 function cleanupStaleSites(allSites, mem, now, staleTicks = 1500) {
   if (!mem.siteProg || typeof mem.siteProg !== 'object') mem.siteProg = {};
+  if (!mem.deadSites || typeof mem.deadSites !== 'object') mem.deadSites = {};
+  for (const dk of Object.keys(mem.deadSites)) {
+    if ((mem.deadSites[dk] || 0) <= now) delete mem.deadSites[dk];
+  }
   const progMap = mem.siteProg;
   const alive = new Set();
   const kept = [];
@@ -159,6 +172,8 @@ function cleanupStaleSites(allSites, mem, now, staleTicks = 1500) {
       continue;
     }
     if (now - prev.t >= staleTicks) {
+      const rn = (si.pos && si.pos.roomName) || (si.room && si.room.name) || mem.roomName || '';
+      if (si.pos && rn) mem.deadSites[`${rn}:${si.pos.x},${si.pos.y}`] = now + 4000;
       if (typeof si.remove === 'function') si.remove();
       if (id) delete progMap[id];
       removed++;
@@ -213,6 +228,8 @@ function infExitTiles(room) {
 
 function runInfraStep(room, spawn, sources, ctrl, structs, sites, genome, mem, heatExcludedByRoom, remoteInfos = []) {
   if (!room || !spawn || !ctrl) return {action: 'skip', placed: 0};
+  const rcl = ctrl.level || 1;
+  if (rcl < 2) return {action: 'skip', placed: 0};
   const now = typeof Game !== 'undefined' && Game && typeof Game.time === 'number' ? Game.time : 0;
   const allSitesInput = sites.slice();
   for (const ri of remoteInfos) for (const si of ri.sites || []) allSitesInput.push(si);
@@ -225,10 +242,10 @@ function runInfraStep(room, spawn, sources, ctrl, structs, sites, genome, mem, h
   const wallMask = pv4WallMask();
   const swampMask = typeof TERRAIN_MASK_SWAMP !== 'undefined' ? TERRAIN_MASK_SWAMP : 2;
   const ctrlLimits = typeof CONTROLLER_STRUCTURES !== 'undefined' ? CONTROLLER_STRUCTURES : null;
-  const rcl = ctrl.level || 1;
   const limitOf = (type, fb) => (ctrlLimits && ctrlLimits[type] && ctrlLimits[type][rcl] !== undefined) ? ctrlLimits[type][rcl] : fb;
 
-  const structSites = kept.filter(si => si.structureType !== roadT);
+  const extOrStorSites = kept.filter(si => si.structureType === extT || si.structureType === storT);
+  const contSites = kept.filter(si => si.structureType === contT);
   const roadSites = kept.filter(si => si.structureType === roadT);
   const homeSites = kept.filter(si => !si.room || si.room.name === room.name);
   const hs = infScanRoomState(structs, homeSites);
@@ -251,13 +268,14 @@ function runInfraStep(room, spawn, sources, ctrl, structs, sites, genome, mem, h
     }
   }
 
-  const canPlaceStruct = structSites.length < 2;
+  const canPlaceExtOrStor = extOrStorSites.length < 2;
+  const canPlaceCont = contSites.length < 1;
   const canPlaceRoad = roadSites.length < 4;
   const canBuild = [
     true, // 0: skip
-    canPlaceStruct && hs.extCount < limitOf(extT, 0),
-    canPlaceStruct && (hs.contCount < homeContCap || Boolean(remoteContTarget)),
-    canPlaceStruct && hs.storCount < limitOf(storT, 0),
+    canPlaceExtOrStor && hs.extCount < limitOf(extT, 0),
+    canPlaceCont && (hs.contCount < homeContCap || Boolean(remoteContTarget)),
+    canPlaceExtOrStor && hs.storCount < limitOf(storT, 0),
     canPlaceRoad,
   ];
   const infraOut = mem._lastInfraOut || [0, -10, -10, -10, -10];
@@ -265,6 +283,7 @@ function runInfraStep(room, spawn, sources, ctrl, structs, sites, genome, mem, h
   for (let i = 0; i < 5; i++) {
     if (canBuild[i] && infraOut[i] > bestVal) { bestVal = infraOut[i]; bestAction = i; }
   }
+  if (canBuild[1] && extOrStorSites.length === 0 && (bestAction === 2 || bestAction === 4)) bestAction = 1;
   if (bestAction === 0) return {action: 'skip', placed: 0};
 
   const terrainOf = (r) => (r.getTerrain ? r.getTerrain() : null);
@@ -309,6 +328,7 @@ function runInfraStep(room, spawn, sources, ctrl, structs, sites, genome, mem, h
       sources: ri.sources, ctrl: ri.room.controller || null,
       contAndStorage: rs.contAndStorage, exitTiles: infExitTiles(ri.room),
       occupied: rs.occupied, siteBlocked: rs.siteBlocked, requireAdjTo: src.pos,
+      deadSites: mem.deadSites, now, roomName: ri.room.name,
       isWall: (x, y) => !!(t && t.get(x, y) === wallMask),
       isSwamp: (x, y) => !!(t && t.get(x, y) === swampMask),
     });
@@ -327,6 +347,7 @@ function runInfraStep(room, spawn, sources, ctrl, structs, sites, genome, mem, h
   const pick = selectSpatialPlacement(kind, genome.infra.fields[kind], {
     spawn, sources, ctrl, contAndStorage: hs.contAndStorage,
     exitTiles: infExitTiles(room), occupied: hs.occupied, siteBlocked: hs.siteBlocked,
+    deadSites: mem.deadSites, now, roomName: room.name,
     isWall: (x, y) => !!(terrain && terrain.get(x, y) === wallMask),
     isSwamp: (x, y) => !!(terrain && terrain.get(x, y) === swampMask),
   });

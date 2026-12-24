@@ -99,10 +99,11 @@ function v4BuildFootCandidates(ctx, claimedCounts, claimedEnergy, forCreep = nul
         if (v4FreeOf(ct) > 0) hasFreeAdjCont = true;
       }
     }
+    const openAdj = (ctx.srcOpenAdj && ctx.srcOpenAdj.get(s.id)) || 1;
     const base = {
-      id: s.id, type: 0, pos: s.pos, srcPos: s.pos, range: 1, target: s, snapConts, hasFreeAdjCont,
+      id: s.id, type: 0, pos: s.pos, srcPos: s.pos, rawSourcePos: s.pos, openAdj, range: 1, target: s, snapConts, hasFreeAdjCont,
       valueNorm: (s.energy || 0) > 0 ? v4Clamp01(s.energy / 3000) : 0.2,
-      claimedLoad: (claimedCounts.get(s.id) || 0) / Math.max(1, (ctx.srcOpenAdj && ctx.srcOpenAdj.get(s.id)) || 1),
+      claimedLoad: (claimedCounts.get(s.id) || 0) / Math.max(1, openAdj),
       urgency: 0,
     };
     cands.push(forCreep ? v4ResolveSourcePos(base, forCreep, ctx.contOccupants) : base);
@@ -113,7 +114,7 @@ function v4BuildFootCandidates(ctx, claimedCounts, claimedEnergy, forCreep = nul
       id: d.id, type: 1, pos: d.pos, range: 1, target: d,
       valueNorm: v4Clamp01(d.amount / 500),
       claimedLoad: (claimedEnergy.get(d.id) || 0) / Math.max(1, d.amount),
-      urgency: v4Clamp01(d.amount / 200),
+      urgency: d.amount >= 100 ? v4Clamp01(0.4 + d.amount / 300) : v4Clamp01(d.amount / 200),
     });
   }
   for (const t of tombs) {
@@ -144,7 +145,7 @@ function v4BuildFootCandidates(ctx, claimedCounts, claimedEnergy, forCreep = nul
     if (inHome && (st === spnT || st === extT)) {
       const free = v4FreeOf(s);
       if (free > 0) {
-        cands.push({id: 'put:' + s.id, rawId: s.id, type: 2, pos: s.pos, range: 1, target: s, valueNorm: v4Clamp01(free / 300), claimedLoad: (claimedEnergy.get('put:' + s.id) || 0) / Math.max(1, free), urgency: eUrgency});
+        cands.push({id: 'put:' + s.id, rawId: s.id, type: 2, pos: s.pos, range: 1, target: s, valueNorm: v4Clamp01(free / 300), claimedLoad: (claimedEnergy.get('put:' + s.id) || 0) / Math.max(1, free), urgency: 0.55 + 0.45 * eUrgency});
       }
     }
     if ((st === contT || st === roadT) && s.hitsMax > 0 && s.hits < s.hitsMax * 0.6) {
@@ -182,8 +183,8 @@ function v4BuildFootCandidates(ctx, claimedCounts, claimedEnergy, forCreep = nul
         const hasCont = Boolean(sc);
         const srcPos = {x: rs.x, y: rs.y, roomName: adjName};
         cands.push({
-          id: rs.id, type: 0, pos: sc ? {x: sc.x, y: sc.y, roomName: adjName} : srcPos, srcPos,
-          range: sc ? 0 : 1, remoteDark: true, hasFreeAdjCont: false,
+          id: rs.id, type: 0, pos: sc ? {x: sc.x, y: sc.y, roomName: adjName} : srcPos, srcPos, rawSourcePos: srcPos,
+          openAdj: rs.openAdj || 1, range: sc ? 0 : 1, remoteDark: true, hasFreeAdjCont: false,
           valueNorm: 0.9, claimedLoad: (claimedCounts.get(rs.id) || 0) / Math.max(1, rs.openAdj || 1), urgency: 0,
         });
         if (hasCont || activeRemoteRooms.has(adjName)) {
@@ -210,7 +211,7 @@ function v4BuildFootCandidates(ctx, claimedCounts, claimedEnergy, forCreep = nul
   return cands;
 }
 
-function v4ScoreAndPickFoot(creep, st, candidates, genome, claimScale, nearContainerWithEnergy, contOccupants) {
+function v4ScoreAndPickFoot(creep, st, candidates, genome, claimScale, nearContainerWithEnergy, contOccupants, satInfo = null) {
   const prevId = creep.memory ? creep.memory.lt : null;
   const cRoom = (creep.pos && creep.pos.roomName) || (creep.room && creep.room.name) || null;
   const pureClaim = st.claim > 0 && st.work === 0 && st.carryParts === 0;
@@ -226,7 +227,15 @@ function v4ScoreAndPickFoot(creep, st, candidates, genome, claimScale, nearConta
       if (!(c.type === 6 && c.subKind === 'reserve')) continue;
     } else if (c.type === 0) {
       if (st.work <= 0) continue;
-      const adjFreeCont = Boolean(c.hasFreeAdjCont && sameRoomCheb(creep.pos, c.srcPos || c.pos) <= 1);
+      const rawSrcPos = c.rawSourcePos || c.srcPos || c.pos;
+      const atSrc = sameRoomCheb(creep.pos, rawSrcPos) <= 1;
+      if (!atSrc && satInfo) {
+        const curWork = (satInfo.seatedWork.get(c.id) || 0) + (satInfo.claimedWork.get(c.id) || 0);
+        const curCnt = (satInfo.seatedCount.get(c.id) || 0) + (satInfo.enrouteCounts.get(c.id) || 0);
+        const openAdj = c.openAdj !== undefined ? c.openAdj : Infinity;
+        if (curWork >= 6 || curCnt >= openAdj) continue;
+      }
+      const adjFreeCont = Boolean(c.hasFreeAdjCont && atSrc);
       if (st.move > 0 && st.carryParts > 0 && st.free <= 0 && !adjFreeCont) continue;
     } else if (c.type === 1 && (st.free <= 0 || (c.nearSrc && st.work > 0 && sameRoomCheb(creep.pos, c.pos) <= 1))) continue;
     else if (c.type === 2 && st.energy <= 0) continue;
