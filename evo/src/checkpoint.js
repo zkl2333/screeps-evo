@@ -107,8 +107,10 @@ export function widenWeights(weights, oldNet, newNet) {
   const oldW2Off = oldB1Off + oldSpec.hiddenSize;
   const oldB2Off = oldW2Off + oldSpec.hiddenSize * oldSpec.outSize;
 
+  const oldTotal = weightCountForNet(oldSpec);
+  const hasStrategyGenes = weights.length === oldTotal + GENE_COUNT;
   const newTotal = weightCountForNet(newSpec);
-  const out = new Array(newTotal).fill(0);
+  const out = new Array(newTotal + (hasStrategyGenes ? GENE_COUNT : 0)).fill(0);
   const newB1Off = newSpec.inSize * newSpec.hiddenSize;
   const newW2Off = newB1Off + newSpec.hiddenSize;
   const newB2Off = newW2Off + newSpec.hiddenSize * newSpec.outSize;
@@ -133,6 +135,9 @@ export function widenWeights(weights, oldNet, newNet) {
     out[newB2Off + k] = weights[oldB2Off + k];
   }
 
+  if (hasStrategyGenes) {
+    for (let i = 0; i < GENE_COUNT; i++) out[newTotal + i] = weights[oldTotal + i];
+  }
   return out;
 }
 

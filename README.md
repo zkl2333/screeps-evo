@@ -69,7 +69,7 @@ node scripts/export-bot.mjs --input checkpoints/v2-longrun-gen19.json --out dist
 `v3-step1` 拆除 v2 的 5 道硬编码枷锁，开放 22 个连续策略基因（身体配方/抢孵预算、扩展落点引力、坐矿直充与 0-CARRY 掉地/让位、扩展封顶与按缺口外矿），从纯随机白板在 `Seed 3 / 2 / 7` 三张训练图上进化 16 代（`pop=20, stage1=3,500t → Top 6 × 10,000t`），总耗时 **15 分 34 秒**、**1,251 局 0 报错**。
 
 - 盲测 `Seed 11` 冠军 RCL 2 到达时间 **`497 tick`**（v2 为 `588`，人类异图标尺 `578`），训练图平均 RCL 2 为 `413.7 tick`（`Seed 7` 达 `326 tick`），展现极强开局爆发力。
-- 但冠军 MLP 坍缩到频繁刷 `1W1C1M` 小 upgrader（0 专职 harvester、0 扩展、0 外矿），`Seed 11` 在 `10,000t / 15,000t` 累计进度为 `18,415 / 28,481`（未达 RCL 3），低于 v2 的 `62,249`（RCL 3 @ `10,662 tick`），也远未触及人类 `RCL 5 = 8,918 tick` 标尺。第二盲测 `Seed 19` 为 RCL 2 @ `584 tick`、累计进度 `12,632`。
+- 但冠军 MLP 坍缩到频繁刷 `1W1C1M` 小 upgrader（0 专职 harvester、0 扩展、0 外矿），`Seed 11` 在 `10,000t / 15,000t` 累计进度为 `18,228 / 28,266`（未达 RCL 3，R1 复审修复后同权重最新运行时重评值），低于 v2 的 `62,249`（RCL 3 @ `10,662 tick`），也远未触及人类 `RCL 5 = 8,918 tick` 标尺。第二盲测 `Seed 19` 为 RCL 2 @ `584 tick`、累计进度 `12,632`。
 - 冠军存档 [`evo/checkpoints/v3-step1-champion.json`](evo/checkpoints/v3-step1-champion.json)，完整解码分析、瓶颈定位与回放说明见 [`evo/README.md`](evo/README.md)，可视化画布见 `evo/report.html`。
 
 ### `rl/`：模仿学习与在线强化学习

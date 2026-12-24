@@ -9,7 +9,7 @@ import {
   netWeightCount,
   PROJECT_ROOT,
 } from '../config.mjs';
-import {extractChampion, loadCheckpoint} from '../src/checkpoint.js';
+import {extractChampion, loadCheckpoint, widenWeights} from '../src/checkpoint.js';
 import {
   GENE_COUNT,
   buildBodyFromRecipe,
@@ -18,6 +18,8 @@ import {
   nextMinerRole,
 } from '../src/genome.js';
 import {
+  findScoredExtensionPos,
+  isContainerSpotSafe,
   isSafePlacement,
   placementKey,
   selectRemoteAssignment,
@@ -249,5 +251,223 @@ describe('v3-step1 逆向反例 3：旧权重兼容、单兵无 hauler 不断代
       {name: 'U2', seen: false, sourcesCount: 0, minersWork: 0, minersCount: 0, haulerCount: 0, haulerCapacity: 0, backlog: 0, reserveRemaining: 0},
     ];
     assert.equal(selectRemoteAssignment('remoteHarvester', unknown, 500), 'U2');
+  });
+});
+
+describe('R1 复审缺陷回归（先败后通）', () => {
+  function withNodeGlobals(overrides, fn) {
+    const saved = {};
+    for (const k of Object.keys(overrides)) {
+      saved[k] = globalThis[k];
+      globalThis[k] = overrides[k];
+    }
+    try {
+      return fn();
+    } finally {
+      for (const k of Object.keys(saved)) {
+        if (saved[k] === undefined) delete globalThis[k];
+        else globalThis[k] = saved[k];
+      }
+    }
+  }
+
+  it('[P1] activeRemoteNames 非空时 findScoredExtensionPos 无 TDZ 并返回合法落点', () => {
+    const exitTiles = [{x: 25, y: 0}, {x: 26, y: 0}];
+    const room = {
+      name: 'W9N9',
+      getTerrain: () => ({get: () => 0}),
+      findExitTo: name => (name === 'E8N9' ? 1 : -1),
+      find: type => {
+        if (type === 102) return exitTiles;
+        if (type === 1) return exitTiles;
+        return [];
+      },
+    };
+    const spawn = {pos: {x: 25, y: 25}};
+    withNodeGlobals({FIND_EXIT: 102, TERRAIN_MASK_WALL: 1}, () => {
+      const pos = findScoredExtensionPos(room, spawn, new Set(), {
+        weights: {wSpawn: 1, wSource: 0, wCtrl: 0, wExit: 0.5, wParity: 0},
+        sources: [],
+        ctrl: null,
+        activeRemoteNames: ['E8N9'],
+      });
+      assert.ok(pos && Number.isInteger(pos.x) && Number.isInteger(pos.y), `expected valid pos, got ${JSON.stringify(pos)}`);
+      assert.ok(pos.y >= 3, '不得侵入出口前 2 格');
+    });
+  });
+
+  it('[P2] widenWeights 扩维时原样保留尾部 GENE_COUNT 个策略基因，纯 MLP 仍只输出 MLP 长度', () => {
+    const oldNet = {inSize: 13, hiddenSize: 16, outSize: 8};
+    const newNet = {inSize: 19, hiddenSize: 20, outSize: 12};
+    const oldMlp = netWeightCount(oldNet);
+    const newMlp = netWeightCount(newNet);
+    const strategy = Array.from({length: GENE_COUNT}, (_, i) => Number((0.11 + i * 0.137).toFixed(5)));
+    const mlp = Array.from({length: oldMlp}, (_, i) => Number(((i % 17) * 0.03 - 0.2).toFixed(5)));
+    const full = widenWeights(mlp.concat(strategy), oldNet, newNet);
+    assert.equal(full.length, newMlp + GENE_COUNT);
+    assert.deepEqual(full.slice(newMlp), strategy);
+    const pure = widenWeights(mlp, oldNet, newNet);
+    assert.equal(pure.length, newMlp);
+    assert.deepEqual(full.slice(0, newMlp), pure);
+  });
+
+  it('[P2] 外矿 isContainerSpotSafe 不用主房母巢坐标作锚点（主房坐标在外矿恰为墙也不误判）', () => {
+    const wallSet = new Set(['20,20']);
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        if (dx === -1 && dy === 0) continue; // (19,20) 保留为候选格
+        if (dx === 1 && dy === 0) continue;  // (21,20) 保留为另一邻格
+        wallSet.add(`${20 + dx},${20 + dy}`);
+      }
+    }
+    const remoteRoom = {
+      name: 'E8N9',
+      getTerrain: () => ({get: (x, y) => (wallSet.has(`${x},${y}`) ? 1 : 0)}),
+      find: type => {
+        if (type === 102) return [{x: 4, y: 25}];
+        if (type === 101) return [{pos: {x: 40, y: 40}}];
+        return [];
+      },
+    };
+    assert.equal(remoteRoom.getTerrain().get(20, 20), 1, '测试前置：主房母巢同坐标在外矿确为墙');
+    const occupied = new Set([placementKey(40, 40)]);
+    withNodeGlobals({
+      Game: {spawns: {home: {room: {name: 'W9N9'}, pos: {x: 20, y: 20}}}},
+      FIND_EXIT: 102,
+      FIND_SOURCES: 101,
+      TERRAIN_MASK_WALL: 1,
+    }, () => {
+      assert.equal(isContainerSpotSafe(remoteRoom, 19, 20, occupied), true);
+    });
+  });
+
+  it('[P2] remoteOccupiedSet 纳入外矿矿坑坐标，且 0-CARRY 外矿采矿兵不放置无人修的容器工地', () => {
+    const bundle = buildBotBundle(new Array(netWeightCount(NET) + GENE_COUNT).fill(0), {maxTicks: 50}, NET);
+    const C = {
+      FIND_SOURCES: 101, FIND_EXIT: 102, FIND_STRUCTURES: 103, FIND_MY_CONSTRUCTION_SITES: 104,
+      STRUCTURE_CONTAINER: 'container', STRUCTURE_ROAD: 'road', RESOURCE_ENERGY: 'energy',
+    };
+    let siteCreates = 0;
+    let harvestCalls = 0;
+    const src = {id: 's1', pos: {x: 20, y: 21, findInRange: () => []}, energy: 3000};
+    const remoteRoom = {
+      name: 'E8N9',
+      controller: null,
+      getTerrain: () => ({get: () => 0}),
+      find: type => {
+        if (type === C.FIND_SOURCES) return [src];
+        if (type === C.FIND_EXIT) return [{x: 25, y: 0}];
+        return [];
+      },
+      createConstructionSite: () => { siteCreates++; return 0; },
+    };
+    const runtime = makeTerrainContext(bundle, {...C, Game: {time: 100, rooms: {E8N9: remoteRoom}, spawns: {}}});
+    runtime.__room = remoteRoom;
+    const occupied = vm.runInContext('remoteOccupiedSet(__room, {})', runtime);
+    assert.equal(occupied.has((21 << 6) | 20), true, '矿坑格必须计入 occupied');
+
+    const makeMiner = capacity => ({
+      name: 'rm', spawning: false, memory: {role: 'remoteHarvester', rr: 'E8N9', si: 0},
+      body: capacity > 0 ? [{type: 'work'}, {type: 'carry'}, {type: 'move'}] : [{type: 'work'}, {type: 'move'}],
+      pos: {x: 20, y: 20, roomName: 'E8N9', getRangeTo: () => 1},
+      store: {energy: 0, getCapacity: () => capacity, getFreeCapacity: () => capacity},
+      harvest: () => { harvestCalls++; return 0; },
+      drop: () => 0, build: () => 0, transfer: () => 0, moveTo: () => 0,
+    });
+    const entry = {name: 'E8N9', sources: [{id: 's1', x: 20, y: 21}], seen: true, lastSeen: 100};
+    runtime.__ctx = {
+      mem: {remotes: [entry]},
+      creeps: [],
+      policy: {remoteContainerEnabled: true},
+    };
+    runtime.__c0 = makeMiner(0);
+    runtime.__ctx.creeps = [runtime.__c0];
+    vm.runInContext('runRemoteWorkers(__ctx)', runtime);
+    assert.equal(siteCreates, 0, `0-CARRY 不应放容器工地，实际创建 ${siteCreates}`);
+    assert.ok(harvestCalls >= 1, '0-CARRY 仍应正常坐矿掉地');
+
+    runtime.__c1 = makeMiner(50);
+    runtime.__ctx.creeps = [runtime.__c1];
+    vm.runInContext('runRemoteWorkers(__ctx)', runtime);
+    assert.equal(siteCreates, 1, '开关开启且具 CARRY 容量时仍允许顺手放容器工地');
+  });
+
+  function makeWorkerCreep({role, x, y, body, energy = 0, cap = 50, roomName = 'E1S1'}) {
+    return {
+      name: role, spawning: false, memory: {role, w: false},
+      body: body.map(t => ({type: t})),
+      pos: {
+        x, y, roomName,
+        getRangeTo: target => {
+          const p = target.pos || target;
+          return Math.max(Math.abs(x - p.x), Math.abs(y - p.y));
+        },
+        findClosestByRange: list => list.slice().sort((a, b) => {
+          const pa = a.pos || a;
+          const pb = b.pos || b;
+          const da = Math.max(Math.abs(x - pa.x), Math.abs(y - pa.y));
+          const db = Math.max(Math.abs(x - pb.x), Math.abs(y - pb.y));
+          return da - db;
+        })[0] || null,
+      },
+      room: {name: roomName},
+      store: {energy, getFreeCapacity() { return Math.max(0, cap - this.energy); }, getCapacity: () => cap},
+      stats: {harvest: 0, pickup: 0, drop: 0, lastPickupId: null},
+      harvest() { this.stats.harvest++; return -12; },
+      pickup(d) {
+        this.stats.pickup++;
+        this.stats.lastPickupId = d.id;
+        this.store.energy = Math.min(cap, this.store.energy + (d.amount || 0));
+        return 0;
+      },
+      drop() { this.stats.drop++; this.store.energy = 0; return 0; },
+      transfer(target) { const n = this.store.energy; target.store.energy += n; this.store.energy = 0; return 0; },
+      withdraw() { return -9; },
+      moveTo() { return 0; },
+      upgradeController() { return 0; },
+    };
+  }
+
+  function makeWorkerCtx(creeps, drops, ctrl) {
+    const src = {pos: {x: 20, y: 20}, energy: 3000};
+    return {
+      homeRoomName: 'E1S1', spawn: {pos: {x: 25, y: 25}}, mem: {}, creeps,
+      sources: [src], activeSources: [src], unfilled: [], drops,
+      sourceContainers: [], allSourceContainers: [], depositTargets: [], withdrawTargets: [],
+      repairContainers: [], repairRoads: [], sites: [], ctrl, upgradeContainer: null,
+      homeEnergyAvailable: 100, policy: {upgradeDeliveryBias: 0.5},
+    };
+  }
+
+  it('[P2] 0-WORK 搬运兵有残粮时不调 harvest 空转而是送走能量，且不捡回升级区自己刚投的掉落能量', () => {
+    const bundle = buildBotBundle(new Array(netWeightCount(NET) + GENE_COUNT).fill(0), {maxTicks: 50}, NET);
+    const runtime = makeTerrainContext(bundle);
+    const ctrl = {pos: {x: 40, y: 40}};
+    const hauler = makeWorkerCreep({role: 'hauler', x: 40, y: 39, body: ['carry', 'move'], energy: 20, cap: 50});
+    const ctxObj = makeWorkerCtx([hauler], [], ctrl);
+    runtime.__testCtx = ctxObj;
+
+    vm.runInContext('runWorkers(__testCtx)', runtime);
+    assert.equal(hauler.stats.harvest, 0, '0-WORK hauler 绝不能调 harvest 空转');
+    assert.equal(hauler.stats.drop, 1, '身上余粮应直接投放到升级区而不是带去矿边');
+
+    // 模拟刚投到控制器脚下的掉落能量进入下一 tick
+    ctxObj.drops = [{id: 'ctrlDrop', amount: 20, pos: {x: 40, y: 39}}];
+    vm.runInContext('runWorkers(__testCtx)', runtime);
+    assert.equal(hauler.stats.pickup, 0, 'hauler 不得把刚投在升级区的能量又捡回来');
+    assert.equal(hauler.stats.harvest, 0);
+  });
+
+  it('[P2 二阶] upgrader 收集能量时优先拾取控制器 range<=3 内的地面能量堆', () => {
+    const bundle = buildBotBundle(new Array(netWeightCount(NET) + GENE_COUNT).fill(0), {maxTicks: 50}, NET);
+    const runtime = makeTerrainContext(bundle);
+    const ctrl = {pos: {x: 40, y: 40}};
+    const upgrader = makeWorkerCreep({role: 'upgrader', x: 40, y: 41, body: ['work', 'carry', 'move'], energy: 0, cap: 50});
+    const farDrop = {id: 'farDrop', amount: 500, pos: {x: 5, y: 5}};
+    const nearCtrlDrop = {id: 'nearCtrlDrop', amount: 20, pos: {x: 40, y: 39}};
+    runtime.__testCtx = makeWorkerCtx([upgrader], [farDrop, nearCtrlDrop], ctrl);
+    vm.runInContext('runWorkers(__testCtx)', runtime);
+    assert.equal(upgrader.stats.lastPickupId, 'nearCtrlDrop');
   });
 });

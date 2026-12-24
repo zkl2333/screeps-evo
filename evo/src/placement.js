@@ -150,6 +150,8 @@ function terrainWallFn(room) {
 
 function findScoredExtensionPos(room, spawn, occupied, opts = {}) {
   if (!room || !spawn) return null;
+  const sx = spawn.pos.x;
+  const sy = spawn.pos.y;
   const sources = opts.sources || [];
   const ctrl = opts.ctrl || null;
   const exitTiles = opts.exitTiles || roomExitTiles(room);
@@ -185,8 +187,6 @@ function findScoredExtensionPos(room, spawn, occupied, opts = {}) {
     }
     if (found > 0) exitPos = {x: sumX / found, y: sumY / found};
   }
-  const sx = spawn.pos.x;
-  const sy = spawn.pos.y;
   const candidates = [];
   for (let y = 3; y <= 46; y++) {
     for (let x = 3; x <= 46; x++) {
@@ -209,13 +209,34 @@ function findScoredExtensionPos(room, spawn, occupied, opts = {}) {
 function isContainerSpotSafe(room, x, y, occupied) {
   if (x < 3 || x > 46 || y < 3 || y > 46) return false;
   if (typeof Game === 'undefined') return true;
-  const spawnObj = Object.values(Game.spawns)[0];
-  if (!spawnObj) return true;
   const sources = room.find(FIND_SOURCES) || [];
   const exits = roomExitTiles(room);
+  const isWall = terrainWallFn(room);
+  const isOcc = (px, py) => Boolean(occupied && (occupied.has(placementKey(px, py)) || occupied.has((py << 6) | px)));
+  const spawnObj = Game.spawns ? Object.values(Game.spawns)[0] : null;
+  let anchor = null;
+  if (spawnObj && spawnObj.room && (!room.name || spawnObj.room.name === room.name)) {
+    anchor = spawnObj;
+  } else if (exits.length > 0) {
+    anchor = {pos: exits[0]};
+  } else {
+    for (let i = 0; i < sources.length && !anchor; i++) {
+      for (let dy = -1; dy <= 1 && !anchor; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = sources[i].pos.x + dx;
+          const ny = sources[i].pos.y + dy;
+          if (nx < 0 || ny < 0 || nx >= 50 || ny >= 50 || isWall(nx, ny) || isOcc(nx, ny)) continue;
+          anchor = {pos: {x: nx, y: ny}};
+          break;
+        }
+      }
+    }
+  }
+  if (!anchor) return false;
   return isSafePlacement({
-    width: 50, height: 50, isWall: terrainWallFn(room), occupied,
-    spawn: spawnObj, sources, exitTiles: exits, candidate: {x, y},
+    width: 50, height: 50, isWall, occupied,
+    spawn: anchor, sources, exitTiles: exits, candidate: {x, y},
   });
 }
 

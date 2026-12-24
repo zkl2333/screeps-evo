@@ -15,6 +15,12 @@ function creepEnergy(creep) {
   return creep.store[RESOURCE_ENERGY] || 0;
 }
 
+function posRange(a, b) {
+  const pa = a.pos || a;
+  const pb = b.pos || b;
+  return Math.max(Math.abs(pa.x - pb.x), Math.abs(pa.y - pb.y));
+}
+
 function transferOrMove(creep, target) {
   const res = creep.transfer(target, RESOURCE_ENERGY);
   if (res === ERR_NOT_IN_RANGE) creep.moveTo(target, {reusePath: 8, ignoreCreeps: false});
@@ -47,8 +53,11 @@ function pickSourceIndex(creep, ctx) {
   return best;
 }
 
-function pickDropForHauler(creep, ctx) {
-  const drops = ctx.drops || [];
+function pickDropForHauler(creep, ctx, pool = ctx.drops, includeUpgradeZone = false) {
+  const raw = pool || [];
+  if (raw.length === 0) return null;
+  const outside = raw.filter(d => includeUpgradeZone || !(ctx.ctrl && posRange(d.pos, ctx.ctrl) <= 3));
+  const drops = outside.length > 0 ? outside : ((ctx.unfilled && ctx.unfilled.length > 0) ? raw : []);
   if (drops.length === 0) return null;
   const claims = new Map();
   for (let i = 0; i < ctx.creeps.length; i++) {
@@ -64,7 +73,7 @@ function pickDropForHauler(creep, ctx) {
     const claimed = claims.get(d.id) || 0;
     const effective = Math.max(0, (d.amount || 0) - claimed * 50);
     if (effective < 10 && drops.length > 1) continue;
-    const dist = creep.pos.getRangeTo(d.pos);
+    const dist = posRange(creep.pos, d.pos);
     const score = (effective + 15) / (dist + 6) - claimed * 4;
     if (score > bestScore) {
       bestScore = score;
@@ -122,7 +131,17 @@ function deliverHaulerLoad(creep, ctx) {
   deliverToUpgradeZone(creep, ctx);
 }
 
-function gatherEnergy(creep, ctx, allowContainers = true) {
+function gatherEnergy(creep, ctx, allowContainers = true, preferUpgradeDrops = false) {
+  if (preferUpgradeDrops && ctx.ctrl) {
+    const near = (ctx.drops || []).filter(d => posRange(d.pos, ctx.ctrl) <= 3);
+    if (near.length > 0) {
+      const drop = pickDropForHauler(creep, ctx, near, true);
+      if (drop) {
+        if (creep.pickup(drop) === ERR_NOT_IN_RANGE) creep.moveTo(drop, {reusePath: 8, ignoreCreeps: false});
+        return true;
+      }
+    }
+  }
   const drop = pickDropForHauler(creep, ctx);
   if (drop) {
     if (creep.pickup(drop) === ERR_NOT_IN_RANGE) creep.moveTo(drop, {reusePath: 8, ignoreCreeps: false});
@@ -144,6 +163,17 @@ function gatherEnergy(creep, ctx, allowContainers = true) {
       if (creep.withdraw(st, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) creep.moveTo(st, {reusePath: 8});
       return true;
     }
+  }
+  if (countWorkParts(creep) <= 0) {
+    const anyCont = (ctx.sourceContainers || []).filter(c => c.store[RESOURCE_ENERGY] > 0);
+    if (anyCont.length > 0) {
+      const sc = creep.pos.findClosestByRange(anyCont);
+      if (sc) {
+        if (creep.withdraw(sc, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) creep.moveTo(sc, {reusePath: 8});
+        return true;
+      }
+    }
+    return false;
   }
   const pool = ctx.activeSources.length > 0 ? ctx.activeSources : ctx.sources;
   if (!pool || pool.length === 0) return false;
@@ -297,7 +327,7 @@ function runUpgrader(creep, ctx) {
     upgradeOrDrop(creep, ctx);
     return;
   }
-  gatherEnergy(creep, ctx, true);
+  gatherEnergy(creep, ctx, true, true);
   if (creep.store.getFreeCapacity() === 0) creep.memory.w = true;
 }
 

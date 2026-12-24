@@ -28,6 +28,8 @@ function remoteOccupiedSet(room, ctx) {
   }
   const sites = room.find(FIND_MY_CONSTRUCTION_SITES) || [];
   for (let i = 0; i < sites.length; i++) set.add(tileKey(sites[i].pos.x, sites[i].pos.y));
+  const srcs = room.find(FIND_SOURCES) || [];
+  for (let i = 0; i < srcs.length; i++) set.add(tileKey(srcs[i].pos.x, srcs[i].pos.y));
   if (room.controller) set.add(tileKey(room.controller.pos.x, room.controller.pos.y));
   ctx.remoteOccupied[room.name] = set;
   return set;
@@ -72,7 +74,7 @@ function runRemoteHarvester(creep, ctx) {
 
   // 基因开启时允许放置外矿容器工地，但只顺手修、绝不中断坐矿。
   const policy = ctx.policy || {};
-  if (policy.remoteContainerEnabled) {
+  if (policy.remoteContainerEnabled && (creep.store.getCapacity(RESOURCE_ENERGY) || 0) > 0) {
     const contSite = src.pos.findInRange(FIND_MY_CONSTRUCTION_SITES, 1, {
       filter: s => s.structureType === STRUCTURE_CONTAINER,
     })[0];
