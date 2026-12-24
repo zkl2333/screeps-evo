@@ -16,6 +16,7 @@ import {
   v4IsNearAny,
   v4ScoreAndPickFoot,
 } from './hands-v4.js';
+import {v4CreateFieldContext, v4PickRenewCandidate} from './supply-v4.js';
 import {sameRoomCheb, updateWorldIntel, worldOpenAdjCount} from './world-v4.js';
 
 const V4_RCL_COST = [0, 200, 45000, 135000, 405000, 1215000, 3645000, 10935000];
@@ -34,7 +35,7 @@ function v4InitMemory(roomName) {
       swampRatio: null, uniqueBodies: {}, zeroMoveSpawned: 0, pullActions: 0,
       concurrentHandFootTicks: 0, dualHandTicks: 0,
       harvestedEnergy: 0, remoteHarvestedEnergy: 0, deliveredSpawnEnergy: 0,
-      reserveActions: 0,
+      reserveActions: 0, renewActions: 0, dropActions: 0,
       extPlaced: 0, contPlaced: 0, storagePlaced: 0, roadsPlaced: 0,
       heat: {}, intel: {}, siteProg: {}, deadSites: {},
     };
@@ -202,6 +203,8 @@ function runTickV4(genome, cfg) {
 
   const creeps = Object.keys(Game.creeps || {}).map(k => Game.creeps[k]).filter(Boolean);
   const livingCreeps = creeps.filter(c => !c.spawning && c.pos);
+  const statsMap = new Map();
+  for (const c of livingCreeps) statsMap.set(c, v4CreepStats(c));
 
   const spawnInputs = v4BuildSpawnInputs({
     room, spawn, ctrl, homeSources: homeObj.sources, remoteSources,
@@ -222,8 +225,10 @@ function runTickV4(genome, cfg) {
   }
 
   if (!spawn.spawning) {
+    const eAvail = room.energyAvailable || 0;
+    const eCap = room.energyCapacityAvailable || 300;
     const decision = composeContinuousBody(
-      spawnOut, room.energyAvailable || 0, room.energyCapacityAvailable || 300,
+      spawnOut, eAvail, eCap,
       hasSelfMobileHelper, {
         waitTicks: mem.spawnWaitTicks || 0,
         patienceTicks: genome.scalars.patienceTicks,
@@ -231,20 +236,30 @@ function runTickV4(genome, cfg) {
         spawnNearImmobile,
       },
     );
-    if (decision.action === 'wait') {
-      mem.spawnWaitTicks = (mem.spawnWaitTicks || 0) + 1;
-    } else if (decision.action === 'spawn' && decision.body.length > 0) {
-      const targetPos = homeObj.sources.length ? homeObj.sources[0].pos : ctrl.pos;
-      const res = spawnWithDirections(spawn, decision.body, 'c' + (mem.seq + 1), {memory: {}}, targetPos, room);
-      if (res === pv4OkCode()) {
-        mem.seq++;
-        mem.spawnWaitTicks = 0;
-        const recipe = formatBodyRecipe(decision.body);
-        mem.uniqueBodies[recipe] = (mem.uniqueBodies[recipe] || 0) + 1;
-        if (!decision.body.includes(typeof MOVE !== 'undefined' ? MOVE : 'move')) mem.zeroMoveSpawned++;
+    const bestRenew = v4PickRenewCandidate(spawn, livingCreeps, statsMap, eAvail, eCap, genome);
+    let renewed = false;
+    if (bestRenew && bestRenew.score > 0 && (decision.action !== 'spawn' || bestRenew.score > decision.spawnDrive)) {
+      if (typeof spawn.renewCreep === 'function' && spawn.renewCreep(bestRenew.creep) === pv4OkCode()) {
+        mem.renewActions = (mem.renewActions || 0) + 1;
+        renewed = true;
       }
-    } else {
-      mem.spawnWaitTicks = 0;
+    }
+    if (!renewed) {
+      if (decision.action === 'wait') {
+        mem.spawnWaitTicks = (mem.spawnWaitTicks || 0) + 1;
+      } else if (decision.action === 'spawn' && decision.body.length > 0) {
+        const targetPos = homeObj.sources.length ? homeObj.sources[0].pos : ctrl.pos;
+        const res = spawnWithDirections(spawn, decision.body, 'c' + (mem.seq + 1), {memory: {}}, targetPos, room);
+        if (res === pv4OkCode()) {
+          mem.seq++;
+          mem.spawnWaitTicks = 0;
+          const recipe = formatBodyRecipe(decision.body);
+          mem.uniqueBodies[recipe] = (mem.uniqueBodies[recipe] || 0) + 1;
+          if (!decision.body.includes(typeof MOVE !== 'undefined' ? MOVE : 'move')) mem.zeroMoveSpawned++;
+        }
+      } else {
+        mem.spawnWaitTicks = 0;
+      }
     }
   }
 
@@ -299,14 +314,18 @@ function runTickV4(genome, cfg) {
   const ctx = {
     room, spawn, ctrl, sources, structs, sites, drops, tombs, ruins,
     livingCreeps, mem, srcOpenAdj, contOccupants, intel: mem.intel,
-    visibleRoomSet, activeRemoteRooms,
+    visibleRoomSet, activeRemoteRooms, statsMap,
+  };
+  ctx.fieldCtx = v4CreateFieldContext(ctx, statsMap);
+  const footCtx = {
+    fieldCtx: ctx.fieldCtx,
+    roomEnergyAvail: room.energyAvailable || 0,
+    roomEnergyCap: room.energyCapacityAvailable || 300,
   };
   const immobileList = [];
   const mobileList = [];
-  const statsMap = new Map();
   for (const c of livingCreeps) {
-    const st = v4CreepStats(c);
-    statsMap.set(c, st);
+    const st = statsMap.get(c);
     (st.isImmobile ? immobileList : mobileList).push(c);
   }
   const seatedWork = new Map();
@@ -336,13 +355,13 @@ function runTickV4(genome, cfg) {
       enrouteCounts.set(pick.id, (enrouteCounts.get(pick.id) || 0) + 1);
     }
     if (pick.type === 1) claimedEnergy.set(pick.id, (claimedEnergy.get(pick.id) || 0) + st.free);
-    if (pick.type === 2) claimedEnergy.set(pick.id, (claimedEnergy.get(pick.id) || 0) + st.energy);
+    if (pick.type === 2 || pick.type === 8) claimedEnergy.set(pick.id, (claimedEnergy.get(pick.id) || 0) + st.energy);
   };
 
   const tugTargets = [];
   for (const c of immobileList) {
     const st = statsMap.get(c);
-    const pick = v4ScoreAndPickFoot(c, st, v4BuildFootCandidates(ctx, claimedCounts, claimedEnergy), genome, genome.scalars.claimScale, true, contOccupants, satInfo);
+    const pick = v4ScoreAndPickFoot(c, st, v4BuildFootCandidates(ctx, claimedCounts, claimedEnergy, c), genome, genome.scalars.claimScale, true, contOccupants, satInfo, footCtx);
     if (c.memory) c.memory.lt = pick ? pick.id : null;
     if (!pick) continue;
     claimPick(pick, st, c);
@@ -358,8 +377,8 @@ function runTickV4(genome, cfg) {
   }
   for (const c of mobileList) {
     const st = statsMap.get(c);
-    const cands = v4BuildFootCandidates(ctx, claimedCounts, claimedEnergy).concat(tugTargets);
-    const pick = v4ScoreAndPickFoot(c, st, cands, genome, genome.scalars.claimScale, hasNearContEnergy(c), contOccupants, satInfo);
+    const cands = v4BuildFootCandidates(ctx, claimedCounts, claimedEnergy, c).concat(tugTargets);
+    const pick = v4ScoreAndPickFoot(c, st, cands, genome, genome.scalars.claimScale, hasNearContEnergy(c), contOccupants, satInfo, footCtx);
     if (c.memory) c.memory.lt = pick ? pick.id : null;
     if (!pick) continue;
     if (pick.type === 5) { pick.claimed = true; executeTugStep(c, pick.passenger, pick.desiredGoal, tc); }
@@ -410,6 +429,9 @@ function runTickV4(genome, cfg) {
       extBuilt, contBuilt, storageBuilt, roadsBuilt, energyCap: room.energyCapacityAvailable || 0,
       remotesSeen: worldInfo.remotesSeen, remotesReserved: worldInfo.remotesReserved,
       reserveActions: mem.reserveActions || 0,
+      renewActions: mem.renewActions || 0,
+      dropActions: mem.dropActions || 0,
+      spawnPos: {x: spawn.pos.x, y: spawn.pos.y},
       sites: sites.length, swampRatio: Number((mem.swampRatio || 0).toFixed(4)),
     }));
   }

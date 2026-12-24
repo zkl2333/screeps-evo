@@ -1,9 +1,9 @@
 import {existsSync, readFileSync} from 'node:fs';
 import {dirname, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {TOTAL_WEIGHTS} from './src/genome-v4.js';
+import {LEGACY_V4_WEIGHTS, TOTAL_WEIGHTS, upgradeLegacyWeightsV4} from './src/genome-v4.js';
 
-export {TOTAL_WEIGHTS};
+export {LEGACY_V4_WEIGHTS, TOTAL_WEIGHTS, upgradeLegacyWeightsV4};
 export const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)));
 
 function resolveKrebsBin() {
@@ -154,6 +154,7 @@ const navSrc = readFileSync(resolve(PROJECT_ROOT, 'src/nav-v4.js'), 'utf8');
 const physicsSrc = readFileSync(resolve(PROJECT_ROOT, 'src/physics-v4.js'), 'utf8');
 const tugSrc = readFileSync(resolve(PROJECT_ROOT, 'src/tug-v4.js'), 'utf8');
 const infraSrc = readFileSync(resolve(PROJECT_ROOT, 'src/infra-v4.js'), 'utf8');
+const supplySrc = readFileSync(resolve(PROJECT_ROOT, 'src/supply-v4.js'), 'utf8');
 const handsSrc = readFileSync(resolve(PROJECT_ROOT, 'src/hands-v4.js'), 'utf8');
 const runtimeSrc = readFileSync(resolve(PROJECT_ROOT, 'src/runtime-v4.js'), 'utf8');
 
@@ -172,6 +173,7 @@ export function buildBotBundle(weights, cfg = {}) {
     stripModuleSyntax(physicsSrc),
     stripModuleSyntax(tugSrc),
     stripModuleSyntax(infraSrc),
+    stripModuleSyntax(supplySrc),
     stripModuleSyntax(handsSrc),
     stripModuleSyntax(runtimeSrc),
     'const __V4_GENOME = decodeGenomeV4(__WEIGHTS);',

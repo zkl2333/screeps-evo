@@ -1,8 +1,7 @@
 /**
  * evo-v4 neuroevolution driver for local krebs sandbox.
- * Supports 3-rung successive halving funnel, RCL-3-triggered auto-horizon expansion
- * (12,000 -> 25,000 ticks) with same-scale elite re-evaluation, blind-seed isolation,
- * and lossless checkpoint resume.
+ * Supports 3-rung successive halving funnel, RCL-3 auto-horizon (12k->25k),
+ * blind-seed isolation, tick-0 spawn relocation, and lossless 949->TOTAL resume.
  */
 import {spawn, spawnSync} from 'node:child_process';
 import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
@@ -10,27 +9,19 @@ import {cpus, tmpdir} from 'node:os';
 import {dirname, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {
-  BOOTSTRAP_FUNNEL,
-  buildBotBundle,
-  createRng,
-  crossoverV4,
-  DEFAULT_WORLD,
-  KREBS_BIN,
-  LONG_FUNNEL,
-  MAX_TICKS,
-  mutateV4,
-  PROJECT_ROOT,
-  randomWeights,
-  SEEDS,
-  TOTAL_WEIGHTS,
+  BOOTSTRAP_FUNNEL, buildBotBundle, createRng, crossoverV4, DEFAULT_WORLD,
+  KREBS_BIN, LEGACY_V4_WEIGHTS, LONG_FUNNEL, MAX_TICKS, mutateV4,
+  PROJECT_ROOT, randomWeights, SEEDS, TOTAL_WEIGHTS, upgradeLegacyWeightsV4,
 } from '../config.mjs';
+import {decodeGenomeV4} from '../src/genome-v4.js';
+import {selectInitialSpawnPos} from '../src/supply-v4.js';
 import {prepareWorldCache, writePatchedSnapshot} from './world-cache.mjs';
 
 function resolveScratchRoot() {
   if (process.env.SCREEPS_EVO_TMP) return resolve(process.env.SCREEPS_EVO_TMP, 'screeps-evo-v4-tmp');
   if (process.platform === 'linux' && existsSync('/dev/shm')) {
     const shm = '/dev/shm/screeps-evo-v4-tmp';
-    try { mkdirSync(shm, {recursive: true}); return shm; } catch { /* fallback to tmpdir */ }
+    try { mkdirSync(shm, {recursive: true}); return shm; } catch { /* fallback */ }
   }
   return resolve(tmpdir(), 'screeps-evo-v4-tmp');
 }
@@ -60,9 +51,7 @@ function parseSeeds(raw, allowBlind = false) {
     const n = Number(p);
     if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`Invalid --seeds value: ${p}`);
     if (seen.has(n)) throw new Error(`Duplicate seed in --seeds: ${n}`);
-    if (!allowBlind && SEEDS.blinds.includes(n)) {
-      throw new Error(`Blind seed ${n} is strictly isolated and cannot be used in training`);
-    }
+    if (!allowBlind && SEEDS.blinds.includes(n)) throw new Error(`Blind seed ${n} is strictly isolated and cannot be used in training`);
     seen.add(n);
     out.push(n);
   }
@@ -72,9 +61,7 @@ function parseSeeds(raw, allowBlind = false) {
 function getFunnelConfig(horizonMode = 'bootstrap', fixedTicks = MAX_TICKS, autoHorizon = true) {
   if (!autoHorizon) {
     const r3 = Math.max(1, Number(fixedTicks) || MAX_TICKS);
-    if (r3 >= 6000) {
-      return {mode: 'fixed', rung1: Math.max(100, Math.round(r3 * 0.3)), rung2: Math.max(200, Math.round(r3 * 0.625)), rung3: r3};
-    }
+    if (r3 >= 6000) return {mode: 'fixed', rung1: Math.max(100, Math.round(r3 * 0.3)), rung2: Math.max(200, Math.round(r3 * 0.625)), rung3: r3};
     return {mode: 'fixed', rung1: 0, rung2: 0, rung3: r3};
   }
   return horizonMode === 'long' ? {...LONG_FUNNEL} : {...BOOTSTRAP_FUNNEL};
@@ -97,14 +84,43 @@ function rankCandidates(cands) {
 }
 
 function buildWarmStartPopulation(priorWeights, popSize, rng, totalWeights = TOTAL_WEIGHTS) {
-  if (!Array.isArray(priorWeights) || priorWeights.length !== totalWeights || !priorWeights.every(v => typeof v === 'number' && Number.isFinite(v))) {
-    throw new Error(`Invalid warm-start weights: expected ${totalWeights} finite numbers`);
+  const validLen = Array.isArray(priorWeights) && (priorWeights.length === totalWeights || priorWeights.length === LEGACY_V4_WEIGHTS);
+  if (!validLen || !priorWeights.every(v => typeof v === 'number' && Number.isFinite(v))) {
+    throw new Error(`Invalid warm-start weights: expected ${totalWeights} (or ${LEGACY_V4_WEIGHTS}) finite numbers`);
   }
+  const isLegacy = priorWeights.length === LEGACY_V4_WEIGHTS && totalWeights === TOTAL_WEIGHTS;
   const warmCount = Math.max(1, Math.floor(popSize * 0.25));
-  const pop = [priorWeights.slice()];
-  for (let i = 1; i < warmCount; i++) pop.push(mutateV4(priorWeights, rng, 0.25, 0.5));
+  const safeBase = isLegacy ? upgradeLegacyWeightsV4(priorWeights, {activateExploration: false}) : priorWeights.slice();
+  const pop = [safeBase];
+  for (let i = 1; i < warmCount; i++) {
+    const seedW = isLegacy ? upgradeLegacyWeightsV4(priorWeights, {rng, activateExploration: true}) : priorWeights;
+    pop.push(mutateV4(seedW, rng, 0.25, 0.5));
+  }
   while (pop.length < popSize) pop.push(randomWeights(rng, 0.7, totalWeights));
-  return {pop, warmCount, freshCount: pop.length - warmCount};
+  return {pop, warmCount, freshCount: pop.length - warmCount, upgradedFromLegacy: isLegacy};
+}
+
+function upgradeLegacyCheckpoint(ckpt, elites, rng) {
+  let upgraded = 0;
+  const pop = (ckpt.population || []).map((w, i) => {
+    if (Array.isArray(w) && w.length === LEGACY_V4_WEIGHTS) {
+      upgraded++;
+      if (i < elites) return upgradeLegacyWeightsV4(w, {activateExploration: false});
+      return mutateV4(upgradeLegacyWeightsV4(w, {rng, activateExploration: true}), rng, 0.10, 0.35);
+    }
+    return w;
+  });
+  const eliteCache = (ckpt.eliteCache || []).map(e => {
+    if (e && Array.isArray(e.weights) && e.weights.length === LEGACY_V4_WEIGHTS) {
+      return {...e, weights: upgradeLegacyWeightsV4(e.weights, {activateExploration: false})};
+    }
+    return e;
+  });
+  let bestEver = ckpt.bestEver || null;
+  if (bestEver && Array.isArray(bestEver.weights) && bestEver.weights.length === LEGACY_V4_WEIGHTS) {
+    bestEver = {...bestEver, weights: upgradeLegacyWeightsV4(bestEver.weights, {activateExploration: false})};
+  }
+  return {population: pop, eliteCache, bestEver, upgraded};
 }
 
 function assertSameScaleFinalists(cands, expectedTicks) {
@@ -120,9 +136,7 @@ function tournamentPick(ranked, rng, k = 3) {
   let best = ranked[Math.floor(rng() * cap)];
   for (let i = 1; i < k; i++) {
     const c = ranked[Math.floor(rng() * cap)];
-    if ((c.stage || 1) > (best.stage || 1) || ((c.stage || 1) === (best.stage || 1) && c.meanFitness > best.meanFitness)) {
-      best = c;
-    }
+    if ((c.stage || 1) > (best.stage || 1) || ((c.stage || 1) === (best.stage || 1) && c.meanFitness > best.meanFitness)) best = c;
   }
   return best;
 }
@@ -136,7 +150,7 @@ function resolveKrebsSpawnCommand(krebsBin, args, {platform = process.platform, 
   return {command: krebsBin, args: krebsArgs};
 }
 
-function runOneEval(bundle, seed, maxTicks, world, worldCache, pinOpts = {}) {
+function runOneEval(bundle, seed, maxTicks, world, worldCache, pinOpts = {}, spawnPos = null) {
   return new Promise((resolvePromise, rejectPromise) => {
     const dir = mkdtempSync(resolve(SCRATCH_ROOT, 'run-'));
     const botFile = resolve(dir, 'main.js');
@@ -146,7 +160,7 @@ function runOneEval(bundle, seed, maxTicks, world, worldCache, pinOpts = {}) {
       const tpl = worldCache ? worldCache.getTemplate(seed) : null;
       if (tpl) {
         const snapDir = resolve(dir, 'snap');
-        writePatchedSnapshot(tpl, bundle, snapDir);
+        writePatchedSnapshot(tpl, bundle, snapDir, spawnPos);
         args = ['bench', '--bots', '1', '--load', snapDir, '--world', world, '--seed', String(seed),
           '--ticks', String(maxTicks), '--warmup', '0', '--bot', botFile, '--runner-threads', '1', '--console'];
       } else {
@@ -218,6 +232,8 @@ function summarizeCandidate(weights, runs, stage, ticksEvaluated) {
     totalConcurrent: sum(r => r.concurrentHandFootTicks),
     totalErrors: sum(r => r.errors),
     totalReserveActions: sum(r => r.reserveActions),
+    totalRenewActions: sum(r => r.renewActions),
+    totalDropActions: sum(r => r.dropActions),
     totalRemoteEnergy: sum(r => r.remoteHarvestedEnergy),
     uniqueBodies: mergedBodies,
   };
@@ -233,8 +249,9 @@ function compactSummary(c) {
     stage: c.stage, ticksEvaluated: c.ticksEvaluated,
     meanScore: c.meanScore, meanFitness: c.meanFitness, meanCumProgress: c.meanCumProgress,
     maxRcl: c.maxRcl, totalPulls: c.totalPulls, totalConcurrent: c.totalConcurrent,
-    totalReserveActions: c.totalReserveActions || 0, totalRemoteEnergy: c.totalRemoteEnergy || 0,
-    totalErrors: c.totalErrors, uniqueBodies: c.uniqueBodies,
+    totalReserveActions: c.totalReserveActions || 0,
+    totalRenewActions: c.totalRenewActions || 0, totalDropActions: c.totalDropActions || 0,
+    totalRemoteEnergy: c.totalRemoteEnergy || 0, totalErrors: c.totalErrors, uniqueBodies: c.uniqueBodies,
     runs: c.runs.map(r => ({
       seed: r.seed, rcl: r.rcl, progress: r.progress, cumProgress: r.cumProgress,
       score: r.score, fitness: r.fitness, rcl2Tick: r.rcl2Tick, rcl3Tick: r.rcl3Tick,
@@ -242,13 +259,13 @@ function compactSummary(c) {
       uniqueBodies: r.uniqueBodies, zeroMoveSpawned: r.zeroMoveSpawned,
       pullActions: r.pullActions, concurrentHandFootTicks: r.concurrentHandFootTicks,
       dualHandTicks: r.dualHandTicks, harvestedEnergy: r.harvestedEnergy,
-      remoteHarvestedEnergy: r.remoteHarvestedEnergy || 0,
-      deliveredSpawnEnergy: r.deliveredSpawnEnergy,
+      remoteHarvestedEnergy: r.remoteHarvestedEnergy || 0, deliveredSpawnEnergy: r.deliveredSpawnEnergy,
       extPlaced: r.extPlaced, contPlaced: r.contPlaced, storagePlaced: r.storagePlaced, roadsPlaced: r.roadsPlaced,
       extBuilt: r.extBuilt || 0, contBuilt: r.contBuilt || 0, storageBuilt: r.storageBuilt || 0,
       roadsBuilt: r.roadsBuilt || 0, energyCap: r.energyCap || 0,
       remotesSeen: r.remotesSeen || 0, remotesReserved: r.remotesReserved || 0,
-      reserveActions: r.reserveActions || 0, errors: r.errors,
+      reserveActions: r.reserveActions || 0, renewActions: r.renewActions || 0, dropActions: r.dropActions || 0,
+      spawnPos: r.spawnPos || null, errors: r.errors,
     })),
   };
 }
@@ -258,12 +275,14 @@ async function evalBatch(items, ticks, stage, trainSeeds, world, worldCache, wor
   const evalRunner = opts.evalRunner || runOneEval;
   const pinOpts = opts.pinOpts || {};
   const bundles = items.map(it => buildBotBundle(it.weights, {maxTicks: ticks}));
+  const genomes = worldCache && typeof worldCache.getRoomGeo === 'function' ? items.map(it => decodeGenomeV4(it.weights)) : null;
   const numSeeds = trainSeeds.length;
   const flatTasks = [];
   for (let i = 0; i < items.length; i++) {
     for (let s = 0; s < numSeeds; s++) {
       const bundle = bundles[i], seed = trainSeeds[s];
-      flatTasks.push(workerSlot => evalRunner(bundle, seed, ticks, world, worldCache, {...pinOpts, workerSlot}));
+      const spawnPos = genomes ? selectInitialSpawnPos(genomes[i], worldCache.getRoomGeo(seed)) : null;
+      flatTasks.push(workerSlot => evalRunner(bundle, seed, ticks, world, worldCache, {...pinOpts, workerSlot}, spawnPos));
     }
   }
   const flatResults = await runPool(flatTasks, workers);
@@ -289,8 +308,8 @@ async function main() {
   const tasksetAvailable = process.platform === 'linux' && pinCores && spawnSync('taskset', ['--version'], {stdio: 'ignore'}).status === 0;
   const pinOpts = {platform: process.platform, tasksetAvailable, pinCores, cpuCount};
   const rngSeed = Number(args.seed || 20261224);
-  const outPath = resolve(process.cwd(), args.out || resolve(PROJECT_ROOT, 'data/v4-phase2-pilot.json'));
-  const ckptPath = resolve(process.cwd(), args['checkpoint-out'] || resolve(PROJECT_ROOT, 'data/v4-phase2-pilot-ckpt.json'));
+  const outPath = resolve(process.cwd(), args.out || resolve(PROJECT_ROOT, 'data/v4-phase4-pilot.json'));
+  const ckptPath = resolve(process.cwd(), args['checkpoint-out'] || resolve(PROJECT_ROOT, 'data/v4-phase4-pilot-ckpt.json'));
 
   let rng = createRng(rngSeed);
   let pop = [], startGen = 1, history = [], bestEver = null, eliteCache = [];
@@ -300,15 +319,14 @@ async function main() {
   if (args.resume && existsSync(resolve(process.cwd(), args.resume))) {
     const ckpt = JSON.parse(readFileSync(resolve(process.cwd(), args.resume), 'utf8'));
     rng = createRng(ckpt.rngSeed || rngSeed, ckpt.rngState);
-    pop = ckpt.population;
+    const up = upgradeLegacyCheckpoint(ckpt, elites, rng);
+    pop = up.population; eliteCache = up.eliteCache; bestEver = up.bestEver;
     startGen = (ckpt.generation || 0) + 1;
     history = ckpt.history || [];
-    bestEver = ckpt.bestEver || null;
-    eliteCache = ckpt.eliteCache || [];
     horizonMode = ckpt.horizonMode || 'bootstrap';
     currentFinalTicks = ckpt.currentFinalTicks || getFunnelConfig(horizonMode, fixedTicks, autoHorizon).rung3;
     totalErrors = ckpt.totalErrors || 0;
-    console.log(`[evo-v4] resumed ${args.resume} at gen ${startGen} (mode=${horizonMode}, finalTicks=${currentFinalTicks})`);
+    console.log(`[evo-v4] resumed ${args.resume} at gen ${startGen} (mode=${horizonMode}, finalTicks=${currentFinalTicks}, upgraded=${up.upgraded})`);
   } else if (args['warm-start']) {
     const wsPath = resolve(process.cwd(), String(args['warm-start']));
     if (!existsSync(wsPath)) throw new Error(`Warm-start file not found: ${wsPath}`);
@@ -316,7 +334,7 @@ async function main() {
     const prior = (wsData.champion && wsData.champion.weights) || (wsData.bestEver && wsData.bestEver.weights) || null;
     const built = buildWarmStartPopulation(prior, popSize, rng, TOTAL_WEIGHTS);
     pop = built.pop;
-    console.log(`[evo-v4] warm-start ${args['warm-start']} loaded (prior=${built.warmCount}, fresh=${built.freshCount})`);
+    console.log(`[evo-v4] warm-start ${args['warm-start']} loaded (prior=${built.warmCount}, fresh=${built.freshCount}, legacy=${built.upgradedFromLegacy})`);
   } else {
     for (let i = 0; i < popSize; i++) pop.push(randomWeights(rng, 0.7, TOTAL_WEIGHTS));
   }
@@ -337,27 +355,19 @@ async function main() {
       const gStart = Date.now();
       const funnel = getFunnelConfig(horizonMode, fixedTicks, autoHorizon);
       currentFinalTicks = funnel.rung3;
-
-      // Ensure carried elites match currentFinalTicks strictly (same-scale invariant)
-      const validElites = [];
-      const newcomerItems = [];
+      const validElites = [], newcomerItems = [];
       for (let i = 0; i < pop.length; i++) {
         if (i < eliteCache.length && eliteCache[i] && eliteCache[i].ticksEvaluated === funnel.rung3 && eliteCache[i].stage === 3) {
           validElites.push({idx: i, ...eliteCache[i], weights: pop[i]});
-        } else {
-          newcomerItems.push({idx: i, weights: pop[i]});
-        }
+        } else newcomerItems.push({idx: i, weights: pop[i]});
       }
-
       const useFunnel = funnel.rung1 > 0 && funnel.rung2 > funnel.rung1 && funnel.rung3 > funnel.rung2 && newcomerItems.length > 0;
       let finalNewcomers;
       if (useFunnel) {
         const {keep1, keep2} = computePromotionCounts(newcomerItems.length);
         const r1 = await evalBatch(newcomerItems, funnel.rung1, 1, trainSeeds, world, worldCache, workers, {pinOpts});
-        const promote1 = rankCandidates(r1).slice(0, keep1);
-        const r2 = await evalBatch(promote1, funnel.rung2, 2, trainSeeds, world, worldCache, workers, {pinOpts});
-        const promote2 = rankCandidates(r2).slice(0, keep2);
-        const r3 = await evalBatch(promote2, funnel.rung3, 3, trainSeeds, world, worldCache, workers, {pinOpts});
+        const r2 = await evalBatch(rankCandidates(r1).slice(0, keep1), funnel.rung2, 2, trainSeeds, world, worldCache, workers, {pinOpts});
+        const r3 = await evalBatch(rankCandidates(r2).slice(0, keep2), funnel.rung3, 3, trainSeeds, world, worldCache, workers, {pinOpts});
         const byIdx = new Map(r1.map(c => [c.idx, c]));
         for (const c of r2) byIdx.set(c.idx, c);
         for (const c of r3) byIdx.set(c.idx, c);
@@ -365,29 +375,23 @@ async function main() {
       } else {
         finalNewcomers = await evalBatch(newcomerItems, funnel.rung3, 3, trainSeeds, world, worldCache, workers, {pinOpts});
       }
-
       let finalPool = validElites.concat(finalNewcomers);
       assertSameScaleFinalists(finalPool, funnel.rung3);
-
       let ranked = rankCandidates(finalPool);
       const genErrors = finalNewcomers.reduce((s, c) => s + (c.totalErrors || 0), 0);
       totalErrors += genErrors;
 
-      // RCL 3 auto-horizon transition: bootstrap (12k) -> long (25k) with immediate elite re-eval!
       let expandedThisGen = false;
       if (autoHorizon && horizonMode === 'bootstrap' && finalPool.some(c => (c.maxRcl || 1) >= 3)) {
         horizonMode = 'long';
-        const longFunnel = getFunnelConfig('long', fixedTicks, true);
-        currentFinalTicks = longFunnel.rung3;
+        currentFinalTicks = getFunnelConfig('long', fixedTicks, true).rung3;
         expandedThisGen = true;
-        console.log(`[evo-v4] RCL >= 3 reached in gen ${gen}! Expanding horizon 12000 -> ${currentFinalTicks} and re-evaluating top ${elites} elites at same scale...`);
-        const toReeval = ranked.slice(0, elites).map((c, i) => ({idx: i, weights: c.weights}));
-        const reevaled = await evalBatch(toReeval, currentFinalTicks, 3, trainSeeds, world, worldCache, workers, {pinOpts});
+        console.log(`[evo-v4] RCL >= 3 reached in gen ${gen}! Expanding horizon 12000 -> ${currentFinalTicks} and re-evaluating top ${elites} elites...`);
+        const reevaled = await evalBatch(ranked.slice(0, elites).map((c, i) => ({idx: i, weights: c.weights})), currentFinalTicks, 3, trainSeeds, world, worldCache, workers, {pinOpts});
         totalErrors += reevaled.reduce((s, c) => s + (c.totalErrors || 0), 0);
         ranked = rankCandidates(reevaled);
         bestEver = {gen, ...compactSummary(ranked[0]), weights: ranked[0].weights};
-        lastBestFit = ranked[0].meanFitness;
-        stagnant = 0;
+        lastBestFit = ranked[0].meanFitness; stagnant = 0;
       } else {
         const best = ranked[0];
         const sameScaleBest = !bestEver || bestEver.ticksEvaluated !== currentFinalTicks;
@@ -409,23 +413,20 @@ async function main() {
       console.log(
         `[gen ${gen}/${gens}] mode=${horizonMode}(${currentFinalTicks}) bestFit=${best.meanFitness} bestCum=${best.meanCumProgress} ` +
         `maxRCL=${best.maxRcl} meanFit=${meanFit} ${builtStr} remE=${best.totalRemoteEnergy} res=${best.totalReserveActions} ` +
-        `pulls=${best.totalPulls} err=${genErrors} bodies=[${bodySample}] (${genSec}s)`
+        `ren=${best.totalRenewActions} drp=${best.totalDropActions} pulls=${best.totalPulls} err=${genErrors} bodies=[${bodySample}] (${genSec}s)`
       );
-
       history.push({
         gen, horizonMode, finalTicks: currentFinalTicks, expandedThisGen,
         bestFitness: best.meanFitness, bestScore: best.meanScore, bestCumProgress: best.meanCumProgress,
         meanFitness: meanFit, meanScore: meanScr, maxRcl: best.maxRcl,
         pulls: best.totalPulls, concurrent: best.totalConcurrent,
         remoteEnergy: best.totalRemoteEnergy, reserveActions: best.totalReserveActions,
+        renewActions: best.totalRenewActions, dropActions: best.totalDropActions,
         errors: genErrors, uniqueBodies: best.uniqueBodies, wallSec: Number(genSec),
       });
-
-      const nextPop = [];
-      const nextEliteCache = [];
+      const nextPop = [], nextEliteCache = [];
       for (let i = 0; i < elites && i < ranked.length; i++) {
-        nextPop.push(ranked[i].weights.slice());
-        nextEliteCache.push({...ranked[i]});
+        nextPop.push(ranked[i].weights.slice()); nextEliteCache.push({...ranked[i]});
       }
       for (let i = 0; i < immigrants; i++) nextPop.push(randomWeights(rng, 0.7, TOTAL_WEIGHTS));
       const rate = Math.min(0.22, 0.08 + stagnant * 0.03);
@@ -433,37 +434,22 @@ async function main() {
       while (nextPop.length < popSize) {
         const p1 = tournamentPick(ranked, rng, 3).weights;
         const p2 = tournamentPick(ranked, rng, 3).weights;
-        const child = rng() < 0.75 ? crossoverV4(p1, p2, rng) : p1.slice();
-        nextPop.push(mutateV4(child, rng, rate, sigma));
+        nextPop.push(mutateV4(rng() < 0.75 ? crossoverV4(p1, p2, rng) : p1.slice(), rng, rate, sigma));
       }
-
-      saveJson(ckptPath, {
-        generation: gen, rngSeed, rngState: rng.getState(),
-        horizonMode, currentFinalTicks,
-        population: nextPop, eliteCache: nextEliteCache,
-        history, bestEver, totalErrors,
-      });
-      pop = nextPop;
-      eliteCache = nextEliteCache;
+      saveJson(ckptPath, {generation: gen, rngSeed, rngState: rng.getState(), horizonMode, currentFinalTicks, population: nextPop, eliteCache: nextEliteCache, history, bestEver, totalErrors});
+      pop = nextPop; eliteCache = nextEliteCache;
     }
 
     const totalSec = Number(((Date.now() - tStart) / 1000).toFixed(1));
-    saveJson(outPath, {
-      version: 'evo-v4-phase3', weightsCount: TOTAL_WEIGHTS, seeds: trainSeeds, world,
-      gens, popSize, elites, immigrants, autoHorizon, horizonMode, finalTicks: currentFinalTicks,
-      totalErrors, totalWallSec: totalSec, history, champion: bestEver,
-    });
+    saveJson(outPath, {version: 'evo-v4-phase4', weightsCount: TOTAL_WEIGHTS, seeds: trainSeeds, world, gens, popSize, elites, immigrants, autoHorizon, horizonMode, finalTicks: currentFinalTicks, totalErrors, totalWallSec: totalSec, history, champion: bestEver});
     console.log(`[evo-v4] done in ${totalSec}s | mode=${horizonMode}(${currentFinalTicks}) | totalErrors=${totalErrors} | saved ${outPath}`);
   } finally {
     if (worldCache) worldCache.cleanup();
   }
 }
 
-export {assertSameScaleFinalists, buildWarmStartPopulation, computePromotionCounts, evalBatch, getFunnelConfig, rankCandidates, resolveKrebsSpawnCommand, runPool};
+export {assertSameScaleFinalists, buildWarmStartPopulation, computePromotionCounts, evalBatch, getFunnelConfig, rankCandidates, resolveKrebsSpawnCommand, runPool, upgradeLegacyCheckpoint};
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().catch(err => {
-    console.error('[evo-v4] fatal:', err);
-    process.exit(1);
-  });
+  main().catch(err => { console.error('[evo-v4] fatal:', err); process.exit(1); });
 }

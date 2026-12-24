@@ -3,14 +3,32 @@ import assert from 'node:assert/strict';
 import {readdirSync, readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {
+  LEGACY_V4_WEIGHTS,
   TOTAL_WEIGHTS,
   buildBotBundle,
   computeFitness,
   computeScore,
   createRng,
   randomWeights,
+  upgradeLegacyWeightsV4,
 } from '../config.mjs';
-import {composeContinuousBody, decodeGenomeV4, formatBodyRecipe} from '../src/genome-v4.js';
+import {
+  composeContinuousBody,
+  decodeGenomeV4,
+  formatBodyRecipe,
+  forwardSpawnAndInfra,
+  scoreFootCandidate,
+  scoreTakeOption,
+  scoreTransferOption,
+} from '../src/genome-v4.js';
+import {
+  canPhysicallyRenew,
+  selectInitialSpawnPos,
+  v4CreateFieldContext,
+  v4LocalSupplyField,
+  v4PickRenewCandidate,
+} from '../src/supply-v4.js';
+import {makeWorldTemplate, writePatchedSnapshot} from '../scripts/world-cache.mjs';
 import {createTrafficContext, flushTraffic, requestMoveTo} from '../src/physics-v4.js';
 import {executeTugStep} from '../src/tug-v4.js';
 import {makeSafetyChecker} from '../src/safety-v4.js';
@@ -33,6 +51,7 @@ import {
   rankCandidates,
   resolveKrebsSpawnCommand,
   runPool,
+  upgradeLegacyCheckpoint,
 } from '../scripts/evolve.mjs';
 
 function makeStore(energy, cap) {
@@ -59,7 +78,8 @@ function makeRoom(terrainFn, structs = [], sources = [], name = 'W1N1') {
 }
 
 test('zero-role purity, no countdown input, and parameter budget', () => {
-  assert.equal(TOTAL_WEIGHTS, 949);
+  assert.equal(LEGACY_V4_WEIGHTS, 949);
+  assert.equal(TOTAL_WEIGHTS, 1404);
   const srcDir = resolve(import.meta.dirname, '../src');
   const forbidden = [
     'harvester', 'hauler', 'upgrader', 'builder',
@@ -67,6 +87,7 @@ test('zero-role purity, no countdown input, and parameter budget', () => {
   ];
   const files = readdirSync(srcDir).filter(f => f.endsWith('.js'));
   assert.ok(files.includes('world-v4.js'), 'world-v4.js must exist');
+  assert.ok(files.includes('supply-v4.js'), 'supply-v4.js must exist');
   for (const file of files) {
     const content = readFileSync(resolve(srcDir, file), 'utf8');
     for (const term of forbidden) {
@@ -568,14 +589,21 @@ test('phase3 fixes: RCL1 guard, container zone & dead-site cooldown, saturation 
   assert.equal(no1C.action, 'wait');
   assert.equal(no1C.body.length, 0);
 
-  // 4) nav-v4 split integrity, < 470 lines across all src/*.js, TOTAL_WEIGHTS === 949
-  assert.equal(TOTAL_WEIGHTS, 949);
+  // 4) nav-v4 & supply-v4 split integrity, < 470 lines across all src/*.js, TOTAL_WEIGHTS === 1404
+  assert.equal(LEGACY_V4_WEIGHTS, 949);
+  assert.equal(TOTAL_WEIGHTS, 1404);
   const srcDir = resolve(import.meta.dirname, '../src');
   const srcFiles = readdirSync(srcDir).filter(f => f.endsWith('.js'));
   assert.ok(srcFiles.includes('nav-v4.js'));
+  assert.ok(srcFiles.includes('supply-v4.js'));
   for (const file of srcFiles) {
     const lineCount = readFileSync(resolve(srcDir, file), 'utf8').trimEnd().split('\n').length;
     assert.ok(lineCount < 470, `src/${file} has ${lineCount} lines (must be < 470)`);
+  }
+  const scriptsDir = resolve(import.meta.dirname, '../scripts');
+  for (const file of readdirSync(scriptsDir).filter(f => f.endsWith('.mjs'))) {
+    const lineCount = readFileSync(resolve(scriptsDir, file), 'utf8').trimEnd().split('\n').length;
+    assert.ok(lineCount < 480, `scripts/${file} has ${lineCount} lines (must be < 480)`);
   }
   const bundle = buildBotBundle(randomWeights(createRng(42), 0.7, TOTAL_WEIGHTS), {maxTicks: 12000});
   assert.doesNotThrow(() => new Function('module', bundle));
@@ -685,4 +713,267 @@ test('128-core scheduler: resolveKrebsSpawnCommand pinning, flat (item,seed) con
     /boom-0/,
   );
   assert.equal(started, 1);
+});
+
+test('phase4 graft: 949->1404 exact zero-error preservation, silent new organs, and exploration activation', () => {
+  const rng = createRng(777);
+  const oldW = randomWeights(rng, 0.7, LEGACY_V4_WEIGHTS);
+  const safeW = upgradeLegacyWeightsV4(oldW, {activateExploration: false});
+  assert.equal(safeW.length, TOTAL_WEIGHTS);
+  const safeG = decodeGenomeV4(safeW);
+  const directG = decodeGenomeV4(oldW);
+
+  // Check exact silent gates on grafted genome
+  assert.ok(safeG.scalars.renewFootBias <= -5);
+  assert.ok(safeG.scalars.feedFootBias <= -5);
+  assert.ok(safeG.scalars.renewActionBias <= -5);
+  assert.ok(safeG.scalars.dropActionBias <= -5);
+  assert.ok(safeG.scalars.freeTransferBias <= -5);
+  assert.ok(safeG.scalars.takeExecGate <= -8);
+  assert.ok(safeG.scalars.spawnRelocateGate < 0);
+
+  // Exact numerical equivalence (< 1e-9) vs raw legacy 949 slices
+  const spIn = new Array(22).fill(0).map((_, i) => (i % 5) * 0.2);
+  const outSafe = forwardSpawnAndInfra(safeG, spIn);
+  const outDirect = forwardSpawnAndInfra(directG, spIn);
+  for (let i = 0; i < outSafe.spawnOut.length; i++) assert.ok(Math.abs(outSafe.spawnOut[i] - outDirect.spawnOut[i]) < 1e-9);
+  for (let i = 0; i < outSafe.infraOut.length; i++) assert.ok(Math.abs(outSafe.infraOut[i] - outDirect.infraOut[i]) < 1e-9);
+
+  // Foot scoring on legacy 19 dims matches old 19-dim dot product even with arbitrary extra 9 dims
+  const foot19 = new Array(19).fill(0).map((_, i) => (i % 3) * 0.3);
+  const foot28A = foot19.concat([0.2, 0.9, 0, 0, 0.1, 0.8, 0.3, 0.5, 0.7]);
+  const foot28B = foot19.concat([0.9, 0.1, 1, 1, 0.9, 0.2, 0.7, 0.0, 0.1]);
+  assert.ok(Math.abs(scoreFootCandidate(safeG, foot28A) - scoreFootCandidate(safeG, foot28B)) < 1e-9);
+
+  // Compute manual legacy 19-dim forward to confirm exact row/col copy
+  let expectedFoot = oldW[891];
+  for (let j = 0; j < 16; j++) {
+    let s = oldW[859 + j];
+    for (let i = 0; i < 19; i++) s += foot19[i] * oldW[555 + j * 19 + i];
+    expectedFoot += Math.tanh(s) * oldW[875 + j];
+  }
+  assert.ok(Math.abs(scoreFootCandidate(safeG, foot28A) - expectedFoot) < 1e-9);
+  assert.ok(Math.abs(scoreTakeOption(safeG, [1, 0, 0.5, 0, 0, 1]) - scoreTakeOption(directG, [1, 0, 0.5, 0, 0, 1])) < 1e-9);
+  assert.ok(Math.abs(scoreTransferOption(safeG, [1, 0, 0, 0, 0.5, 1, 0, 0.4]) - scoreTransferOption(directG, [1, 0, 0, 0, 0.5, 1, 0, 0.4])) < 1e-9);
+
+  // Silent grafted genome refuses type 7 and type 8 even when they are the only candidates
+  const sp = {id: 'sp1', pos: {x: 10, y: 10, roomName: 'W1N1'}};
+  const worker = {id: 'wk', name: 'wk', pos: {x: 12, y: 12, roomName: 'W1N1'}, ticksToLive: 300, body: ['work', 'carry', 'move'], store: makeStore(50, 50)};
+  const onlyNew = [
+    {id: 'renew:sp1', type: 7, pos: sp.pos, range: 1, target: sp, valueNorm: 0.8, claimedLoad: 0, urgency: 0.8},
+    {id: 'feed:o', type: 8, pos: {x: 13, y: 12, roomName: 'W1N1'}, range: 1, target: {id: 'o'}, valueNorm: 1, claimedLoad: 0, urgency: 1},
+  ];
+  assert.equal(v4ScoreAndPickFoot(worker, v4CreepStats(worker), onlyNew, safeG, 1, false, new Map(), null, {roomEnergyAvail: 300, roomEnergyCap: 300}), null);
+
+  // Exploration mode activates new columns & organs
+  const expW = upgradeLegacyWeightsV4(oldW, {rng: createRng(999), activateExploration: true});
+  const expG = decodeGenomeV4(expW);
+  assert.ok(Math.abs(scoreFootCandidate(expG, foot28A) - scoreFootCandidate(expG, foot28B)) > 1e-6);
+  assert.ok(expG.hand.takeMlp.w2.some(v => v !== 0));
+  assert.ok(expG.hand.giveMlp.w2.some(v => v !== 0));
+  assert.ok(expG.hand.dropMlp.w2.some(v => v !== 0));
+
+  // Checkpoint resume auto-upgrade keeps elites safe & activates non-elites
+  const ckpt = {
+    population: [oldW.slice(), oldW.slice(), oldW.slice()],
+    eliteCache: [{weights: oldW.slice(), meanFitness: 162532.9, ticksEvaluated: 12000, stage: 3}],
+    bestEver: {weights: oldW.slice(), meanFitness: 162532.9},
+  };
+  const up = upgradeLegacyCheckpoint(ckpt, 1, createRng(55));
+  assert.equal(up.upgraded, 3);
+  assert.equal(up.population[0].length, TOTAL_WEIGHTS);
+  assert.equal(decodeGenomeV4(up.population[0]).scalars.spawnRelocateGate, -6);
+  assert.equal(decodeGenomeV4(up.eliteCache[0].weights).scalars.takeExecGate, -9);
+  assert.equal(up.eliteCache[0].meanFitness, 162532.9);
+  assert.ok(decodeGenomeV4(up.population[1]).hand.dropMlp.w2.some(v => v !== 0));
+
+  // Legacy warm-start upgrades slot 0 safely and activates rest
+  const ws = buildWarmStartPopulation(oldW, 8, createRng(12), TOTAL_WEIGHTS);
+  assert.equal(ws.upgradedFromLegacy, true);
+  assert.equal(ws.pop[0].length, TOTAL_WEIGHTS);
+  assert.equal(decodeGenomeV4(ws.pop[0]).scalars.renewFootBias, -30);
+});
+
+test('phase4 counterexample 1: same-tick pickup/withdraw/harvest blocks creep.drop', () => {
+  const genome = decodeGenomeV4(new Array(TOTAL_WEIGHTS).fill(0));
+  genome.hand.dropMlp.b2 = 10; // huge positive drop score
+  genome.scalars.dropActionBias = 10;
+  genome.scalars.takeExecGate = -9;
+
+  // Case A: pickup on this tick -> MUST NOT call drop
+  let droppedA = false;
+  const cA = {
+    id: 'a', name: 'a', pos: {x: 10, y: 10, roomName: 'W1N1'},
+    body: ['carry', 'move'], store: makeStore(0, 50),
+    pickup: () => 0, drop: () => { droppedA = true; return 0; },
+  };
+  const hrA = runCreepHandSlots(
+    cA, v4CreepStats(cA),
+    {sources: [], drops: [{id: 'd1', amount: 40, pos: {x: 10, y: 10, roomName: 'W1N1'}}], tombs: [], ruins: [], structs: [], sites: [], ctrl: null, room: {name: 'W1N1'}, livingCreeps: [cA], mem: {}},
+    genome, createTrafficContext([cA], 'W1N1'), {creepTransfers: new Set()},
+  );
+  assert.equal(hrA.didTake, true);
+  assert.equal(droppedA, false, 'Must not drop on same tick as pickup');
+
+  // Case B: withdraw on this tick -> MUST NOT call drop
+  let droppedB = false;
+  const cB = {
+    id: 'b', name: 'b', pos: {x: 10, y: 10, roomName: 'W1N1'},
+    body: ['carry', 'move'], store: makeStore(20, 50),
+    withdraw: () => 0, drop: () => { droppedB = true; return 0; },
+  };
+  const hrB = runCreepHandSlots(
+    cB, v4CreepStats(cB),
+    {sources: [], drops: [], tombs: [], ruins: [], structs: [{id: 'ct1', structureType: 'container', pos: {x: 10, y: 11, roomName: 'W1N1'}, store: makeStore(100, 2000)}], sites: [], ctrl: null, room: {name: 'W1N1'}, livingCreeps: [cB], mem: {}},
+    genome, createTrafficContext([cB], 'W1N1'), {creepTransfers: new Set()},
+  );
+  assert.equal(hrB.didTake, true);
+  assert.equal(droppedB, false, 'Must not drop on same tick as withdraw');
+
+  // Case C: harvest on this tick -> MUST NOT call drop
+  let droppedC = false;
+  const cC = {
+    id: 'c', name: 'c', pos: {x: 10, y: 10, roomName: 'W1N1'},
+    body: ['work', 'carry', 'move'], store: makeStore(10, 50),
+    harvest: () => 0, drop: () => { droppedC = true; return 0; },
+  };
+  const hrC = runCreepHandSlots(
+    cC, v4CreepStats(cC),
+    {sources: [{id: 's1', energy: 3000, pos: {x: 10, y: 11, roomName: 'W1N1'}}], drops: [], tombs: [], ruins: [], structs: [], sites: [], ctrl: null, room: {name: 'W1N1'}, livingCreeps: [cC], mem: {}},
+    genome, createTrafficContext([cC], 'W1N1'), {creepTransfers: new Set()},
+  );
+  assert.equal(hrC.didWork, true);
+  assert.equal(droppedC, false, 'Must not drop on same tick as harvest');
+});
+
+test('phase4 counterexample 2: continuous-field drop at worker feet, hauler no-steal, worker pickup+build', () => {
+  const genome = decodeGenomeV4(new Array(TOTAL_WEIGHTS).fill(0));
+  // Configure 8-neuron takeMlp using ONLY continuous unlabeled features:
+  // idx 0 = myWork/6, idx 9 = hungryWork -> worker (myWork>0) scores high, hauler next to hungry worker scores low!
+  genome.hand.takeMlp.w1.fill(0); genome.hand.takeMlp.b1.fill(0); genome.hand.takeMlp.w2.fill(0); genome.hand.takeMlp.b2 = 0;
+  genome.hand.takeMlp.w1[0] = 6.0;  // neuron 0 responds to myWork
+  genome.hand.takeMlp.w1[9] = -8.0; // neuron 0 suppressed when another worker is hungry nearby
+  genome.hand.takeMlp.w2[0] = 2.0;
+  genome.scalars.takeExecGate = 0.0;
+  // Configure dropMlp: respond positively when hungryWork (idx 7) > 0 and myWork (idx 0) === 0
+  genome.hand.dropMlp.w1.fill(0); genome.hand.dropMlp.b1.fill(0); genome.hand.dropMlp.w2.fill(0); genome.hand.dropMlp.b2 = -0.5;
+  genome.hand.dropMlp.w1[0] = -6.0;
+  genome.hand.dropMlp.w1[7] = 6.0;
+  genome.hand.dropMlp.w2[0] = 3.0;
+  genome.scalars.dropActionBias = 0;
+  genome.scalars.freeTransferBias = -30;
+  genome.hand.work = new Array(16).fill(0);
+  genome.hand.work[4] = 2; // build score
+
+  const site = {id: 'extSite', structureType: 'extension', progress: 0, progressTotal: 3000, pos: {x: 15, y: 15, roomName: 'W1N1'}};
+  const builder = {
+    id: 'bld', name: 'bld', pos: {x: 14, y: 15, roomName: 'W1N1'},
+    body: ['work', 'work', 'carry'], store: makeStore(0, 50),
+    pickup: () => 0, build: () => 0, drop: () => { throw new Error('worker should not drop'); },
+  };
+  const haulerPos = {x: 14, y: 16, roomName: 'W1N1'};
+  let haulerDropped = false;
+  const fullHauler = {
+    id: 'fh', name: 'fh', pos: haulerPos,
+    body: ['carry', 'carry', 'move'], store: makeStore(100, 100),
+    transfer: () => -1, drop: (rt) => { if (rt === 'energy') { haulerDropped = true; return 0; } return -1; },
+  };
+  const mem = {dropActions: 0};
+  const baseCtx = {sources: [], drops: [], tombs: [], ruins: [], structs: [], sites: [site], ctrl: null, room: {name: 'W1N1'}, mem};
+
+  // Step 1: full hauler passes empty worker near extension site -> drops whole carry pack!
+  const hrFull = runCreepHandSlots(fullHauler, v4CreepStats(fullHauler), {...baseCtx, livingCreeps: [fullHauler, builder]}, genome, createTrafficContext([fullHauler, builder], 'W1N1'), {creepTransfers: new Set()});
+  assert.equal(haulerDropped, true, 'Full hauler must drop energy near hungry worker at site');
+  assert.equal(hrFull.didTransfer, true);
+  assert.equal(mem.dropActions, 1);
+
+  // Step 2: empty hauler passes that drop next to hungry worker -> MUST refuse to steal (< takeExecGate)!
+  const dropPile = {id: 'dp1', amount: 100, pos: haulerPos};
+  let haulerStole = false;
+  const emptyHauler = {
+    id: 'eh', name: 'eh', pos: haulerPos,
+    body: ['carry', 'carry', 'move'], store: makeStore(0, 100),
+    pickup: () => { haulerStole = true; return 0; },
+  };
+  const hrEmpty = runCreepHandSlots(emptyHauler, v4CreepStats(emptyHauler), {...baseCtx, drops: [dropPile], livingCreeps: [emptyHauler, builder]}, genome, createTrafficContext([emptyHauler, builder], 'W1N1'), {creepTransfers: new Set()});
+  assert.equal(haulerStole, false, 'Empty hauler must NOT steal drop at hungry worker feet');
+  assert.equal(hrEmpty.didTake, false);
+
+  // Step 3: 2W1C worker picks up AND builds concurrently on the same tick!
+  const hrBuild = runCreepHandSlots(builder, v4CreepStats(builder), {...baseCtx, drops: [dropPile], livingCreeps: [emptyHauler, builder]}, genome, createTrafficContext([emptyHauler, builder], 'W1N1'), {creepTransfers: new Set()});
+  assert.equal(hrBuild.didTake, true, 'Worker must pick up energy');
+  assert.equal(hrBuild.didWork, true, 'Worker must build concurrently on same tick');
+  assert.equal(hrBuild.handCount, 2);
+
+  // Verify field context excludes self properly
+  const sm = new Map([[builder, v4CreepStats(builder)], [emptyHauler, v4CreepStats(emptyHauler)]]);
+  const fCtx = v4CreateFieldContext({...baseCtx, livingCreeps: [emptyHauler, builder]}, sm);
+  assert.ok(v4LocalSupplyField(haulerPos, 'W1N1', fCtx, {excludeCreep: emptyHauler}).hungryWork > 0.3);
+  assert.equal(v4LocalSupplyField(haulerPos, 'W1N1', fCtx, {excludeCreep: builder}).hungryWork, 0);
+});
+
+test('phase4 counterexample 3: spawn renew physical hard bounds & competition vs spawnDrive', () => {
+  const spawn = {id: 'sp1', spawning: null, pos: {x: 10, y: 10, roomName: 'W1N1'}};
+  const makeC = (body, ttl) => ({id: 'c', name: 'c', spawning: false, ticksToLive: ttl, pos: {x: 10, y: 11, roomName: 'W1N1'}, body, store: makeStore(0, 50)});
+
+  // 1) CLAIM part forbidden
+  const claimer = makeC(['claim', 'move'], 200);
+  assert.equal(canPhysicallyRenew(spawn, claimer, v4CreepStats(claimer), 500), false);
+  // 2) TTL overflow > 1500 forbidden (bodySize=3 -> +200 -> 1301+200=1501 > 1500)
+  const nearFull = makeC(['work', 'carry', 'move'], 1301);
+  assert.equal(canPhysicallyRenew(spawn, nearFull, v4CreepStats(nearFull), 500), false);
+  const exactFit = makeC(['work', 'carry', 'move'], 1300);
+  assert.equal(canPhysicallyRenew(spawn, exactFit, v4CreepStats(exactFit), 500), true);
+  // 3) Insufficient energy for 1 renew tick (cost=200, size=3 -> ceil(200/2.5/3)=27)
+  assert.equal(canPhysicallyRenew(spawn, exactFit, v4CreepStats(exactFit), 26), false);
+  assert.equal(canPhysicallyRenew(spawn, exactFit, v4CreepStats(exactFit), 27), true);
+  // 4) Busy spawn returns null from v4PickRenewCandidate
+  const genome = decodeGenomeV4(new Array(TOTAL_WEIGHTS).fill(0));
+  genome.hand.renew = [2, 1, 0, 0, 0, 0];
+  genome.scalars.renewActionBias = 0.5;
+  const sm = new Map([[exactFit, v4CreepStats(exactFit)]]);
+  assert.equal(v4PickRenewCandidate({...spawn, spawning: {name: 'x'}}, [exactFit], sm, 300, 300, genome), null);
+
+  // 5) Free spawn picks highest-scoring legal creep and outbids lower spawnDrive
+  const picked = v4PickRenewCandidate(spawn, [claimer, nearFull, exactFit], new Map([
+    [claimer, v4CreepStats(claimer)], [nearFull, v4CreepStats(nearFull)], [exactFit, v4CreepStats(exactFit)],
+  ]), 300, 300, genome);
+  assert.ok(picked && picked.creep === exactFit && picked.score > 2.5);
+});
+
+test('phase4 tick-0 spawn relocation selector and world.bin byte-patching CRC check', () => {
+  const walls = new Uint8Array(2500);
+  const swamps = new Uint8Array(2500);
+  const roomGeo = {
+    roomName: 'W9N9', defaultSpawn: {x: 22, y: 25}, ctrl: {x: 34, y: 35},
+    sources: [{x: 10, y: 20}, {x: 30, y: 20}], exits: [{x: 0, y: 25}], walls, swamps,
+  };
+  const gSilent = decodeGenomeV4(new Array(TOTAL_WEIGHTS).fill(0));
+  gSilent.scalars.spawnRelocateGate = -1;
+  assert.deepEqual(selectInitialSpawnPos(gSilent, roomGeo), {x: 22, y: 25});
+
+  const gReloc = decodeGenomeV4(new Array(TOTAL_WEIGHTS).fill(0));
+  gReloc.scalars.spawnRelocateGate = 1;
+  gReloc.infra.fields.spawn = [2, 2, 2, 2, 0, 0.5, 0.5]; // pull close to midpoint of both sources + ctrl
+  const moved = selectInitialSpawnPos(gReloc, roomGeo);
+  assert.ok(moved && (moved.x !== 22 || moved.y !== 25), 'Should relocate off default spawn');
+  assert.ok(moved.x >= 4 && moved.x <= 45 && moved.y >= 4 && moved.y <= 45);
+
+  // Synthetic world.bin with both bot section and 0x43 Spawn1 section
+  const botStr = '/*__EVO_V4_TEMPLATE_BOT_7C1A9D3B__*/\nmodule.exports.loop = function () {};\n';
+  const botVal = Buffer.concat([Buffer.from([5, botStr.length]), Buffer.from(botStr, 'utf8')]);
+  const makeSec = (tag, payload) => {
+    const h = Buffer.alloc(9); h[0] = tag; h.writeBigUInt64LE(BigInt(payload.length), 1);
+    return Buffer.concat([h, payload, Buffer.alloc(4)]);
+  };
+  const spawnPayload = Buffer.from([0x02, 0x05, 0x05, ...Buffer.from('spawn'), 0x03, 0x04, 22 * 2, 0x04, 0x04, 25 * 2, 0x00, 0x04, ...Buffer.from('name'), 0x05, 0x06, ...Buffer.from('Spawn1')]);
+  const fakeWorld = Buffer.concat([Buffer.from('CHITINW\x01', 'latin1'), makeSec(0x42, botVal), makeSec(0x43, spawnPayload), Buffer.from([0])]);
+  const tpl = makeWorldTemplate(fakeWorld, botStr, roomGeo);
+  assert.ok(tpl.spawnPatch, 'Must locate Spawn1 coord offsets');
+  const tmpDir = resolve(process.env.CANVAS_TASK_ARTIFACTS || '/tmp', 'v4-spawn-patch-unit');
+  const patchedPath = writePatchedSnapshot(tpl, 'module.exports.loop = () => {};', tmpDir, {x: 19, y: 27});
+  const patchedBuf = readFileSync(patchedPath);
+  const mIdx = patchedBuf.indexOf(Buffer.from('\x00\x04name\x05\x06Spawn1', 'latin1'));
+  assert.equal(patchedBuf[mIdx - 4], 19 * 2);
+  assert.equal(patchedBuf[mIdx - 1], 27 * 2);
 });
