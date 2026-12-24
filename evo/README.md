@@ -34,7 +34,7 @@
 ```text
 evo/
 ├── config.mjs                       # 拓扑/动作单一真源、纯 computeScore、神经元交叉/变异与打包组装
-├── package.json                     # 标准 npm scripts（含 evolve:v3-step2 / benchmarks:v3-step2）
+├── package.json                     # 标准 npm scripts（evolve / benchmarks / replays / report 默认对齐 v3-step2）
 ├── src/
 │   ├── action-mask.js               # 双通道物理合法集、Mulberry32 温度采样与 pendingSpawn 蓄力锁（纯函数）
 │   ├── genome.js                    # 25 维连续策略基因解码（兼容 22 维补零）、身体构造与保底原语
@@ -45,7 +45,7 @@ evo/
 │   ├── commander-bot.js             # 双通道总指挥运行时（420 行，EVO_END 与 computeScore 同系数）
 │   └── checkpoint.js                # 权重/断点读写、热启动、无损扩维（1079/1101/1104 兼容）与前向参考
 ├── scripts/
-│   ├── evolve.mjs                   # 两段式并行进化训练（结构感知交叉/变异，支持白板/热启动/续训）
+│   ├── evolve.mjs                   # 两段式并行进化训练（默认输出 data/v3-step2-evolution.json）
 │   ├── run-v3-step2-benchmarks.mjs  # step2 冠军归档、赛后确定性核验、v2/v3-step1 对照与统一公式折算
 │   ├── record-replays.mjs           # 录制 6 场 2D 回放数据（逐场 errors=0 硬校验）
 │   └── build-report.mjs             # 构建离线单文件 report.html（支持 --input / --benchmarks）
@@ -55,7 +55,7 @@ evo/
 │   ├── v3-step1-champion.json       # v3-step1 冠军（完整保留）
 │   └── v3-step2-champion.json       # v3-step2 纯白板第 16 代全局最强（含 25 基因与解码摘要）
 ├── data/
-│   ├── evolution.json               # v3-step1 进化历史归档（未覆盖）
+│   ├── evolution.json               # v3-step1 进化历史归档（只读保留，默认脚本绝不写入）
 │   ├── v3-step2-evolution.json      # v3-step2 完整进化历史、冠军权重与终考结果
 │   ├── v3-step1-benchmarks.json     # v3-step1 历史对照归档（未覆盖）
 │   └── v3-step2-benchmarks.json     # v3-step2 / v2 / v3-step1 / 人类标尺对照数据
@@ -78,16 +78,18 @@ evo/
 # 1. 运行单元测试（37 项，含 v3-step2 三组逆向反例）
 npm test
 
-# 2. 启动 v3-step2 纯白板进化（精确对应本轮 16 代 / 3 训练图 / 3,800t 早筛参数）
-npm run evolve:v3-step2
+# 2. 启动 v3-step2 纯白板进化（默认输出 data/v3-step2-evolution.json，绝不覆盖 Step 1 归档）
+npm run evolve
 
-# 3. 基于 v3-step2 结果生成冠军存档与盲测/基线对照
-npm run benchmarks:v3-step2
+# 3. 基于默认 v3-step2 结果生成冠军存档与盲测/基线对照（写入 data/v3-step2-benchmarks.json）
+npm run benchmarks
 
-# 4. 录制 6 场回放并重新生成离线报告
-node scripts/record-replays.mjs --input data/v3-step2-evolution.json --world 3x3 --ticks 10000 --sample-every 50
-node scripts/build-report.mjs --input data/v3-step2-evolution.json --benchmarks data/v3-step2-benchmarks.json
+# 4. 录制 6 场回放并重新生成离线报告（默认读取 v3-step2 进化与 benchmark 数据）
+npm run replays
+npm run report
 ```
+
+所有 npm script 的默认输入/输出均只指向 `data/v3-step2-evolution.json`、`data/v3-step2-benchmarks.json` 与 `checkpoints/v3-step2-champion.json`；历史 `data/evolution.json`、`data/v3-step1-benchmarks.json`、`checkpoints/v3-step1-champion.json` 仅作只读归档保留（`npm run evolve` 不带 `--out` 覆盖参数时也不会触碰它们）。
 
 ## v3-step1 实测战报（纯白板 · 3 训练图 · 双盲测 · 真实 `krebs`）
 

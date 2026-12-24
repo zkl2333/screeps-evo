@@ -160,7 +160,7 @@ function pickMidGen(history) {
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
-  const evoPath = resolve(PROJECT_ROOT, args.input || 'data/evolution.json');
+  const evoPath = resolve(PROJECT_ROOT, args.input || 'data/v3-step2-evolution.json');
   const evo = JSON.parse(readFileSync(evoPath, 'utf8'));
   const topology = evo.meta?.topology || NET;
   const world = args.world ? String(args.world) : (evo.meta?.world || DEFAULT_WORLD);

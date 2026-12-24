@@ -52,11 +52,13 @@ npm test
 # 显式指定 krebs 二进制（若未在平级默认路径）
 export KREBS_BIN=/path/to/krebs/target/fast/release/krebs
 
-# 运行 v3-step2 纯白板双通道 Speedrun 进化（3 训练图、10,000 tick、双盲测终考）
-npm run evolve:v3-step2
+# 运行 v3-step2 纯白板双通道 Speedrun 进化（默认输出 data/v3-step2-evolution.json，不覆盖 Step 1 归档）
+npm run evolve
 
-# 历史 v2 热启动训练命令仍保留
-npm run evolve:v2
+# 默认 v3-step2 盲测/基线对照、回放录制与离线报告（均读取 v3-step2 默认数据）
+npm run benchmarks
+npm run replays
+npm run report
 
 # 导出独立单文件 Bot（默认输出 dist/main.js）
 node scripts/export-bot.mjs --input checkpoints/v2-longrun-gen19.json --out dist/main.js --ticks 15000

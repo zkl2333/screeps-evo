@@ -8,17 +8,16 @@
     "node": ">=20"
   },
   "scripts": {
-    "evolve": "node scripts/evolve.mjs",
-    "evolve:v2": "node scripts/evolve.mjs --warm-start checkpoints/v1-shortrun-gen21.json --world 3x3 --ticks 15000 --stage1-ticks 3000 --stage1-keep 8 --gens 20 --pop 24 --workers 8",
-    "baseline": "node scripts/run-baseline.mjs",
-    "replay": "node scripts/record-replays.mjs",
+    "evolve": "node scripts/evolve.mjs --world 3x3 --pop 20 --gens 16 --workers 8 --ticks 10000 --stage1-ticks 3800 --stage1-keep 6 --out data/v3-step2-evolution.json",
+    "evolve:v3-step2": "npm run evolve",
+    "benchmarks": "node scripts/run-v3-step2-benchmarks.mjs --input data/v3-step2-evolution.json",
+    "benchmarks:v3-step2": "npm run benchmarks",
+    "replays": "node scripts/record-replays.mjs --input data/v3-step2-evolution.json --world 3x3 --ticks 10000 --sample-every 50",
+    "replay": "npm run replays",
     "report": "node scripts/build-report.mjs",
+    "baseline": "node scripts/run-baseline.mjs",
     "export-bot": "node scripts/export-bot.mjs",
-    "test": "node --test test/evo.test.mjs test/v3-step1.test.mjs test/v3-step2.test.mjs",
-    "evolve:v3": "node scripts/evolve.mjs",
-    "evolve:v3-step2": "node scripts/evolve.mjs --world 3x3 --pop 20 --gens 16 --workers 8 --ticks 10000 --stage1-ticks 3800 --stage1-keep 6 --out data/v3-step2-evolution.json",
-    "benchmarks:v3": "node scripts/run-v3-benchmarks.mjs --v2-ref f14cc42f210412d54486367513b8498b69043f03",
-    "benchmarks:v3-step2": "node scripts/run-v3-step2-benchmarks.mjs --input data/v3-step2-evolution.json"
+    "test": "node --test test/evo.test.mjs test/v3-step1.test.mjs test/v3-step2.test.mjs"
   },
   "keywords": [
     "screeps",

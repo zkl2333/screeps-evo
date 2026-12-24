@@ -1182,7 +1182,7 @@ function main() {
   const args = process.argv.slice(2);
   const opt = {};
   for (let i = 0; i < args.length; i += 2) opt[args[i].replace(/^--/, '')] = args[i + 1];
-  const evo = loadJson(opt.input || 'data/evolution.json');
+  const evo = loadJson(opt.input || 'data/v3-step2-evolution.json');
   const baseline = loadOptionalJson('data/baseline.json');
   const replayIndex = loadJson('replays/index.json');
   const replays = replayIndex.replays.map(r => loadJson(r.file || `replays/${r.id}.json`));
