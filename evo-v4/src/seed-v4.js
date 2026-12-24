@@ -5,8 +5,8 @@
  */
 import {
   LEGACY_V4_WEIGHTS, TOTAL_WEIGHTS, V4_FOOT_HID, V4_FOOT_IN,
-  V4_MLP_HID, V4_MLP_IN, V4_SLICES, composeContinuousBody, decodeGenomeV4,
-  forwardSpawnAndInfra, scoreFootCandidate, scoreWorkOption, upgradeLegacyWeightsV4,
+  V4_MLP_HID, V4_MLP_IN, V4_SLICES, decodeGenomeV4,
+  scoreFootCandidate, upgradeLegacyWeightsV4,
 } from './genome-v4.js';
 
 const UNLOCK_GROUPS = ['supply', 'renew', 'spawnSite', 'extScale'];
@@ -43,7 +43,6 @@ function sSetFootNeuron(w, j, colMap, b1Val, w2Val) {
   for (const [col, val] of Object.entries(colMap)) w[row + Number(col)] = sClamp(val);
   w[V4_SLICES.footB1[0] + j] = sClamp(b1Val);
   w[V4_SLICES.footW2[0] + j] = sClamp(w2Val);
-  w[V4_SLICES.footB2[0]] = sClamp(w[V4_SLICES.footB2[0]] + w2Val, -6, 6);
 }
 
 function sMkFootVec(type, opts = {}) {
@@ -58,8 +57,7 @@ function sMkFootVec(type, opts = {}) {
 }
 
 function sApplyUnlockGroup(w, rng, name) {
-  const ex = V4_SLICES.extraScalars[0];
-  const fw = V4_SLICES.footW1[0];
+  const ex = V4_SLICES.extraScalars[0], fw = V4_SLICES.footW1[0];
   if (name === 'supply') {
     w[ex + 1] = sClamp(0.2 + sGauss(rng) * 0.35);
     w[ex + 3] = sClamp(-0.1 + sGauss(rng) * 0.3);
@@ -110,74 +108,59 @@ function unlockEliteOrgansV4(baseWeights, rng, group = 'auto') {
   return w;
 }
 
-function sApplyInfraCore(w, weakNeuron, {targetLead, extField, spawnBudgetBias, enableClaim, variant}) {
+/**
+ * Ablation-verified minimal infra core:
+ * Preserves elite t0/t1/t2/t4 economy & native spawn scaling (no forced nPut/pat60/bud+1
+ * which starved RCL progress by 2-3x), while adding throttled site build, spawn/ext transfer
+ * priority, build>upgrade handWork, and corridor extension siting.
+ */
+function sApplyInfraCore(w, nSite, {targetLead, extField, enableClaim}) {
   const cs = decodeGenomeV4(w).scalars.claimScale;
-  const col16 = -Math.min(6, Math.max(4.5, 2.2 / Math.max(0.15, Math.min(1, (1 / 3) * cs))));
-  sSetFootNeuron(w, weakNeuron, {9: 3.2, 16: col16, 17: 1.4}, -2.6, 2.0);
   const vCtrl = sMkFootVec(4, {urg: 0, val: 1, claimed: Math.min(1, (2 / 6) * cs)});
   const vSite0 = sMkFootVec(3, {urg: 0.75, val: 0.2, claimed: 0});
-  const baseCtrl = scoreFootCandidate(decodeGenomeV4(w), vCtrl);
-  for (let step = 0; step < 6; step++) {
+  const vSite2 = sMkFootVec(3, {urg: 0.75, val: 0.2, claimed: Math.min(1, (2 / 3) * cs)});
+  sSetFootNeuron(w, nSite, {9: 3.4, 16: -6.0, 17: 1.4}, -2.8, 2.0);
+  const w2Start = V4_SLICES.footW2[0], b1Start = V4_SLICES.footB1[0];
+  for (let step = 0; step < 8; step++) {
     const g = decodeGenomeV4(w);
     const diff = targetLead - (scoreFootCandidate(g, vSite0) - scoreFootCandidate(g, vCtrl));
-    if (Math.abs(diff) < 0.05) break;
-    w[V4_SLICES.footW2[0] + weakNeuron] = sClamp(w[V4_SLICES.footW2[0] + weakNeuron] + diff * 0.55, 0.4, 5.8);
-    const vSite2 = sMkFootVec(3, {urg: 0.75, val: 0.2, claimed: Math.min(1, (2 / 3) * cs)});
-    if (scoreFootCandidate(decodeGenomeV4(w), vSite2) >= baseCtrl - 0.1) {
-      w[V4_SLICES.footB1[0] + weakNeuron] = sClamp(w[V4_SLICES.footB1[0] + weakNeuron] - 0.25, -4.5, -1.5);
+    if (Math.abs(diff) >= 0.04) w[w2Start + nSite] = sClamp(w[w2Start + nSite] + diff * 0.55, 0.3, 5.8);
+    if (scoreFootCandidate(decodeGenomeV4(w), vSite2) >= scoreFootCandidate(decodeGenomeV4(w), vCtrl) - 0.1) {
+      w[b1Start + nSite] = sClamp(w[b1Start + nSite] - 0.28, -4.8, -1.5);
     }
   }
-  w[V4_SLICES.infraB[0] + 1] = sClamp(Math.max(w[V4_SLICES.infraB[0] + 1], -0.45 + variant * 0.12));
+  const ht = V4_SLICES.handTransfer[0];
+  w[ht + 0] = sClamp(Math.max(w[ht + 0], 2.8));
+  w[ht + 5] = sClamp(Math.max(w[ht + 5], 1.6));
+  w[V4_SLICES.infraB[0] + 1] = -0.3;
 
-  const hw = V4_SLICES.handWork[0], gW = decodeGenomeV4(w);
-  for (const er of [0.25, 0.6, 1.0]) {
-    const gap = scoreWorkOption(gW, 3, [1, er, 0, 0]) - scoreWorkOption(gW, 1, [1, er, 0.2, 0]);
-    if (gap > -0.35) {
-      w[hw + 4] = sClamp(w[hw + 4] + gap + 0.55);
-      w[hw + 5] = sClamp(Math.max(w[hw + 5], 0.9));
-      break;
-    }
-  }
-  w[hw + 6] = sClamp(Math.max(w[hw + 6], 0.45));
-  for (let i = 0; i < 7; i++) w[V4_SLICES.fieldExt[0] + i] = sClamp(extField[i]);
-
-  const spB2 = V4_SLICES.spawnB2[0], spW2Row5 = V4_SLICES.spawnW2[0] + 5 * 16;
-  w[spB2 + 5] = sClamp(spawnBudgetBias);
-  const probeAt = (cap) => {
-    const inp = [2 / 8, 0.3, 1.0, cap / 1800, 0.1, 10 / 30, 0.8, 0.4, 0.4, 0, 0, 0.8, 0.3, 0, 0.2, 0, 0, 0.5, 0.2, 0, 0.5, 0];
-    return composeContinuousBody(forwardSpawnAndInfra(decodeGenomeV4(w), inp).spawnOut, cap, cap, true, {canSpawnClaim: false});
-  };
-  for (let s = 0; s < 5 && probeAt(550).targetBudget < 360; s++) w[spB2 + 5] = sClamp(w[spB2 + 5] + 0.55);
-  for (let s = 0; s < 4; s++) {
-    const d550 = probeAt(550);
-    if (d550.weights.wMove < 1.1) w[spB2 + 3] = sClamp(w[spB2 + 3] + 0.65);
-    if (d550.weights.wCarry < 1.3) w[spB2 + 2] = sClamp(w[spB2 + 2] + 0.55);
-    if (d550.weights.wMove >= 1.1 && d550.weights.wCarry >= 1.3) break;
-  }
-  let bestH = 0;
-  for (let j = 1; j < 16; j++) if (Math.abs(w[spW2Row5 + j]) > Math.abs(w[spW2Row5 + bestH])) bestH = j;
-  w[V4_SLICES.spawnW1[0] + bestH * 22 + 3] = sClamp(w[V4_SLICES.spawnW1[0] + bestH * 22 + 3] + (w[spW2Row5 + bestH] >= 0 ? 1.4 : -1.4));
-  w[spB2 + 4] = sClamp(enableClaim ? Math.max(w[spB2 + 4], 0.95) : Math.min(w[spB2 + 4], -1.2));
-  w[V4_SLICES.scalars[0] + 1] = sClamp(Math.min(w[V4_SLICES.scalars[0] + 1], 0.0));
+  const hw = V4_SLICES.handWork[0];
+  w[hw + 4] = sClamp(w[hw + 4] + 0.5);
+  w[hw + 5] = 0.9;
+  w[hw + 6] = 0.45;
+  if (extField) for (let i = 0; i < 7; i++) w[V4_SLICES.fieldExt[0] + i] = sClamp(extField[i]);
+  w[V4_SLICES.spawnB2[0] + 4] = sClamp(enableClaim ? Math.max(w[V4_SLICES.spawnB2[0] + 4], 0.95) : Math.min(w[V4_SLICES.spawnB2[0] + 4], -1.2));
 }
 
 function sApplySupplyOrgan(w, feedNeuron) {
   const ex = V4_SLICES.extraScalars[0];
-  w[ex + 3] = -0.15; w[ex + 4] = 0.2; w[ex + 5] = -0.2;
-  // Gentle foot pull toward hungry WORK away from source, calibrated below empty-spawn refill
-  sSetFootNeuron(w, feedNeuron, {22: 3.0, 23: 2.2, 26: 2.8, 4: 1.4, 16: -4.8}, -3.6, 0.75);
+  w[ex + 3] = -0.25; w[ex + 4] = 0.2; w[ex + 5] = -0.2;
+  // Gentle feed attraction strictly below controller & spawn/ext refill
+  sSetFootNeuron(w, feedNeuron, {22: 3.0, 23: 2.2, 26: 2.8, 4: 1.4, 16: -4.8}, -3.6, 0.55);
   const gF = decodeGenomeV4(w);
-  const sPutEmpty = scoreFootCandidate(gF, sMkFootVec(2, {work: 0, carry: 1, move: 1, urg: 0.9, val: 0.5}));
+  const sCtrl = scoreFootCandidate(gF, sMkFootVec(4, {work: 0, carry: 1, move: 1, urg: 0, val: 1}));
   const vFeed = sMkFootVec(8, {work: 0, carry: 1, move: 1, urg: 0.5, val: 0.5});
   vFeed[23] = 0.28; vFeed[26] = 0.33;
-  w[ex + 1] = sClamp(sPutEmpty - scoreFootCandidate(gF, vFeed) - 0.15, -0.5, 1.5);
+  w[ex + 1] = sClamp(sCtrl - scoreFootCandidate(gF, vFeed) - 0.8, -1.5, 0.5);
   const dm = V4_SLICES.dropMlp[0], tm = V4_SLICES.takeMlp[0];
   for (let i = 0; i < V4_SLICES.dropMlp[1]; i++) w[dm + i] = 0;
   for (let i = 0; i < V4_SLICES.takeMlp[1]; i++) w[tm + i] = 0;
-  sWriteMlpNeuron(w, dm, 0, {0: -6.0, 1: 1.2, 2: 1.0, 3: -4.5, 4: 6.0, 6: -5.5, 7: 6.0, 8: -5.0, 9: 0.8}, -2.7, 2.6);
-  sWriteMlpNeuron(w, dm, 1, {0: -6.0, 1: 1.2, 2: 1.0, 3: -4.5, 4: 6.0, 5: -5.5, 7: 6.0, 8: -5.0, 9: 0.8}, -2.7, 2.6);
-  sWriteMlpNeuron(w, dm, 2, {4: 5.5, 7: 5.5}, -1.9, 2.2);
-  w[dm + V4_MLP_IN * V4_MLP_HID + V4_MLP_HID * 2] = -3.35;
+  // dropMlp: strict site-only drop (dSite<=0.12, dSrc>0.16, hungryWork>0, localPile<0.30, mobile 0W)
+  sWriteMlpNeuron(w, dm, 0, {0: -6.0, 1: 1.2, 2: 1.0, 3: -4.5, 4: 6.0, 6: -6.0, 7: 6.0, 8: -6.0, 9: 0.8}, -2.4, 3.2);
+  sWriteMlpNeuron(w, dm, 1, {0: -6.0, 4: 6.0, 6: -6.0}, -0.75, 2.8);
+  sWriteMlpNeuron(w, dm, 2, {3: -4.5, 7: 6.0, 8: -6.0}, -0.1, 2.8);
+  w[dm + V4_MLP_IN * V4_MLP_HID + V4_MLP_HID * 2] = -5.65;
+  // takeMlp: block 0W carriers from re-picking drops near hungry WORK away from source
   sWriteMlpNeuron(w, tm, 0, {3: 3.4, 4: -4.0, 6: 6.0, 9: 6.0}, -5.2, -3.2);
   sWriteMlpNeuron(w, tm, 1, {0: 6.0}, -0.45, 4.4);
   sWriteMlpNeuron(w, tm, 2, {6: -6.0, 3: 1.2}, -0.1, 3.8);
@@ -186,9 +169,10 @@ function sApplySupplyOrgan(w, feedNeuron) {
 
 function sApplyRenewOrgan(w, renewNeuron) {
   const ex = V4_SLICES.extraScalars[0];
-  w[ex + 0] = 0.15; w[ex + 2] = 0.0;
-  sSetFootNeuron(w, renewNeuron, {19: -6.0, 20: 4.5, 21: 3.6}, -3.8, 1.4);
-  [-6.0, 4.5, 2.2, -1.2, 2.0, -0.4].forEach((v, i) => { w[V4_SLICES.renewLinear[0] + i] = v; });
+  w[ex + 0] = -0.35; w[ex + 2] = 0.0;
+  sSetFootNeuron(w, renewNeuron, {19: -6.0, 20: 5.5, 21: 3.6}, -4.4, 0.9);
+  // renewLinear: [1, 1-ttl/1500, bodyCost/cap, isImmobile, availRatio, energyRatio]
+  [-8.6, 5.6, 3.6, -1.6, 2.2, -0.4].forEach((v, i) => { w[V4_SLICES.renewLinear[0] + i] = v; });
 }
 
 function sApplySpawnSiteOrgan(w) {
@@ -201,21 +185,22 @@ function synthesizePriorSeedsV4(eliteWeightsList, _rng) {
   const list = Array.isArray(eliteWeightsList) ? eliteWeightsList : [eliteWeightsList];
   if (!list.length || !list[0]) throw new Error('synthesizePriorSeedsV4: at least one elite weight vector is required');
   const e0 = sEnsure1404(list[0]), e1 = list[1] ? sEnsure1404(list[1]) : e0.slice();
+  const extA = [1.2, 0.15, -0.9, 0.7, 0.3, 0.2, 0.65];
+  const extB = [1.05, 0.25, -0.85, 0.85, 0.45, 0.15, 0.7];
   const specs = [
-    {base: e0, supply: false, renew: false, claim: false, site: false, lead: 0.42, bud: 0.75, v: 0},
-    {base: e1, supply: false, renew: false, claim: false, site: false, lead: 0.50, bud: 0.90, v: 1},
-    {base: e0, supply: true, renew: false, claim: false, site: false, lead: 0.45, bud: 0.80, v: 2},
-    {base: e1, supply: true, renew: false, claim: false, site: false, lead: 0.52, bud: 0.95, v: 3},
-    {base: e0, supply: false, renew: true, claim: false, site: false, lead: 0.45, bud: 1.05, v: 4},
-    {base: e1, supply: false, renew: true, claim: false, site: false, lead: 0.52, bud: 1.15, v: 5},
-    {base: e0, supply: true, renew: true, claim: true, site: false, lead: 0.50, bud: 1.10, v: 6},
-    {base: e1, supply: true, renew: true, claim: true, site: true, lead: 0.48, bud: 1.05, v: 7},
+    {base: e0, supply: false, renew: false, claim: false, site: false, lead: 0.15, ext: extA},
+    {base: e1, supply: false, renew: false, claim: false, site: false, lead: -0.20, ext: extB},
+    {base: e0, supply: true, renew: false, claim: false, site: false, lead: 0.15, ext: extA},
+    {base: e1, supply: true, renew: false, claim: false, site: false, lead: 0.15, ext: extB},
+    {base: e0, supply: false, renew: true, claim: false, site: false, lead: 0.15, ext: null},
+    {base: e1, supply: false, renew: true, claim: false, site: false, lead: 0.15, ext: null},
+    {base: e0, supply: true, renew: true, claim: true, site: false, lead: 0.15, ext: extA},
+    {base: e1, supply: true, renew: true, claim: true, site: true, lead: -0.20, ext: extB},
   ];
   return specs.map(sp => {
     const w = sp.base.slice();
     const [nSite, nFeed, nRenew] = sPickWeakFootNeurons(w, 3);
-    const extField = sp.v % 2 === 0 ? [1.2, 0.15, -0.9, 0.7, 0.3, 0.2, 0.65] : [1.05, 0.25, -0.85, 0.85, 0.45, 0.15, 0.7];
-    sApplyInfraCore(w, nSite, {targetLead: sp.lead, extField, spawnBudgetBias: sp.bud, enableClaim: sp.claim, variant: sp.v});
+    sApplyInfraCore(w, nSite, {targetLead: sp.lead, extField: sp.ext, enableClaim: sp.claim});
     if (sp.supply) sApplySupplyOrgan(w, nFeed);
     if (sp.renew) sApplyRenewOrgan(w, nRenew);
     if (sp.site) sApplySpawnSiteOrgan(w);
