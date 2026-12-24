@@ -1191,7 +1191,13 @@ function main() {
   const evo = loadJson(opt.input || 'data/v3-step3-evolution.json');
   const baseline = loadOptionalJson('data/baseline.json');
   const replayIndex = loadJson('replays/index.json');
-  const replays = replayIndex.replays.map(r => loadJson(r.file || `replays/${r.id}.json`));
+  const rawReplays = replayIndex.replays.map(r => loadJson(r.file || `replays/${r.id}.json`));
+  // 仅在 HTML 内嵌时按 2 帧抽样（保留首末帧与全部事件），磁盘原始 50t 回放不变，保证单文件 <1.5MB
+  const replays = rawReplays.map(rep => {
+    const src = rep.frames || [];
+    const frames = src.filter((_, i) => i % 2 === 0 || i === src.length - 1);
+    return {...rep, sampleEvery: (rep.sampleEvery || 50) * 2, embeddedSampleEvery: (rep.sampleEvery || 50) * 2, diskSampleEvery: rep.sampleEvery || 50, frames};
+  });
 
   // Strip weight vectors from embedded HTML payload to keep file compact
   const compactHistory = evo.history.map(({bestWeights, bestRuns, ...rest}) => rest);
