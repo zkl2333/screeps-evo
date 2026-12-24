@@ -18,109 +18,14 @@ function bodyCost(body) {
   return total;
 }
 
-/**
- * 按角色与可用能量构造大号身体（预算上限 1,800，零件上限 50）。
- * 全部使用 Screeps 标准小写字符串零件常量，兼容无全局环境的纯单测。
- */
+/** 兼容旧调用入口；v3 实际孵化由 genome.js 的 decodeGenome 配方驱动。 */
 function buildBodyForRole(role, energyCap, opts = {}) {
-  const budget = Math.min(energyCap || 0, opts.maxBudget || 1800);
-  if (role === 'reserver') {
-    if (budget < 650) return null;
-    const pairs = Math.min(25, Math.floor(budget / 650));
-    const body = [];
-    for (let i = 0; i < pairs; i++) body.push('claim');
-    for (let i = 0; i < pairs; i++) body.push('move');
-    return body;
-  }
-
-  if (role === 'remoteHauler') {
-    if (budget < 100) return null;
-    const pairs = Math.min(25, Math.floor(budget / 100));
-    const body = [];
-    for (let i = 0; i < pairs; i++) body.push('carry');
-    for (let i = 0; i < pairs; i++) body.push('move');
-    return body;
-  }
-
-  if (role === 'remoteHarvester') {
-    if (budget < 200) return null;
-    if (budget < 300) return ['work', 'carry', 'move'];
-    let work = 1;
-    let carry = 1;
-    let move = 1;
-    let left = budget - 200;
-    while (work < 6 && left >= 150 && work + carry + move + 2 <= 50) {
-      work++;
-      move++;
-      left -= 150;
-    }
-    if (carry < 2 && left >= 100 && work + carry + move + 2 <= 50) {
-      carry++;
-      move++;
-      left -= 100;
-    }
-    if (work < 6 && left >= 100 && work + carry + move + 1 <= 50) {
-      work++;
-      left -= 100;
-    }
-    const body = [];
-    for (let i = 0; i < work; i++) body.push('work');
-    for (let i = 0; i < carry; i++) body.push('carry');
-    for (let i = 0; i < move; i++) body.push('move');
-    return body;
-  }
-
-  if (role === 'harvester' && opts.hasSourceContainer && budget >= 400) {
-    let work = 2;
-    let carry = 1;
-    let move = 1;
-    let left = budget - 300;
-    // Grow toward 5-6 WORK static miner with enough MOVE to reach container promptly
-    while (work < 6 && left >= 100 && work + carry + move + 1 <= 50) {
-      work++;
-      left -= 100;
-      if (move < Math.ceil((work + carry) / 2) && left >= 50 && work + carry + move + 1 <= 50) {
-        move++;
-        left -= 50;
-      }
-    }
-    while (move < Math.ceil((work + carry) / 2) && left >= 50 && work + carry + move + 1 <= 50) {
-      move++;
-      left -= 50;
-    }
-    if (left >= 50 && work + carry + move + 1 <= 50) {
-      carry++;
-      left -= 50;
-    }
-    const body = [];
-    for (let i = 0; i < work; i++) body.push('work');
-    for (let i = 0; i < carry; i++) body.push('carry');
-    for (let i = 0; i < move; i++) body.push('move');
-    return body;
-  }
-
-  // Balanced big body for upgrader / non-container harvester (budget up to 1,800)
-  if (budget < 200) return null;
-  const body = ['work', 'carry', 'move'];
-  let left = budget - 200;
-  const seq = ['work', 'move', 'carry', 'move'];
-  let idx = 0;
-  while (body.length < 50) {
-    const part = seq[idx % 4];
-    const cost = V2_PART_COST[part];
-    if (left >= cost) {
-      body.push(part);
-      left -= cost;
-      idx++;
-    } else if (part === 'work' && left >= 50) {
-      body.push('move');
-      left -= 50;
-      break;
-    } else {
-      break;
-    }
-  }
-  return body;
+  if (role === 'reserver') return buildReserverBodyFromBudget(energyCap);
+  const recipe = opts.recipe || {
+    workBias: 0, carryBias: 0, moveBias: 0,
+    spawnBudgetRatio: opts.spawnBudgetRatio ?? 1,
+  };
+  return buildBodyFromRecipe(role, Math.min(energyCap || 0, opts.maxBudget || 1800), recipe);
 }
 
 function shouldAvoidBorderBounce(pos, targetRoomName) {
@@ -179,26 +84,8 @@ function computeSwampRatio(room) {
   return clamp01(swamps / 2500);
 }
 
-function findExtensionPos(room, spawn, occupied) {
-  const terrain = room.getTerrain();
-  const sx = spawn.pos.x;
-  const sy = spawn.pos.y;
-  const parity = (sx + sy) & 1;
-  for (let r = 2; r <= 12; r++) {
-    for (let dy = -r; dy <= r; dy++) {
-      for (let dx = -r; dx <= r; dx++) {
-        if (Math.max(Math.abs(dx), Math.abs(dy)) !== r) continue;
-        const x = sx + dx;
-        const y = sy + dy;
-        if (x < 2 || x > 47 || y < 2 || y > 47) continue;
-        if (((x + y) & 1) !== parity) continue;
-        if (terrain.get(x, y) === TERRAIN_MASK_WALL) continue;
-        if (occupied.has(tileKey(x, y))) continue;
-        return {x, y};
-      }
-    }
-  }
-  return null;
+function findExtensionPos(room, spawn, occupied, opts = {}) {
+  return findScoredExtensionPos(room, spawn, occupied, opts);
 }
 
 function findSourceContainerPos(room, source, spawn, occupied) {
@@ -213,6 +100,7 @@ function findSourceContainerPos(room, source, spawn, occupied) {
       if (x < 1 || x > 48 || y < 1 || y > 48) continue;
       if (terrain.get(x, y) === TERRAIN_MASK_WALL) continue;
       if (occupied && occupied.has(tileKey(x, y))) continue;
+      if (!isContainerSpotSafe(room, x, y, occupied)) continue;
       const dist = spawn ? Math.hypot(x - spawn.pos.x, y - spawn.pos.y) : 0;
       if (dist < bestDist) {
         bestDist = dist;
@@ -236,6 +124,7 @@ function findUpgradeContainerPos(room, ctrl, spawn, occupied) {
       if (x < 1 || x > 48 || y < 1 || y > 48) continue;
       if (terrain.get(x, y) === TERRAIN_MASK_WALL) continue;
       if (occupied && occupied.has(tileKey(x, y))) continue;
+      if (!isContainerSpotSafe(room, x, y, occupied)) continue;
       const dist = spawn ? Math.hypot(x - spawn.pos.x, y - spawn.pos.y) : r;
       if (dist < bestDist) {
         bestDist = dist;

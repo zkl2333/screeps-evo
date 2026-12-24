@@ -117,7 +117,10 @@ function recordOne({id, title, subtitle, seed, seedLabel, weights, topology, wor
         summary = JSON.parse(line.slice(idx + 8));
       }
     }
-    console.log(`  完成 ${id}: ${frames.length} 帧, ${events.length} 事件 | RCL${summary?.rcl} | 累计进度 ${summary?.cumProgress} | 总分 ${summary?.score}`);
+    const errMatch = (res.stdout || '').match(/(\d+) runs ended in an error; the first: (.*)/);
+    if (summary) summary.errors = errMatch ? Number(errMatch[1]) : 0;
+    if (errMatch) throw new Error(`replay ${id} ended with runtime errors: ${errMatch[0]}`);
+    console.log(`  完成 ${id}: ${frames.length} 帧, ${events.length} 事件 | RCL${summary?.rcl} | 累计进度 ${summary?.cumProgress} | 总分 ${summary?.score} | errors=${summary?.errors ?? 0}`);
     return {
       id,
       title,
@@ -165,10 +168,12 @@ function main() {
   const sampleEvery = args['sample-every'] ? Number(args['sample-every']) : (maxTicks >= 10000 ? 50 : 10);
   const history = evo.history;
   const train1 = SEEDS.train[0];
+  const train2 = SEEDS.train[1] || SEEDS.train[0];
   const blind = SEEDS.blind;
+  const extraBlind = SEEDS.extraBlind || SEEDS.blind;
 
-  const gen1 = evo.gen1Typical;
-  const mid = pickMidGen(history);
+  const gen1 = evo.gen1Typical || {rank: 1, weights: history[0].bestWeights};
+  const mid = pickMidGen(history) || history[0];
   const finalBest = evo.best;
 
   const replaysDir = resolve(PROJECT_ROOT, 'replays');
@@ -190,9 +195,9 @@ function main() {
     {
       id: 'mid_gen_best',
       title: `第 ${mid.gen} 代 · 中期最优`,
-      subtitle: `${train1.shortLabel} · 当代最高分 ${Math.round(mid.bestScore).toLocaleString()}`,
-      seed: train1.seed,
-      seedLabel: train1.label,
+      subtitle: `${train2.shortLabel} · 当代最高分 ${Math.round(mid.bestScore).toLocaleString()}`,
+      seed: train2.seed,
+      seedLabel: train2.label,
       weights: mid.bestWeights,
       topology,
       world,
@@ -213,10 +218,34 @@ function main() {
     },
     {
       id: 'final_best_blind',
-      title: `第 ${finalBest.gen} 代 · 最终最强（盲测图）`,
-      subtitle: `${blind.shortLabel} · 未参与训练的全新地形`,
+      title: `第 ${finalBest.gen} 代 · 最终最强（盲测 Seed 11 · ${maxTicks}t）`,
+      subtitle: `${blind.shortLabel} · 未参与训练的纵向对照盲测`,
       seed: blind.seed,
       seedLabel: blind.label,
+      weights: finalBest.weights,
+      topology,
+      world,
+      maxTicks,
+      sampleEvery,
+    },
+    {
+      id: 'final_best_blind15k',
+      title: `第 ${finalBest.gen} 代 · 最终最强（盲测 Seed 11 · 15,000t）`,
+      subtitle: `${blind.shortLabel} · 与 v2 的 15,000 tick 口径公平对照`,
+      seed: blind.seed,
+      seedLabel: blind.label,
+      weights: finalBest.weights,
+      topology,
+      world,
+      maxTicks: 15000,
+      sampleEvery: 50,
+    },
+    {
+      id: 'final_best_blind_extra',
+      title: `第 ${finalBest.gen} 代 · 最终最强（第二盲测 Seed ${extraBlind.seed}）`,
+      subtitle: `${extraBlind.shortLabel} · 训练全程零触碰的新盲测地形`,
+      seed: extraBlind.seed,
+      seedLabel: extraBlind.label,
       weights: finalBest.weights,
       topology,
       world,
@@ -236,7 +265,7 @@ function main() {
 
   const indexPath = resolve(replaysDir, 'index.json');
   writeFileSync(indexPath, JSON.stringify({createdAt: new Date().toISOString(), world, maxTicks, midGen: mid.gen, replays: saved}, null, 2) + '\n', 'utf8');
-  console.log('\n全部 4 场真实回放录制完成：');
+  console.log(`\n全部 ${saved.length} 场真实回放录制完成：`);
   for (const s of saved) {
     console.log(`  - ${s.id}: ${s.frames} 帧, ${s.events} 事件, ${(s.bytes / 1024).toFixed(1)} KB`);
   }

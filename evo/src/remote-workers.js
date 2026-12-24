@@ -1,6 +1,5 @@
 /**
- * 外矿打工人执行器（remoteHarvester / remoteHauler / reserver）
- * 使用 planner-v2.js 的 resolveCrossRoomIntent 防止无视野空指针与跨房边界抖动。
+ * 外矿执行器 v3：坐矿掉地、容器仅作可选落点而非停工任务、按房缺口搬运与预定。
  */
 function findRemoteEntry(mem, roomName) {
   if (!mem.remotes || !roomName) return null;
@@ -19,14 +18,27 @@ function ensureRemoteAssignment(creep, mem) {
   return entry;
 }
 
+function remoteOccupiedSet(room, ctx) {
+  if (!ctx.remoteOccupied) ctx.remoteOccupied = {};
+  if (ctx.remoteOccupied[room.name]) return ctx.remoteOccupied[room.name];
+  const set = new Set();
+  const structs = room.find(FIND_STRUCTURES) || [];
+  for (let i = 0; i < structs.length; i++) {
+    if (structs[i].structureType !== STRUCTURE_ROAD) set.add(tileKey(structs[i].pos.x, structs[i].pos.y));
+  }
+  const sites = room.find(FIND_MY_CONSTRUCTION_SITES) || [];
+  for (let i = 0; i < sites.length; i++) set.add(tileKey(sites[i].pos.x, sites[i].pos.y));
+  if (room.controller) set.add(tileKey(room.controller.pos.x, room.controller.pos.y));
+  ctx.remoteOccupied[room.name] = set;
+  return set;
+}
+
 function runRemoteHarvester(creep, ctx) {
   const entry = ensureRemoteAssignment(creep, ctx.mem);
   if (!entry) return;
   const targetRoomName = entry.name;
-  const idx = creep.memory.si || 0;
-  const knownSrc = entry.sources && entry.sources.length > 0 ? entry.sources[idx % entry.sources.length] : null;
-
-  const intent = resolveCrossRoomIntent(creep.pos, targetRoomName, knownSrc, 1);
+  const roughSrc = entry.sources && entry.sources.length > 0 ? entry.sources[(creep.memory.si || 0) % entry.sources.length] : null;
+  const intent = resolveCrossRoomIntent(creep.pos, targetRoomName, roughSrc, 1);
   if (intent.mode === 'travel_room' || intent.mode === 'enter_inward') {
     moveByCrossRoomIntent(creep, intent);
     return;
@@ -37,84 +49,63 @@ function runRemoteHarvester(creep, ctx) {
     moveByCrossRoomIntent(creep, intent);
     return;
   }
-  if (!entry.seen || Game.time - (entry.lastSeen || 0) >= 200) {
-    recordRemoteVision(room, entry, Game.time);
-  }
+  if (!entry.seen || Game.time - (entry.lastSeen || 0) >= 200) recordRemoteVision(room, entry, Game.time);
 
-  const sources = room.find(FIND_SOURCES);
-  if (!sources || sources.length === 0) return;
-  const src = sources[idx % sources.length];
+  const sources = room.find(FIND_SOURCES) || [];
+  if (sources.length === 0) return;
+  if (!Number.isInteger(creep.memory.si) || creep.memory.si >= sources.length) creep.memory.si = 0;
+  const src = sources[creep.memory.si % sources.length];
 
-  // Look for container or container site next to source
-  const cont = src.pos.findInRange(FIND_STRUCTURES, 1, {
-    filter: s => s.structureType === STRUCTURE_CONTAINER,
-  })[0];
-
-  if (cont) {
-    if (creep.pos.x !== cont.pos.x || creep.pos.y !== cont.pos.y) {
-      creep.moveTo(cont.pos, {range: 0, reusePath: 8});
-      return;
-    }
-    if (cont.hits < cont.hitsMax * 0.75 && (creep.store[RESOURCE_ENERGY] || 0) > 0) {
-      creep.repair(cont);
-    } else {
-      creep.harvest(src);
-    }
-    return;
-  }
-
-  const contSite = src.pos.findInRange(FIND_MY_CONSTRUCTION_SITES, 1, {
-    filter: s => s.structureType === STRUCTURE_CONTAINER,
-  })[0];
-
-  if (contSite) {
-    const carry = creep.store[RESOURCE_ENERGY] || 0;
-    const free = creep.store.getFreeCapacity();
-    if (creep.memory.bld && carry === 0) creep.memory.bld = false;
-    else if (!creep.memory.bld && (free <= 5 || carry >= 45)) creep.memory.bld = true;
-    if (creep.memory.bld) {
-      if (creep.build(contSite) === ERR_NOT_IN_RANGE) {
-        creep.moveTo(contSite, {range: 3, reusePath: 8});
-      }
-      return;
-    }
-    if (creep.harvest(src) === ERR_NOT_IN_RANGE) {
-      creep.moveTo(src, {range: 1, reusePath: 8});
-    }
-    return;
-  }
-  delete creep.memory.bld;
-
-  // Stand next to source; optionally drop a container construction site if allowed
-  const rangeToSrc = creep.pos.getRangeTo(src);
-  if (rangeToSrc > 1) {
+  if (creep.pos.getRangeTo(src) > 1) {
     creep.moveTo(src, {range: 1, reusePath: 8});
     return;
   }
 
-  if (creep.pos.x > 0 && creep.pos.x < 49 && creep.pos.y > 0 && creep.pos.y < 49) {
-    const sitesCount = room.find(FIND_MY_CONSTRUCTION_SITES).length;
-    if (sitesCount < 20 && (creep.memory.tryCont || 0) < Game.time) {
-      creep.memory.tryCont = Game.time + 50;
-      room.createConstructionSite(creep.pos.x, creep.pos.y, STRUCTURE_CONTAINER);
+  const cont = src.pos.findInRange(FIND_STRUCTURES, 1, {
+    filter: s => s.structureType === STRUCTURE_CONTAINER,
+  })[0];
+  if (cont && (creep.pos.x !== cont.pos.x || creep.pos.y !== cont.pos.y)) {
+    creep.moveTo(cont.pos, {range: 0, reusePath: 8});
+    creep.harvest(src);
+    return;
+  }
+
+  // 基因开启时允许放置外矿容器工地，但只顺手修、绝不中断坐矿。
+  const policy = ctx.policy || {};
+  if (policy.remoteContainerEnabled) {
+    const contSite = src.pos.findInRange(FIND_MY_CONSTRUCTION_SITES, 1, {
+      filter: s => s.structureType === STRUCTURE_CONTAINER,
+    })[0];
+    if (contSite && (creep.store[RESOURCE_ENERGY] || 0) > 0) {
+      creep.build(contSite);
+    } else if (!cont && !contSite && (creep.memory.nextContTry || 0) <= Game.time) {
+      creep.memory.nextContTry = Game.time + 100;
+      if (room.find(FIND_MY_CONSTRUCTION_SITES).length < 15 && isContainerSpotSafe(room, creep.pos.x, creep.pos.y, remoteOccupiedSet(room, ctx))) {
+        room.createConstructionSite(creep.pos.x, creep.pos.y, STRUCTURE_CONTAINER);
+      }
     }
   }
+
   creep.harvest(src);
+  const carry = creep.store[RESOURCE_ENERGY] || 0;
+  const contFree = cont ? cont.store.getFreeCapacity(RESOURCE_ENERGY) : 0;
+  if (cont && contFree > 0 && carry > 0) creep.transfer(cont, RESOURCE_ENERGY);
+  else if (carry > 0) creep.drop(RESOURCE_ENERGY);
 }
 
 function deliverRemoteEnergy(creep, ctx) {
   const carry = creep.store[RESOURCE_ENERGY] || 0;
-  if (ctx.unfilled.length > 0) {
-    const target = creep.pos.findClosestByRange(ctx.unfilled);
+  if (carry <= 0) return;
+  const bias = (ctx.policy && ctx.policy.upgradeDeliveryBias) || 0;
+  const targets = bias > 0.2 && ctx.depositTargets.length > 0 && ctx.unfilled.length === 0 ? ctx.depositTargets : ctx.unfilled;
+  if (targets.length > 0) {
+    const target = creep.pos.findClosestByRange(targets);
     if (target) {
       const free = target.store.getFreeCapacity(RESOURCE_ENERGY) || 0;
       const res = creep.transfer(target, RESOURCE_ENERGY);
-      if (res === OK) {
-        ctx.mem.remoteEnergyDelivered = (ctx.mem.remoteEnergyDelivered || 0) + Math.min(carry, free);
-      } else if (res === ERR_NOT_IN_RANGE) {
-        creep.moveTo(target, {reusePath: 8});
-      }
-      return true;
+      if (res === OK) ctx.mem.remoteEnergyDelivered = (ctx.mem.remoteEnergyDelivered || 0) + Math.min(carry, free);
+      else if (res === ERR_NOT_IN_RANGE) creep.moveTo(target, {reusePath: 8});
+      return;
     }
   }
   if (ctx.depositTargets.length > 0) {
@@ -122,32 +113,26 @@ function deliverRemoteEnergy(creep, ctx) {
     if (dep) {
       const free = dep.store.getFreeCapacity(RESOURCE_ENERGY) || 0;
       const res = creep.transfer(dep, RESOURCE_ENERGY);
-      if (res === OK) {
-        ctx.mem.remoteEnergyDelivered = (ctx.mem.remoteEnergyDelivered || 0) + Math.min(carry, free);
-      } else if (res === ERR_NOT_IN_RANGE) {
-        creep.moveTo(dep, {reusePath: 8});
-      }
-      return true;
+      if (res === OK) ctx.mem.remoteEnergyDelivered = (ctx.mem.remoteEnergyDelivered || 0) + Math.min(carry, free);
+      else if (res === ERR_NOT_IN_RANGE) creep.moveTo(dep, {reusePath: 8});
+      return;
     }
   }
   if (ctx.ctrl) {
     if (creep.pos.getRangeTo(ctx.ctrl) > 3) {
-      creep.moveTo(ctx.ctrl, {range: 3, reusePath: 8});
+      creep.moveTo(ctx.ctrl, {reusePath: 8});
     } else {
       creep.drop(RESOURCE_ENERGY);
       ctx.mem.remoteEnergyDelivered = (ctx.mem.remoteEnergyDelivered || 0) + carry;
     }
-    return true;
   }
-  creep.drop(RESOURCE_ENERGY);
-  return true;
 }
 
 function runRemoteHauler(creep, ctx) {
   const energy = creep.store[RESOURCE_ENERGY] || 0;
   const free = creep.store.getFreeCapacity();
   if (creep.memory.w && energy === 0) creep.memory.w = false;
-  else if (!creep.memory.w && free === 0) creep.memory.w = true;
+  else if (!creep.memory.w && (free === 0 || energy >= Math.max(20, (creep.store.getCapacity() || 50) * 0.5))) creep.memory.w = true;
 
   if (creep.memory.w) {
     const homeCoord = ctx.spawn ? {x: ctx.spawn.pos.x, y: ctx.spawn.pos.y} : null;
@@ -175,70 +160,64 @@ function runRemoteHauler(creep, ctx) {
     moveByCrossRoomIntent(creep, intent);
     return;
   }
-  if (!entry.seen || Game.time - (entry.lastSeen || 0) >= 200) {
-    recordRemoteVision(room, entry, Game.time);
-  }
+  if (!entry.seen || Game.time - (entry.lastSeen || 0) >= 200) recordRemoteVision(room, entry, Game.time);
 
   const drops = room.find(FIND_DROPPED_RESOURCES, {
     filter: d => d.resourceType === RESOURCE_ENERGY && d.amount >= 10,
   });
   if (drops.length > 0) {
     let best = drops[0];
-    for (let i = 1; i < drops.length; i++) {
-      if (drops[i].amount > best.amount) best = drops[i];
+    let bestScore = -Infinity;
+    for (let i = 0; i < drops.length; i++) {
+      const d = drops[i];
+      let claims = 0;
+      for (const o of ctx.creeps) {
+        if (o !== creep && o.memory.role === 'remoteHauler' && o.memory.dropId === d.id) claims++;
+      }
+      const score = d.amount / (creep.pos.getRangeTo(d) + 8) - claims * 12;
+      if (score > bestScore) {
+        bestScore = score;
+        best = d;
+      }
     }
-    if (creep.pickup(best) === ERR_NOT_IN_RANGE) {
-      creep.moveTo(best, {reusePath: 8, ignoreCreeps: false});
-    }
+    creep.memory.dropId = best.id;
+    if (creep.pickup(best) === ERR_NOT_IN_RANGE) creep.moveTo(best, {reusePath: 8, ignoreCreeps: false});
     return;
   }
+  delete creep.memory.dropId;
 
   const conts = room.find(FIND_STRUCTURES, {
     filter: s => s.structureType === STRUCTURE_CONTAINER && s.store[RESOURCE_ENERGY] >= 30,
   });
   if (conts.length > 0) {
     const cont = creep.pos.findClosestByRange(conts);
-    if (creep.withdraw(cont, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) {
-      creep.moveTo(cont, {reusePath: 8, ignoreCreeps: false});
-    }
+    if (creep.withdraw(cont, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) creep.moveTo(cont, {reusePath: 8, ignoreCreeps: false});
     return;
   }
 
-  if (energy > 0) {
-    creep.memory.w = true;
-    return;
-  }
-  if (intent.mode === 'approach_target') {
-    moveByCrossRoomIntent(creep, intent);
-  }
+  if (energy > 0) creep.memory.w = true;
+  else if (intent.mode === 'approach_target') moveByCrossRoomIntent(creep, intent);
 }
 
 function runReserver(creep, ctx) {
   const entry = ensureRemoteAssignment(creep, ctx.mem);
   if (!entry) return;
-  const targetRoomName = entry.name;
-  const intent = resolveCrossRoomIntent(creep.pos, targetRoomName, entry.ctrlPos, 1);
+  const intent = resolveCrossRoomIntent(creep.pos, entry.name, entry.ctrlPos, 1);
   if (intent.mode === 'travel_room' || intent.mode === 'enter_inward') {
     moveByCrossRoomIntent(creep, intent);
     return;
   }
 
-  const room = Game.rooms[targetRoomName];
+  const room = Game.rooms[entry.name];
   if (!room) {
     moveByCrossRoomIntent(creep, intent);
     return;
   }
-  if (!entry.seen || !entry.ctrlPos || Game.time - (entry.lastSeen || 0) >= 200) {
-    recordRemoteVision(room, entry, Game.time);
-  }
+  if (!entry.seen || !entry.ctrlPos || Game.time - (entry.lastSeen || 0) >= 200) recordRemoteVision(room, entry, Game.time);
 
   const ctrl = room.controller;
-  if (!ctrl) return;
-  if (ctrl.owner && !ctrl.my) return;
-  const res = creep.reserveController(ctrl);
-  if (res === ERR_NOT_IN_RANGE) {
-    creep.moveTo(ctrl, {range: 1, reusePath: 10});
-  }
+  if (!ctrl || (ctrl.owner && !ctrl.my)) return;
+  if (creep.reserveController(ctrl) === ERR_NOT_IN_RANGE) creep.moveTo(ctrl, {range: 1, reusePath: 10});
 }
 
 function runRemoteWorkers(ctx) {

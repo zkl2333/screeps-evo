@@ -10,6 +10,8 @@ import {
   DEFAULT_STAGE1_TICKS,
   DEFAULT_WORLD,
   EVO_CONFIG,
+  GENE_COUNT,
+  computeStage1Score,
   KREBS_BIN,
   MAX_TICKS,
   mutateGaussian,
@@ -167,7 +169,9 @@ function meanOrNull(runs, key) {
 }
 
 function summarizeCandidate(idx, weights, runs, stage, ticksEvaluated) {
-  const meanScore = runs.reduce((s, r) => s + r.score, 0) / runs.length;
+  const scoreOf = r => (stage === 1 ? computeStage1Score(r) : r.score);
+  const meanScore = runs.reduce((s, r) => s + scoreOf(r), 0) / runs.length;
+  const meanRawScore = runs.reduce((s, r) => s + r.score, 0) / runs.length;
   const meanCum = runs.reduce((s, r) => s + r.cumProgress, 0) / runs.length;
   const maxRcl = Math.max(...runs.map(r => r.rcl));
   return {
@@ -177,6 +181,7 @@ function summarizeCandidate(idx, weights, runs, stage, ticksEvaluated) {
     stage,
     ticksEvaluated,
     meanScore: Math.round(meanScore * 100) / 100,
+    meanRawScore: Math.round(meanRawScore * 100) / 100,
     meanCumProgress: Math.round(meanCum * 100) / 100,
     maxRcl,
     meanRcl2Tick: meanOrNull(runs, 'rcl2Tick'),
@@ -232,6 +237,8 @@ function compactRun(r) {
     spawnsByAction: r.spawnsByAction ?? [],
     actionTicks: r.actionTicks ?? [],
     roleCounts: r.roleCounts ?? {},
+    errors: r.errors ?? 0,
+    policyInfo: r.policyInfo ?? null,
   };
 }
 
@@ -249,6 +256,7 @@ async function main() {
   const ckptPath = resolve(PROJECT_ROOT, args['checkpoint-out'] || 'data/checkpoint-latest.json');
   const trainSeeds = SEEDS.train.map(s => s.seed);
   const blindSeed = SEEDS.blind.seed;
+  const extraBlindSeed = SEEDS.extraBlind.seed;
 
   let topology = {...NET};
   let world = args.world ? String(args.world) : DEFAULT_WORLD;
@@ -332,9 +340,13 @@ async function main() {
     warmStartLabel = champ.name || basename(wsFile);
     console.log(`已从 ${warmStartLabel} 热启动初始化种群（规模 ${population}，含 1 名原始精英 + 扰动变体 + 随机新血）`);
   } else {
-    const wCount = netWeightCount(topology);
-    pop = Array.from({length: population}, () => randomWeights(rng, 0.7, wCount));
+    const initCount = netWeightCount(topology) + GENE_COUNT;
+    pop = Array.from({length: population}, () => randomWeights(rng, 0.7, initCount));
   }
+
+  const mlpWeightCount = netWeightCount(topology);
+  const wCount = mlpWeightCount + GENE_COUNT;
+  pop = pop.map(w => (w.length === mlpWeightCount ? w.concat(new Array(GENE_COUNT).fill(0)) : w.slice()));
 
   const useTwoStage = stage1Ticks > 0 && stage1Ticks < maxTicks && stage1Keep < population;
   const effectiveKeep = useTwoStage ? Math.min(stage1Keep, population) : population;
@@ -358,7 +370,6 @@ async function main() {
   console.log(`训练种子: [${trainSeeds.join(', ')}] | 盲测种子: ${blindSeed} | krebs: ${KREBS_BIN}`);
 
   const tStart = Date.now();
-  const wCount = netWeightCount(topology);
 
   for (let gen = startGen; gen <= generations; gen++) {
     const gStart = Date.now();
@@ -535,22 +546,28 @@ async function main() {
     return;
   }
 
-  console.log(`\n运行盲测泛化验证: 全局最强 (来自第 ${globalBest.gen} 代) -> 盲测图 Seed ${blindSeed} (${world}, ${maxTicks} tick)...`);
+  console.log(`\n运行盲测终考: 全局最强 (来自第 ${globalBest.gen} 代) -> Seed ${blindSeed} (${maxTicks}t)、Seed ${extraBlindSeed} (${maxTicks}t)、Seed ${blindSeed} (15000t)...`);
   const bestBundle = buildBotBundle(globalBest.weights, {maxTicks, record: false}, topology);
+  const bestLongBundle = buildBotBundle(globalBest.weights, {maxTicks: 15000, record: false}, topology);
   const blindRun = await runOneEval(bestBundle, blindSeed, maxTicks, world);
-  totalRuns += 1;
-  totalErrors += blindRun.errors || 0;
-  console.log(
-    `盲测结果 Seed ${blindSeed}: RCL${blindRun.rcl} | 累计进度 ${blindRun.cumProgress} | ` +
-    `R2=${blindRun.rcl2Tick ?? '-'} | R3=${blindRun.rcl3Tick ?? '-'} | R4=${blindRun.rcl4Tick ?? '-'} | R5=${blindRun.rcl5Tick ?? '-'} | ` +
-    `扩展=${blindRun.ext} | 容器=${blindRun.containers ?? 0} | 道路=${blindRun.roadsBuilt ?? 0} | 仓库=${blindRun.hasStorage ?? 0} | ` +
-    `外矿=${blindRun.remotesActive ?? 0} | 报错=${blindRun.errors} | 总分=${blindRun.score}`
-  );
+  const blindExtraRun = await runOneEval(bestBundle, extraBlindSeed, maxTicks, world);
+  const blindRun15k = maxTicks === 15000 ? blindRun : await runOneEval(bestLongBundle, blindSeed, 15000, world);
+  const finalRuns = [blindRun, blindExtraRun, blindRun15k];
+  totalRuns += maxTicks === 15000 ? 2 : 3;
+  totalErrors += finalRuns.reduce((s, r) => s + (r.errors || 0), 0);
+  for (const br of finalRuns) {
+    console.log(
+      `盲测 Seed ${br.seed} @${br.tick}t: RCL${br.rcl} | 累计进度 ${br.cumProgress} | ` +
+      `R2=${br.rcl2Tick ?? '-'} | R3=${br.rcl3Tick ?? '-'} | R4=${br.rcl4Tick ?? '-'} | R5=${br.rcl5Tick ?? '-'} | ` +
+      `扩展=${br.ext} | 容器=${br.containers ?? 0} | 外矿=${br.remotesActive ?? 0} 运回=${br.remoteEnergyDelivered ?? 0} | 报错=${br.errors} | 总分=${br.score}`
+    );
+  }
 
   const totalWallSec = Number((priorElapsedSec + (Date.now() - tStart) / 1000).toFixed(2));
   const payload = {
     meta: {
-      version: 2,
+      version: 3,
+      geneCount: GENE_COUNT,
       createdAt: new Date().toISOString(),
       topology,
       world,
@@ -578,6 +595,9 @@ async function main() {
       meanRcl5Tick: globalBest.meanRcl5Tick ?? null,
       trainRuns: globalBest.runs.map(compactRun),
       blindRun: compactRun(blindRun),
+      blindExtraRun: compactRun(blindExtraRun),
+      blindRun15k: compactRun(blindRun15k),
+      policyInfo: blindRun.policyInfo || null,
       weights: globalBest.weights,
     },
   };

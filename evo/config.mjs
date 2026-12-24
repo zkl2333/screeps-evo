@@ -1,6 +1,8 @@
 import {existsSync, readFileSync} from 'node:fs';
 import {dirname, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {GENE_COUNT} from './src/genome.js';
+export {GENE_COUNT};
 
 export const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)));
 
@@ -20,25 +22,33 @@ function resolveKrebsBin() {
 export const KREBS_BIN = resolveKrebsBin();
 export const BASELINE_BOT = process.env.BASELINE_BOT || '';
 
-export const MAX_TICKS = 15000;
+export const MAX_TICKS = 10000;
 export const DEFAULT_WORLD = '3x3';
-export const DEFAULT_STAGE1_TICKS = 3000;
-export const DEFAULT_STAGE1_KEEP = 8;
+export const DEFAULT_STAGE1_TICKS = 3500;
+export const DEFAULT_STAGE1_KEEP = 6;
 
 export const SEEDS = {
   train: [
-    {seed: 3, label: '训练图 1（Seed 3）', shortLabel: '训练图 1 · Seed 3', desc: '3x3 世界 · 单矿主房起步 + 相邻外矿扩张'},
-    {seed: 2, label: '训练图 2（Seed 2）', shortLabel: '训练图 2 · Seed 2', desc: '3x3 世界 · 双矿沼泽主房 + 相邻外矿扩张'},
+    {seed: 3, label: '训练图 1（Seed 3）', shortLabel: '训练图 1 · Seed 3', desc: '3x3 世界 · 单矿主房（控制器东南）+ 邻房 2 矿/1 矿扩张'},
+    {seed: 2, label: '训练图 2（Seed 2）', shortLabel: '训练图 2 · Seed 2', desc: '3x3 世界 · 双矿分散主房 + 邻房 2 矿/1 矿扩张'},
+    {seed: 7, label: '训练图 3（Seed 7）', shortLabel: '训练图 3 · Seed 7', desc: '3x3 世界 · 单矿偏南、沼泽 4.12%、邻房双 2 矿布局'},
   ],
   blind: {
     seed: 11,
-    label: '盲测图（Seed 11）',
-    shortLabel: '盲测图 · Seed 11',
-    desc: '3x3 世界 · 未参与训练的全新地形盲测',
+    label: '盲测图 1（Seed 11）',
+    shortLabel: '盲测图 1 · Seed 11',
+    desc: '3x3 世界 · 纵向对照盲测图（与 v2 同图对比）',
+  },
+  extraBlind: {
+    seed: 19,
+    label: '盲测图 2（Seed 19）',
+    shortLabel: '盲测图 2 · Seed 19',
+    desc: '3x3 世界 · 训练全程零触碰的第二盲测图（单矿主房）',
   },
 };
 
-export const ALL_SEEDS = [...SEEDS.train, SEEDS.blind];
+SEEDS.blinds = [SEEDS.blind, SEEDS.extraBlind];
+export const ALL_SEEDS = [...SEEDS.train, ...SEEDS.blinds];
 
 // Official Screeps controller upgrade thresholds (progress needed to go from level L to L+1)
 export const RCL_UPGRADE_COST = {
@@ -140,7 +150,13 @@ export function netWeightCount(net = NET) {
   return net.inSize * net.hiddenSize + net.hiddenSize + net.hiddenSize * net.outSize + net.outSize;
 }
 
-export const WEIGHT_COUNT = netWeightCount(NET); // 1079
+export const WEIGHT_COUNT = netWeightCount(NET); // 1079（纯 MLP）
+export const GENOME_WEIGHT_COUNT = WEIGHT_COUNT + GENE_COUNT; // 1101（MLP + 22 策略基因）
+
+export function computeStage1Score(run) {
+  const remoteBonus = Math.min(5000, Math.max(0, run.remoteEnergyDelivered || 0) * 1.5);
+  return (run.score || 0) + remoteBonus;
+}
 
 export const ACTION_LABELS = [
   '按兵不动（攒能量）',
@@ -180,12 +196,12 @@ export const ACTION_SHORT = [
 
 // Evolution hyper-parameters
 export const EVO_CONFIG = {
-  generations: 20,
-  population: 24,
+  generations: 16,
+  population: 20,
   elites: 4,
   immigrants: 2,
   workers: 8,
-  rngSeed: 20261222,
+  rngSeed: 20261224,
 };
 
 // Deterministic PRNG (Mulberry32) with inspectable state for lossless resume
@@ -241,6 +257,8 @@ function stripExports(src) {
     .replace(/^export\s+\{[\s\S]*?\};?\s*$/gm, '');
 }
 
+const genomeSrc = readFileSync(resolve(PROJECT_ROOT, 'src/genome.js'), 'utf8');
+const placementSrc = readFileSync(resolve(PROJECT_ROOT, 'src/placement.js'), 'utf8');
 const plannerSrc = readFileSync(resolve(PROJECT_ROOT, 'src/planner-v2.js'), 'utf8');
 const workerSrc = readFileSync(resolve(PROJECT_ROOT, 'src/worker-roles.js'), 'utf8');
 const remoteWorkerSrc = readFileSync(resolve(PROJECT_ROOT, 'src/remote-workers.js'), 'utf8');
@@ -251,8 +269,9 @@ const commanderSrc = readFileSync(resolve(PROJECT_ROOT, 'src/commander-bot.js'),
  */
 export function buildBotBundle(weights, cfg = {}, netSpec = NET) {
   const expected = netWeightCount(netSpec);
-  if (!Array.isArray(weights) || weights.length !== expected) {
-    throw new Error(`weights length mismatch: expected ${expected} for topology ${netSpec.inSize}->${netSpec.hiddenSize}->${netSpec.outSize}, got ${Array.isArray(weights) ? weights.length : typeof weights}`);
+  const validLen = Array.isArray(weights) && (weights.length === expected || weights.length === expected + GENE_COUNT);
+  if (!validLen) {
+    throw new Error(`weights length mismatch: expected ${expected} or ${expected + GENE_COUNT} for topology ${netSpec.inSize}->${netSpec.hiddenSize}->${netSpec.outSize}, got ${Array.isArray(weights) ? weights.length : typeof weights}`);
   }
   const fullCfg = {
     maxTicks: MAX_TICKS,
@@ -264,6 +283,8 @@ export function buildBotBundle(weights, cfg = {}, netSpec = NET) {
     `const __NET_SPEC = ${JSON.stringify(netSpec)};`,
     `const __WEIGHTS = ${JSON.stringify(weights)};`,
     `const __CFG = ${JSON.stringify(fullCfg)};`,
+    stripExports(genomeSrc),
+    stripExports(placementSrc),
     stripExports(plannerSrc),
     stripExports(workerSrc),
     stripExports(remoteWorkerSrc),

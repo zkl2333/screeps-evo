@@ -1,5 +1,6 @@
 import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {dirname} from 'node:path';
+import {GENE_COUNT} from './genome.js';
 
 /**
  * Compute total parameter count for a 2-layer MLP:
@@ -25,9 +26,9 @@ export function validateNetSpec(net) {
 
 export function validateWeights(weights, net) {
   const expected = weightCountForNet(net);
-  if (!Array.isArray(weights) || weights.length !== expected) {
+  if (!Array.isArray(weights) || (weights.length !== expected && weights.length !== expected + GENE_COUNT)) {
     throw new Error(
-      `Weights length mismatch: expected ${expected} for ${net.inSize}->${net.hiddenSize}->${net.outSize}, got ${Array.isArray(weights) ? weights.length : typeof weights}`
+      `Weights length mismatch: expected ${expected} or ${expected + GENE_COUNT} for ${net.inSize}->${net.hiddenSize}->${net.outSize}, got ${Array.isArray(weights) ? weights.length : typeof weights}`
     );
   }
   for (let i = 0; i < weights.length; i++) {

@@ -1,6 +1,6 @@
 # screeps-lab
 
-Screeps 游戏 AI 统一实验仓库（单仓多实验）。本仓库将两条独立的 AI 技术路线放在同一个 monorepo（单一代码仓库）下并行探索：一条是基于进化算法的宏观指挥路线（`evo/`），另一条是端到端模仿学习与强化学习路线（`rl/`）。
+Screeps 游戏 AI 统一实验仓库（单仓多实验）。仓库曾并行探索两条 AI 路线：基于进化算法的宏观指挥路线（`evo/`）与端到端模仿学习/强化学习路线（`rl/`）。**当前 `rl/` 已作为原子级端到端对照基准正式封存归档（盲测集 `1001..1016` 始终 100% 零触碰未拆封），主探索重心转向 `evo/` 的高自由度神经进化。**
 
 ## 目录结构
 
@@ -19,7 +19,7 @@ screeps-lab/
 | 核心路线 | 宏观指挥神经进化：训练低维前馈神经网络输出高层孵化/基建/扩张决策，底层由规则化角色执行器完成微操 | 端到端模仿学习（Behavior Cloning，行为克隆）+ 免 V8 并行在线 PPO（Proximal Policy Optimization，近端策略优化）强化学习：网络直接输出原子操作与目标坐标/建筑选择 |
 | 运行与仿真底座 | Node.js（>= 20，零第三方运行时依赖）+ `krebs` 沙盒 | Rust `zero-sim` 仿真桥（免 V8 `gym-pipe` 直连）+ Python PyTorch（支持 Apple MPS 加速） |
 | 决策频率与抽象 | 每个 `tick`（游戏逻辑帧）输出 15 个宏观动作之一（如孵化特定兵种、`spawn`（母巢）扩展、容器与道路工地等） | 逐 `tick` 输出多动作头策略分布，含 16 种建筑掩码（如 `rampart`（城墙）、`constructedWall`（建筑墙壁）等）与身体部位自回归拼装 |
-| 当前进展 | v2 长局（3x3 世界、15,000 tick、两段式淘汰）冠军在盲测图 Seed 11 达成 RCL 3（RCL 即房间控制等级，Room Control Level） | 已完成 M0 无头桥接底座、逐帧回放等价校验与现役老师 Bot 验证集 8/8 RCL3 基线；M1 行为克隆权重已落地并消除误回收、作为 M2 热启动基线，当前验证集 RCL3 通关为 0/8；M2 免 V8 在线 PPO 底座已落地、R1 试跑后暂缓；盲测集 `1001..1016` 保持 100% 冻结（未参与调参或拆封评估） |
+| 当前进展 | v3-step1 拆除 5 道人工硬编码枷锁，开放 22 维连续身体/落点/基建/物流策略基因，3 张训练图白板进化 + 双盲测图终考（详见 `evo/README.md` 最新战报） | **已封存归档**：M2 免 V8 在线 PPO 在 Apple M4 MPS 向量化提速 `+21.7%`（`N=16, R=128` 达 `108.8 envSteps/s`）；100 轮（20.48 万步）多图长训在 `val (501..508)` 纯贪心 `8/8` 破 RCL 2、最高均能 `3,801.5`，但单机逐 tick 176 万参数全裸原子动作约 99% 算力耗于底层移动/交互，且出现建造探索死锁（`ent_build_type=0`、放工地数 `0`）。封存期间零源码/权重改动，盲测集 `1001..1016` 保持 100% 冻结未拆封 |
 | 许可证 | MIT | MIT |
 
 > 术语约定：本文档对齐 Screeps 官方汉化——`spawn` 译为母巢、`rampart` 译为城墙、`constructedWall` 译为建筑墙壁；creep（游戏单位）、tick、Link、Shard 保留英文。
@@ -52,7 +52,10 @@ npm test
 # 显式指定 krebs 二进制（若未在平级默认路径）
 export KREBS_BIN=/path/to/krebs/target/fast/release/krebs
 
-# 运行 v2 长局进化训练（从归档权重热启动）
+# 运行 v3-step1 白板自由原语进化（3 训练图、10,000 tick、双盲测终考）
+npm run evolve:v3
+
+# 历史 v2 热启动训练命令仍保留
 npm run evolve:v2
 
 # 导出独立单文件 Bot（默认输出 dist/main.js）
@@ -60,6 +63,14 @@ node scripts/export-bot.mjs --input checkpoints/v2-longrun-gen19.json --out dist
 ```
 
 详细说明见 [`evo/README.md`](evo/README.md)。
+
+#### `evo/` v3-step1 实验速览（真实 `krebs` 纯白板）
+
+`v3-step1` 拆除 v2 的 5 道硬编码枷锁，开放 22 个连续策略基因（身体配方/抢孵预算、扩展落点引力、坐矿直充与 0-CARRY 掉地/让位、扩展封顶与按缺口外矿），从纯随机白板在 `Seed 3 / 2 / 7` 三张训练图上进化 16 代（`pop=20, stage1=3,500t → Top 6 × 10,000t`），总耗时 **15 分 34 秒**、**1,251 局 0 报错**。
+
+- 盲测 `Seed 11` 冠军 RCL 2 到达时间 **`497 tick`**（v2 为 `588`，人类异图标尺 `578`），训练图平均 RCL 2 为 `413.7 tick`（`Seed 7` 达 `326 tick`），展现极强开局爆发力。
+- 但冠军 MLP 坍缩到频繁刷 `1W1C1M` 小 upgrader（0 专职 harvester、0 扩展、0 外矿），`Seed 11` 在 `10,000t / 15,000t` 累计进度为 `18,415 / 28,481`（未达 RCL 3），低于 v2 的 `62,249`（RCL 3 @ `10,662 tick`），也远未触及人类 `RCL 5 = 8,918 tick` 标尺。第二盲测 `Seed 19` 为 RCL 2 @ `584 tick`、累计进度 `12,632`。
+- 冠军存档 [`evo/checkpoints/v3-step1-champion.json`](evo/checkpoints/v3-step1-champion.json)，完整解码分析、瓶颈定位与回放说明见 [`evo/README.md`](evo/README.md)，可视化画布见 `evo/report.html`。
 
 ### `rl/`：模仿学习与在线强化学习
 

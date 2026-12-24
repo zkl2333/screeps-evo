@@ -2,7 +2,7 @@ import {spawnSync} from 'node:child_process';
 import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {resolve} from 'node:path';
-import {ALL_SEEDS, BASELINE_BOT, computeScore, KREBS_BIN, MAX_TICKS, PROJECT_ROOT} from '../config.mjs';
+import {ALL_SEEDS, BASELINE_BOT, SEEDS, computeScore, KREBS_BIN, MAX_TICKS, PROJECT_ROOT} from '../config.mjs';
 
 const SCRATCH_ROOT = process.env.SCREEPS_EVO_TMP
   ? resolve(process.env.SCREEPS_EVO_TMP, 'baseline-tmp')
@@ -192,8 +192,8 @@ function main() {
   for (const s of ALL_SEEDS) {
     results.push(runSerialSeed(s, botPath, botLabel, maxTicks));
   }
-  const trainRuns = results.slice(0, 2);
-  const blindRun = results[2];
+  const trainRuns = results.slice(0, SEEDS.train.length);
+  const blindRun = results.find(r => r.seed === SEEDS.blind.seed) || results[trainRuns.length];
   const trainMeanCum = Number((trainRuns.reduce((a, b) => a + b.cumProgress, 0) / trainRuns.length).toFixed(2));
   const trainMeanScore = Number((trainRuns.reduce((a, b) => a + b.score, 0) / trainRuns.length).toFixed(2));
   mkdirSync(resolve(outPath, '..'), {recursive: true});

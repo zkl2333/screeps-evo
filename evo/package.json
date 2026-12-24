@@ -14,7 +14,9 @@
     "replay": "node scripts/record-replays.mjs",
     "report": "node scripts/build-report.mjs",
     "export-bot": "node scripts/export-bot.mjs",
-    "test": "node --test test/evo.test.mjs"
+    "test": "node --test test/evo.test.mjs test/v3-step1.test.mjs",
+    "evolve:v3": "node scripts/evolve.mjs",
+    "benchmarks:v3": "node scripts/run-v3-benchmarks.mjs --v2-ref f14cc42f210412d54486367513b8498b69043f03"
   },
   "keywords": [
     "screeps",

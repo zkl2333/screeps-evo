@@ -1,6 +1,7 @@
 import {existsSync, readFileSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {ACTION_LABELS, ACTION_SHORT, PROJECT_ROOT} from '../config.mjs';
+import {buildBodyFromRecipe, decodeGenome} from '../src/genome.js';
 
 function escapeJsonForScript(obj) {
   return JSON.stringify(obj).replace(/<\//g, '<\\/');
@@ -23,7 +24,7 @@ function buildHtml(data) {
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Screeps 宏观总指挥流（固定 4 兵种）· 第一版进化实验画布</title>
+<title>Screeps 宏观总指挥流 · v3-step1 自由原语进化画布</title>
 <style>
   :root {
     --bg: #070b14;
@@ -177,7 +178,7 @@ function buildHtml(data) {
 <div class="wrap">
   <header class="hero">
     <div>
-      <h1>Screeps 宏观总指挥流 · v2 长局进化实验画布</h1>
+      <h1>Screeps 宏观总指挥流 · v3-step1 自由原语进化画布</h1>
       <p class="hero-sub" id="heroSub">宏观总指挥神经网络（22 → 28 tanh → 15）在真实 <code>krebs</code> Rust 沙盒中自主摸索发育、基建与外矿扩张策略</p>
     </div>
     <div class="badges">
@@ -375,8 +376,8 @@ function buildHtml(data) {
   const {meta, history, gen1Typical, best, baseline, replays, actionLabels, actionShort} = DATA;
   const ROLE_NAMES = ['harvester', 'hauler', 'upgrader', 'builder'];
   const ROLE_CN = ['采矿兵', '搬运兵', '升级兵', '建造兵'];
-  const ROLE_COLORS = ['#f59e0b', '#22d3ee', '#34d399', '#c084fc'];
-  const REPLAY_COLORS = ['#fb7185', '#fbbf24', '#34d399', '#38bdf8'];
+  const ROLE_COLORS = ['#f59e0b', '#22d3ee', '#34d399', '#c084fc', '#fb923c', '#2dd4bf', '#e879f9'];
+  const REPLAY_COLORS = ['#fb7185', '#fbbf24', '#34d399', '#38bdf8', '#c084fc', '#2dd4bf'];
 
   const fmt = (n) => (n === null || n === undefined || Number.isNaN(n)) ? '—' : Math.round(n).toLocaleString('en-US');
   const fmtTick = (t) => (t === null || t === undefined) ? '未达成' : (t.toLocaleString('en-US') + ' tick');
@@ -608,18 +609,26 @@ function buildHtml(data) {
     const g1RoleLabel = gen1Typical?.backfilledToMaxTicks
       ? \`第 1 代典型个体（#\${gen1Typical.rank} 补测满 \${fmt(meta.maxTicks)}t）\`
       : '第 1 代典型个体';
-    const aiRuns = best.trainRuns;
+    const aiRuns = best.trainRuns || [];
     const baseRuns = hasBaseline ? baseline.runs : [];
-    const rows = [
-      {map: tSeeds[0].shortLabel, role: 'AI 最强代 (G' + best.gen + ')', cls: 'ai', r: aiRuns[0], hl: true},
-      ...(hasBaseline ? [{map: tSeeds[0].shortLabel, role: baseLabel, cls: 'base', r: baseRuns[0]}] : []),
-      ...(hasGen1Comparable ? [{map: tSeeds[0].shortLabel, role: g1RoleLabel, cls: 'g1', r: g1Runs[0]}] : []),
-      {map: tSeeds[1].shortLabel, role: 'AI 最强代 (G' + best.gen + ')', cls: 'ai', r: aiRuns[1], hl: true},
-      ...(hasBaseline ? [{map: tSeeds[1].shortLabel, role: baseLabel, cls: 'base', r: baseRuns[1]}] : []),
-      ...(hasGen1Comparable ? [{map: tSeeds[1].shortLabel, role: g1RoleLabel, cls: 'g1', r: g1Runs[1]}] : []),
-      {map: bSeed.shortLabel + '（未训练）', role: 'AI 最强代 (G' + best.gen + ')', cls: 'ai', r: best.blindRun, hl: true},
-      ...(hasBaseline ? [{map: bSeed.shortLabel + '（未训练）', role: baseLabel, cls: 'base', r: baseRuns[2]}] : []),
-    ];
+    const rows = [];
+    tSeeds.forEach((ts, i) => {
+      if (aiRuns[i]) rows.push({map: ts.shortLabel, role: 'AI 最强代 (G' + best.gen + ')', cls: 'ai', r: aiRuns[i], hl: true});
+      if (i < baseRuns.length && hasBaseline && baseRuns[i].seed === ts.seed) rows.push({map: ts.shortLabel, role: baseLabel, cls: 'base', r: baseRuns[i]});
+      if (i < 2 && hasGen1Comparable && g1Runs[i]) rows.push({map: ts.shortLabel, role: g1RoleLabel, cls: 'g1', r: g1Runs[i]});
+    });
+    if (best.blindRun) rows.push({map: bSeed.shortLabel + '（盲测 ' + fmt(best.blindRun.tick || meta.maxTicks) + 't）', role: 'AI 最强代 (G' + best.gen + ')', cls: 'ai', r: best.blindRun, hl: true});
+    if (best.blindRun15k) rows.push({map: bSeed.shortLabel + '（盲测 15,000t）', role: 'AI 最强代 (G' + best.gen + ')', cls: 'ai', r: best.blindRun15k, hl: true});
+    if (best.blindExtraRun && meta.seeds.extraBlind) rows.push({map: meta.seeds.extraBlind.shortLabel + '（新盲测）', role: 'AI 最强代 (G' + best.gen + ')', cls: 'ai', r: best.blindExtraRun, hl: true});
+    if (DATA.benchmarks && DATA.benchmarks.v2Champion) {
+      const v2 = DATA.benchmarks.v2Champion;
+      if (v2.at10000) rows.push({map: bSeed.shortLabel + '（10,000t 对照）', role: 'v2 冠军（历史源码复跑）', cls: 'base', r: v2.at10000});
+      if (v2.at15000) rows.push({map: bSeed.shortLabel + '（15,000t 对照）', role: 'v2 冠军（历史源码复跑）', cls: 'base', r: v2.at15000});
+    }
+    if (DATA.benchmarks && DATA.benchmarks.humanWorldRecord) {
+      const h = DATA.benchmarks.humanWorldRecord;
+      rows.push({map: bSeed.shortLabel + '（人类标尺）', role: '人类世界纪录', cls: 'base', r: {rcl: h.rcl, cumProgress: h.cumProgress, rcl2Tick: h.rcl2Tick, rcl3Tick: h.rcl3Tick, rcl4Tick: h.rcl4Tick, rcl5Tick: h.rcl5Tick, ext: '—', containers: '—', roadsBuilt: '—', hasStorage: 0, remotesActive: '—', creeps: '—', score: null}});
+    }
     const head = \`<thead><tr>
       <th>地图种子</th><th>选手</th><th class="num">终态 RCL</th><th class="num">累计控制器总进度</th>
       <th class="num">R2</th><th class="num">R3</th><th class="num">R4</th><th class="num">R5</th>
@@ -664,6 +673,7 @@ function buildHtml(data) {
     } else if (gen1Typical?.backfilledToMaxTicks) {
       notes.push(\`第 1 代典型个体保留原始淘汰名次 #\${gen1Typical.rank}（stage \${gen1Typical.stage}），已按同一组权重在真实 krebs 沙盒补测满 \${fmt(meta.maxTicks)} tick 以对齐对比口径。\`);
     }
+    notes.push('人类无市场全自动 RCL 5 竞速世界纪录标尺：RCL 2 = 578 tick、RCL 3 = 2,081 tick、RCL 4 = 4,143 tick、RCL 5 = 8,918 tick（累计灌能 585,200）。v2 历史基线在 Seed 11 为 RCL 3 @ 10,662 tick、15,000 tick 累计进度 62,249、外矿运回 0。');
     document.getElementById('baselineNote').innerHTML = '说明：' + notes.join(' ');
   }
   buildCompareTable();
@@ -1125,12 +1135,18 @@ function buildHtml(data) {
   function evoWeightCount(t) { return t.inSize * t.hiddenSize + t.hiddenSize + t.hiddenSize * t.outSize + t.outSize; }
   document.getElementById('notesGrid').innerHTML = \`
     <div class="note-card">
+      <h4>冠军解码策略原语（非人工喂招）</h4>
+      <ul>
+        \${(DATA.policyLines || []).map(s => '<li>' + s + '</li>').join('')}
+      </ul>
+    </div>
+    <div class="note-card">
       <h4>地图种子与验证边界</h4>
       <ul>
         <li>世界规格：<code>\${worldLabel}</code>（自动过滤公路房，避免误开空房）</li>
-        <li>训练图 1：<code>Seed 3</code>（\${meta.seeds.train[0].desc}）</li>
-        <li>训练图 2：<code>Seed 2</code>（\${meta.seeds.train[1].desc}）</li>
-        <li>盲测图：<code>Seed 11</code>（\${meta.seeds.blind.desc}）</li>
+        \${meta.seeds.train.map(s => '<li>训练图：<code>Seed ' + s.seed + '</code>（' + s.desc + '）</li>').join('')}
+        <li>纵向盲测图：<code>Seed \${meta.seeds.blind.seed}</code>（训练零触碰）</li>
+        \${meta.seeds.extraBlind ? '<li>第二盲测图：<code>Seed ' + meta.seeds.extraBlind.seed + '</code>（训练全程零触碰，仅终考一次）</li>' : ''}
       </ul>
     </div>
     <div class="note-card">
@@ -1186,9 +1202,25 @@ function main() {
     meanRcl5Tick: evo.best.meanRcl5Tick ?? null,
     trainRuns: evo.best.trainRuns,
     blindRun: evo.best.blindRun,
+    blindExtraRun: evo.best.blindExtraRun || null,
+    blindRun15k: evo.best.blindRun15k || null,
+    policyInfo: evo.best.policyInfo || (evo.best.blindRun && evo.best.blindRun.policyInfo) || null,
   };
 
+  const decoded = decodeGenome(evo.best.weights, evo.meta.topology || NET);
+  const fmtBody = b => b ? `${b.filter(p => p === 'work').length}W-${b.filter(p => p === 'carry').length}C-${b.filter(p => p === 'move').length}M` : '不孵化';
+  const policyLines = [
+    `harvester @300/550/800/1300/1800：` + [300, 550, 800, 1300, 1800].map(b => fmtBody(buildBodyFromRecipe('harvester', b, decoded.recipes.harvester))).join(' / '),
+    `upgrader @300/550/800/1300/1800：` + [300, 550, 800, 1300, 1800].map(b => fmtBody(buildBodyFromRecipe('upgrader', b, decoded.recipes.upgrader))).join(' / '),
+    `hauler @300/550/800/1300/1800：` + [300, 550, 800, 1300, 1800].map(b => fmtBody(buildBodyFromRecipe('hauler', b, decoded.recipes.hauler))).join(' / '),
+    `预算比例：主房 ${decoded.spawnBudgetRatio.toFixed(3)}、外矿 ${decoded.remoteBudgetRatio.toFixed(3)}；扩展配额封顶比例 maxExtRatio=${decoded.maxExtRatio.toFixed(3)}`,
+    `落点引力：wSpawn=${decoded.placement.wSpawn.toFixed(2)}, wSource=${decoded.placement.wSource.toFixed(2)}, wCtrl=${decoded.placement.wCtrl.toFixed(2)}, wExit=${decoded.placement.wExit.toFixed(2)}, wParity=${decoded.placement.wParity.toFixed(2)}`,
+    `开关：主房矿容器=${decoded.homeContainerEnabled}，外矿容器=${decoded.remoteContainerEnabled}，主干路=${decoded.trunkRoadEnabled}，直投升级偏好=${decoded.upgradeDeliveryBias.toFixed(2)}`,
+  ];
+  const benchmarks = loadOptionalJson('data/v3-step1-benchmarks.json');
   const payload = {
+    benchmarks,
+    policyLines,
     meta: evo.meta,
     history: compactHistory,
     gen1Typical: compactGen1,
