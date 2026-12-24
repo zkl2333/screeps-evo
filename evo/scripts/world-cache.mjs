@@ -128,31 +128,36 @@ export async function prepareWorldCache({seeds, world = '3x3', krebsBin, rootDir
     try { rmSync(dir, {recursive: true, force: true}); } catch (_) { /* best effort */ }
   };
 
-  try {
-    const queue = seeds.slice();
-    async function worker() {
-      while (queue.length) {
-        const seed = queue.shift();
-        const snapDir = resolve(dir, `seed-${seed}`);
-        const tmpDir = resolve(dir, `tmp-${seed}`);
+  const queue = seeds.slice();
+  let stopped = false;
+  let firstError = null;
+  async function worker() {
+    while (!stopped && queue.length) {
+      const seed = queue.shift();
+      const snapDir = resolve(dir, `seed-${seed}`);
+      const tmpDir = resolve(dir, `tmp-${seed}`);
+      try {
         mkdirSync(tmpDir, {recursive: true});
-        try {
-          await runKrebsOnce(krebsBin, [
-            'bench', '--bots', '1', '--world', world, '--seed', String(seed),
-            '--ticks', '0', '--warmup', '0', '--bot', templateBotPath, '--save', snapDir,
-          ], {...env, TMPDIR: tmpDir}, spawnFn);
-          const worldBinPath = resolve(snapDir, 'world.bin');
-          if (!existsSync(worldBinPath)) throw new Error(`Snapshot for seed ${seed} missing world.bin in ${snapDir}`);
-          const buf = readFileSync(worldBinPath);
-          templates.set(seed, {seed, snapDir, worldBinPath, tpl: makeWorldTemplate(buf)});
-        } finally {
-          rmSync(tmpDir, {recursive: true, force: true});
-        }
+        await runKrebsOnce(krebsBin, [
+          'bench', '--bots', '1', '--world', world, '--seed', String(seed),
+          '--ticks', '0', '--warmup', '0', '--bot', templateBotPath, '--save', snapDir,
+        ], {...env, TMPDIR: tmpDir}, spawnFn);
+        const worldBinPath = resolve(snapDir, 'world.bin');
+        if (!existsSync(worldBinPath)) throw new Error(`Snapshot for seed ${seed} missing world.bin in ${snapDir}`);
+        const buf = readFileSync(worldBinPath);
+        templates.set(seed, {seed, snapDir, worldBinPath, tpl: makeWorldTemplate(buf)});
+      } catch (err) {
+        if (!stopped) { stopped = true; firstError = err; }
+      } finally {
+        try { rmSync(tmpDir, {recursive: true, force: true}); } catch (_) { /* best effort */ }
       }
     }
+  }
+  try {
     const workers = [];
     for (let i = 0; i < Math.max(1, Math.min(concurrency, seeds.length)); i++) workers.push(worker());
-    await Promise.all(workers);
+    await Promise.allSettled(workers);
+    if (stopped) throw firstError;
   } catch (err) {
     cleanup();
     throw err;

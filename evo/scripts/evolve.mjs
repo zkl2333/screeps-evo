@@ -83,7 +83,7 @@ function printUsage() {
   --seed <n>              随机数种子（默认 ${EVO_CONFIG.rngSeed}）
   --seeds <s1,s2,...>     训练图种子有序列表（默认 ${SEEDS.train.map(s => s.seed).join(',')}；拒绝空/重复/非正整数与盲测种子）
   --allow-blind-seed      显式放行盲测种子混入 --seeds（仅调试用，日常严禁开启，破坏盲测隔离）
-  --elites <n>            精英直通数量（默认 ${EVO_CONFIG.elites}，按种群规模封顶）
+  --elites <n>            精英直通数量（默认 ${EVO_CONFIG.elites}，支持 0 表示无精英直通，按种群规模封顶）
   --immigrants <n>        每代随机新血数量（默认 ${EVO_CONFIG.immigrants}）
   --no-world-cache        关闭 tick-0 世界快照缓存，回退纯 --world --seed 造图模式（A/B 对照用）
   --out <file>            进化结果输出路径（默认 data/v3-step3-evolution.json）
@@ -191,16 +191,24 @@ export function runOneEval(bundle, seed, maxTicks, world = DEFAULT_WORLD, runOpt
 export async function runPool(tasks, concurrency) {
   const results = new Array(tasks.length);
   let next = 0;
+  let stopped = false;
+  let firstError = null;
   async function worker() {
-    while (true) {
+    while (!stopped) {
       const idx = next++;
       if (idx >= tasks.length) return;
-      results[idx] = await tasks[idx]();
+      try {
+        results[idx] = await tasks[idx]();
+      } catch (err) {
+        if (!stopped) { stopped = true; firstError = err; }
+        return;
+      }
     }
   }
   const pool = [];
   for (let i = 0; i < Math.min(concurrency, tasks.length); i++) pool.push(worker());
-  await Promise.all(pool);
+  await Promise.allSettled(pool);
+  if (stopped) throw firstError;
   return results;
 }
 
@@ -361,15 +369,30 @@ async function main() {
     startGen = (ckpt.generation || 0) + 1;
     history = Array.isArray(ckpt.history) ? ckpt.history : [];
     gen1Typical = ckpt.gen1Typical ?? null;
-    globalBest = ckpt.globalBest ?? null;
-    stagnantGens = ckpt.stagnantGens ?? 0;
-    lastBestScore = ckpt.lastBestScore ?? -Infinity;
+    const ckWorld = ckpt.world ?? ckpt.config?.world ?? DEFAULT_WORLD;
+    const ckMaxTicks = ckpt.maxTicks ?? MAX_TICKS;
+    const ckTrainSeeds = extractTrainSeeds(ckpt, defaultTrainSeeds);
+    const sameRunConfig = ckWorld === world && ckMaxTicks === maxTicks && Array.isArray(ckTrainSeeds)
+      && ckTrainSeeds.length === trainSeeds.length && ckTrainSeeds.every((s, i) => s === trainSeeds[i]);
+    if (sameRunConfig) {
+      globalBest = ckpt.globalBest ?? null;
+      stagnantGens = ckpt.stagnantGens ?? 0;
+      lastBestScore = ckpt.lastBestScore ?? -Infinity;
+    } else {
+      globalBest = null;
+      stagnantGens = 0;
+      lastBestScore = -Infinity;
+      console.log(
+        `[evo] 精英直通缓存失效重评：续训配置不一致或无法确认一致（断点 world/maxTicks/trainSeeds = ${ckWorld}/${ckMaxTicks}/[${(ckTrainSeeds || []).join(',')}] -> ` +
+        `当前 ${world}/${maxTicks}/[${trainSeeds.join(',')}]）：已清空 carriedElites 并清零重置 globalBest/lastBestScore，全局最强在新配置重评产生。`
+      );
+    }
     totalRuns = ckpt.totalRuns ?? 0;
     totalErrors = ckpt.totalErrors ?? 0;
     priorElapsedSec = ckpt.elapsedSec ?? 0;
     warmStartLabel = ckpt.warmStartFrom ?? null;
     resumedFromLabel = basename(resumeFile);
-    if (Array.isArray(ckpt.carriedElites)) {
+    if (sameRunConfig && Array.isArray(ckpt.carriedElites)) {
       carriedState = {elites: ckpt.carriedElites, meta: ckpt.carriedMeta || null};
     }
     console.log(
@@ -533,7 +556,8 @@ async function main() {
       const best = ranked[0];
       const stage2Pool = ranked.filter(x => x.stage === 2);
       const elitePool = ranked.slice(0, elites);
-      const eliteAvg = Math.round((elitePool.reduce((s, x) => s + x.meanScore, 0) / elitePool.length) * 100) / 100;
+      const eliteAvg = elitePool.length ? Math.round((elitePool.reduce((s, x) => s + x.meanScore, 0) / elitePool.length) * 100) / 100 : null;
+      const eliteAvgText = eliteAvg === null ? '-' : eliteAvg.toFixed(0);
       const popAvg = Math.round((stage2Pool.reduce((s, x) => s + x.meanScore, 0) / Math.max(1, stage2Pool.length)) * 100) / 100;
       const popCumAvg = Math.round((stage2Pool.reduce((s, x) => s + x.meanCumProgress, 0) / Math.max(1, stage2Pool.length)) * 100) / 100;
 
@@ -565,7 +589,7 @@ async function main() {
         `直通 ${carried.length}/新人 ${newcomers.length} | ` +
         `最高 ${best.meanScore.toFixed(0).padStart(7)} (进度 ${best.meanCumProgress.toFixed(0)}, RCL${best.maxRcl}, ` +
         `R3=${best.meanRcl3Tick ?? '-'}, R4=${best.meanRcl4Tick ?? '-'}, R5=${best.meanRcl5Tick ?? '-'}) | ` +
-        `Top${elites}=${eliteAvg.toFixed(0).padStart(7)} | 基建(容${maxConts}/路${maxRoads}/外${maxRem}) | ` +
+        `Top${elites}=${eliteAvgText.padStart(7)} | 基建(容${maxConts}/路${maxRoads}/外${maxRem}) | ` +
         `mut=(${mutRate},${mutSigma}) | ${gSec}s`
       );
 

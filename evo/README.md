@@ -94,7 +94,7 @@ npm run report
 - 默认不传 `--seeds` 时，训练集仍严格为 `[3, 2, 7]`（`SEEDS.train` 不变），`elites` / `immigrants` 默认仍为 `EVO_CONFIG.elites` / `EVO_CONFIG.immigrants`。
 - `--seeds <s1,s2,...>` 支持任意有序正整数训练图列表（如 `--seeds 3,2,7,5,10,13`）。明确拒绝：非正整数（`0`、`-1`、小数、`abc`）、空列表、重复种子；**默认拒绝包含盲测种子 `11` 或 `19`**，报错说明盲测隔离，仅显式传 `--allow-blind-seed` 才放行（日常训练禁用）。
 - `checkpoint` 与进化输出 JSON（`meta.trainSeeds`、顶层 `trainSeeds` 及 `config.trainSeeds`）均记录有序 `trainSeeds` 数组。
-- **续训防混分契约**：`--resume` 未显式传 `--seeds` 时沿用断点 `trainSeeds`；若当前 `trainSeeds`（或 `world` / `maxTicks`）与断点 `carriedMeta` 不一致（或缺失 `carriedMeta`），`resolveCarriedElites` 自动拒绝旧直通缓存并打印明确提示，全部个体在新图集重新评测，绝不把旧 3 图均分与新 6 图均分混排。同配置续训仍可正常命中精英直通。
+- **续训防混分契约**：`--resume` 未显式传 `--seeds` 时沿用断点 `trainSeeds`；若当前 `trainSeeds` / `world` / `maxTicks` 与断点配置不一致或无法确认一致（缺 `trainSeeds` 的旧断点按历史默认 `[3,2,7]` 比对），直接清空 `carriedState` 直通缓存，并同步清零重置 `globalBest`、`lastBestScore`、`stagnantGens`，打印明确提示且全部个体在新图集重新评测，绝不把旧 3 图均分与新 6 图均分混比或让旧冠军混入新盲测终考。同配置续训仍可保留 `globalBest` 并正常命中精英直通（若仅 `carriedMeta` 异常也会自动拒绝直通重评）。`--elites 0` 支持关闭精英直通，此时 `eliteAvg` 记为 `null` 且日志显示 `-` 不产生 `NaN`。
 - `--elites <n>`、`--immigrants <n>` 支持 CLI 覆盖（方便 `pop=40~48` 大种群调参）。
 - `EXTENDED_TRAIN_SEEDS`（`config.mjs` 导出）提供 6 图差异化预设 `[3, 2, 7, 5, 10, 13]`，全部特征来自 `krebs` tick-0 快照 + `export` 全量地形/矿点实测（探测全程未触碰 11 / 19）；`--help` 内附 6 图推荐命令与特征说明。
 

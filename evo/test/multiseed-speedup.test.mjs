@@ -10,7 +10,8 @@ import {describeTrainMetaMismatch, extractTrainSeeds} from '../src/checkpoint.js
 import {resolveCarriedElites} from '../src/selection.js';
 import {parseTrainSeeds} from '../scripts/evo-options.mjs';
 import {guardTempDirCleanup, makeWorldTemplate, prepareWorldCache, renderSnapshotWithSource} from '../scripts/world-cache.mjs';
-import {runOneEval} from '../scripts/evolve.mjs';
+import {runOneEval, runPool} from '../scripts/evolve.mjs';
+import {EventEmitter} from 'node:events';
 
 const EVO_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const EVOLVE_SCRIPT = join(EVO_DIR, 'scripts/evolve.mjs');
@@ -339,5 +340,201 @@ describe('关卡 4：世界快照缓存生命周期、目录缺失回退、异�
     assert.deepEqual(jOk.meta.trainSeeds, [3, 2]);
     assert.equal(jOk.meta.worldCacheEnabled, false);
     assert.equal(existsSync(evoTmp) ? readdirSync(evoTmp).length : 0, 0);
+  });
+});
+
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+function makeFakeGlobalBest(markerWeight) {
+  const w = new Array(GENOME_WEIGHT_COUNT).fill(0);
+  w[0] = markerWeight;
+  return {
+    gen: 1, idx: 0, weights: w, stage: 2, ticksEvaluated: 100,
+    runs: [{seed: 3, rcl: 2, progress: 888800, cumProgress: 888888, score: 888888, rcl2Tick: 50, rcl3Tick: null, rcl4Tick: null, rcl5Tick: null}],
+    meanScore: 888888, meanRawScore: 888888, meanCumProgress: 888888, maxRcl: 2,
+    meanRcl2Tick: 50, rcl2Hits: 1, meanRcl3Tick: null, rcl3Hits: 0, meanRcl4Tick: null, rcl4Hits: 0, meanRcl5Tick: null, rcl5Hits: 0,
+  };
+}
+
+describe('复审 P1：跨图/换参续训同步清零 globalBest 与停滞基线（同配置保留）', () => {
+  it('同配置续训保留非空 globalBest；跨 trainSeeds 续训清零 globalBest 并在新 6 图重选', () => {
+    const dir = mkdtempSync(join(TMP_ROOT, 'p1-resume-'));
+    const mock = makeMockKrebs('p1');
+    const ck = makeCheckpointObj({trainSeeds: [3, 2, 7]});
+    ck.globalBest = makeFakeGlobalBest(777);
+    ck.lastBestScore = 888888;
+    ck.stagnantGens = 2;
+    const ckFile = join(dir, 'in.json');
+    writeFileSync(ckFile, JSON.stringify(ck));
+
+    // 1) 同配置：globalBest 保留
+    const sameOut = join(dir, 'same.json');
+    const rSame = runEvolve([
+      '--resume', ckFile, '--gens', '2', '--no-world-cache',
+      '--out', sameOut, '--checkpoint-out', join(dir, 'same-ck.json'),
+    ], {KREBS_BIN: mock});
+    assert.equal(rSame.status, 0, rSame.stderr);
+    assert.equal(rSame.stdout.includes('清零重置 globalBest'), false);
+    const jSame = JSON.parse(readFileSync(sameOut, 'utf8'));
+    assert.equal(jSame.best.meanScore, 888888);
+    assert.equal(jSame.best.weights[0], 777);
+
+    // 2) 跨图集：carried 与 globalBest 均清零，最终冠军来自新 6 图评测
+    const sixOut = join(dir, 'six.json'), sixCkOut = join(dir, 'six-ck.json');
+    const rSix = runEvolve([
+      '--resume', ckFile, '--seeds', '3,2,7,5,10,13', '--gens', '2', '--ticks', '100', '--stage1-ticks', '0',
+      '--no-world-cache', '--out', sixOut, '--checkpoint-out', sixCkOut,
+    ], {KREBS_BIN: mock});
+    assert.equal(rSix.status, 0, rSix.stderr);
+    assert.match(rSix.stdout, /清零重置 globalBest/);
+    assert.match(rSix.stdout, /直通 0\/新人 4/);
+    const jSix = JSON.parse(readFileSync(sixOut, 'utf8'));
+    assert.notEqual(jSix.best.weights[0], 777, '旧图集 globalBest 权重不得进入新配置最终结果');
+    assert.equal(jSix.best.meanScore, 6666.67);
+    assert.equal(jSix.best.trainRuns.length, 6);
+    assert.deepEqual(jSix.best.trainRuns.map(r => r.seed), [3, 2, 7, 5, 10, 13]);
+    const ckSix = JSON.parse(readFileSync(sixCkOut, 'utf8'));
+    assert.ok(Number.isFinite(ckSix.lastBestScore) && ckSix.lastBestScore < 888888);
+  });
+
+  it('换 world 或换 maxTicks 同样清零 globalBest；缺 trainSeeds 的旧断点按默认 [3,2,7] 兼容判定', () => {
+    const dir = mkdtempSync(join(TMP_ROOT, 'p1-misc-'));
+    const mock = makeMockKrebs('p1m');
+    const base = makeCheckpointObj({trainSeeds: [3, 2, 7]});
+    base.globalBest = makeFakeGlobalBest(777);
+    base.lastBestScore = 888888;
+    const baseFile = join(dir, 'base.json');
+    writeFileSync(baseFile, JSON.stringify(base));
+
+    const wOut = join(dir, 'w.json');
+    const rw = runEvolve(['--resume', baseFile, '--world', '2x2', '--gens', '2', '--no-world-cache', '--out', wOut, '--checkpoint-out', join(dir, 'wc.json')], {KREBS_BIN: mock});
+    assert.equal(rw.status, 0, rw.stderr);
+    assert.match(rw.stdout, /清零重置 globalBest/);
+    assert.equal(JSON.parse(readFileSync(wOut, 'utf8')).best.meanScore, 4000);
+    assert.notEqual(JSON.parse(readFileSync(wOut, 'utf8')).best.weights[0], 777);
+
+    const tOut = join(dir, 't.json');
+    const rt = runEvolve(['--resume', baseFile, '--ticks', '200', '--gens', '2', '--no-world-cache', '--out', tOut, '--checkpoint-out', join(dir, 'tc.json')], {KREBS_BIN: mock});
+    assert.equal(rt.status, 0, rt.stderr);
+    assert.match(rt.stdout, /清零重置 globalBest/);
+    const jt = JSON.parse(readFileSync(tOut, 'utf8'));
+    assert.equal(jt.meta.maxTicks, 200);
+    assert.equal(jt.best.meanScore, 4000);
+
+    // 缺字段旧断点：不传 --seeds 时默认 [3,2,7] 与旧默认一致 -> 保留 globalBest
+    const legacy = JSON.parse(JSON.stringify(base));
+    delete legacy.trainSeeds;
+    delete legacy.carriedMeta;
+    const legacyFile = join(dir, 'legacy.json');
+    writeFileSync(legacyFile, JSON.stringify(legacy));
+    const lOut = join(dir, 'l.json');
+    const rl = runEvolve(['--resume', legacyFile, '--gens', '2', '--no-world-cache', '--out', lOut, '--checkpoint-out', join(dir, 'lc.json')], {KREBS_BIN: mock});
+    assert.equal(rl.status, 0, rl.stderr);
+    assert.equal(rl.stdout.includes('清零重置 globalBest'), false);
+    assert.equal(JSON.parse(readFileSync(lOut, 'utf8')).best.weights[0], 777);
+
+    // 缺字段旧断点但显式传新 6 图 -> 清零
+    const l6Out = join(dir, 'l6.json');
+    const rl6 = runEvolve(['--resume', legacyFile, '--seeds', '3,2,7,5,10,13', '--gens', '2', '--no-world-cache', '--out', l6Out, '--checkpoint-out', join(dir, 'l6c.json')], {KREBS_BIN: mock});
+    assert.equal(rl6.status, 0, rl6.stderr);
+    assert.match(rl6.stdout, /清零重置 globalBest/);
+    assert.equal(JSON.parse(readFileSync(l6Out, 'utf8')).best.meanScore, 6666.67);
+  });
+});
+
+describe('复审 P2：runPool 与 prepareWorldCache 失败停派 + 在跑任务收尾屏障', () => {
+  it('runPool：任一任务失败后停止领取新任务、等待在跑 worker 结束再 reject，清理后不被残留任务重建目录', async () => {
+    const parent = mkdtempSync(join(TMP_ROOT, 'pool-gate-'));
+    const sessDir = mkdtempSync(join(parent, 'session-'));
+    const guard = guardTempDirCleanup(sessDir);
+    let slowDone = false;
+    const started = [];
+    const tasks = [
+      async () => { started.push(0); await sleep(120); writeFileSync(join(sessDir, 'slow.txt'), 'done'); slowDone = true; return 'ok'; },
+      async () => { started.push(1); await sleep(20); throw new Error('boom-first'); },
+      async () => { started.push(2); await sleep(5); writeFileSync(join(sessDir, 'late2.txt'), 'late'); },
+      async () => { started.push(3); },
+      async () => { started.push(4); },
+    ];
+    let caught = null;
+    try {
+      await runPool(tasks, 2);
+    } catch (err) {
+      caught = err;
+    } finally {
+      guard.cleanup();
+    }
+    assert.ok(caught && caught.message === 'boom-first', '应抛首个任务错误');
+    assert.equal(slowDone, true, 'reject 调用方前必须等慢任务 worker 完成');
+    assert.deepEqual(started, [0, 1], '失败后不得再派发新任务');
+    assert.equal(existsSync(sessDir), false, 'finally 清理后目录已删除');
+    await sleep(200);
+    assert.equal(existsSync(sessDir), false, '等待后无任何迟到任务重建 session 目录');
+
+    assert.deepEqual(await runPool([async () => 1, async () => 2], 2), [1, 2]);
+  });
+
+  it('prepareWorldCache：部分预生成失败时停派后续种子，等所有在跑 krebs --save 子进程退出后才清理并抛错', async () => {
+    const src = Buffer.from(MOCK_TEMPLATE_SRC, 'utf8');
+    const payload = Buffer.concat([Buffer.from([5, src.length]), src]);
+    const head = Buffer.alloc(9); head[0] = 0x43; head.writeBigUInt64LE(BigInt(payload.length), 1);
+    const tinyWorldBin = Buffer.concat([Buffer.from('CHITINW\x01', 'latin1'), head, payload, Buffer.alloc(4), Buffer.from([0])]);
+
+    const spawned = [];
+    const writeTimes = [];
+    const fakeSpawn = (_bin, args) => {
+      const seed = Number(args[args.indexOf('--seed') + 1]);
+      const saveDir = args[args.indexOf('--save') + 1];
+      spawned.push(seed);
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      if (seed === 3) {
+        setTimeout(() => { child.stderr.emit('data', Buffer.from('forced fail seed 3')); child.emit('close', 1); }, 20);
+      } else {
+        setTimeout(() => {
+          mkdirSync(saveDir, {recursive: true});
+          writeFileSync(join(saveDir, 'world.bin'), tinyWorldBin);
+          writeTimes.push(performance.now());
+          child.emit('close', 0);
+        }, 140);
+      }
+      return child;
+    };
+
+    const rootDir = mkdtempSync(join(TMP_ROOT, 'pwc-root-'));
+    let caught = null, rejectedAt = 0;
+    try {
+      await prepareWorldCache({seeds: [3, 2, 7, 5, 10], krebsBin: '/fake/krebs', rootDir, concurrency: 2, spawnFn: fakeSpawn});
+    } catch (err) {
+      caught = err;
+      rejectedAt = performance.now();
+    }
+    assert.ok(caught && /exited 1/.test(caught.message), '应抛首个失败子进程错误');
+    assert.deepEqual(spawned, [3, 2], '种子 3 失败后不得再派生种子 7/5/10');
+    assert.equal(writeTimes.length, 1, '仅慢子进程（种子 2）完成过一次落盘');
+    assert.ok(writeTimes[0] < rejectedAt, '所有在跑子进程的写盘必须在 reject 给调用方之前完成');
+    const leftover = () => readdirSync(rootDir).filter(n => n.startsWith('evo-world-cache-'));
+    assert.deepEqual(leftover(), [], 'reject 时缓存目录必须已彻底清理');
+    await sleep(250);
+    assert.deepEqual(leftover(), [], 'reject 之后不得有晚退出的 krebs 重建残留目录');
+  });
+});
+
+describe('复审 P3：--elites 0 边界不产生 NaN', () => {
+  it('--elites 0 正常跑通、eliteAvg 记录 null 且日志无 NaN；帮助文案注明支持 0', () => {
+    const dir = mkdtempSync(join(TMP_ROOT, 'elite0-'));
+    const mock = makeMockKrebs('elite0');
+    const outJson = join(dir, 'out.json'), ckJson = join(dir, 'ck.json');
+    const r = runEvolve([
+      '--seeds', '3,2', '--pop', '4', '--elites', '0', '--immigrants', '1', '--gens', '1',
+      '--ticks', '100', '--stage1-ticks', '0', '--no-world-cache', '--out', outJson, '--checkpoint-out', ckJson,
+    ], {KREBS_BIN: mock});
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.includes('NaN'), false, 'stdout 不应出现 NaN');
+    const j = JSON.parse(readFileSync(outJson, 'utf8'));
+    assert.equal(j.history[0].eliteAvg, null);
+    assert.equal(j.meta.config.elites, 0);
+    assert.ok(runEvolve(['--help']).stdout.includes('支持 0'));
   });
 });
