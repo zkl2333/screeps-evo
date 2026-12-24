@@ -1,0 +1,1646 @@
+{
+  "createdAt": "2026-12-24T05:37:28.405Z",
+  "seed": 11,
+  "v2GitRef": "f14cc42f210412d54486367513b8498b69043f03",
+  "scoringFormula": "cumProgress + R2*0.05 + R3*12 + R4*35 + R5*100（maxTicks 按各场时长）",
+  "deterministicMatchAfterEvolution": true,
+  "freshErrors": 0,
+  "humanWorldRecord": {
+    "label": "人类 RCL 5 无市场全自动竞速世界纪录（异图参考标尺）",
+    "rcl": 5,
+    "rcl2Tick": 578,
+    "rcl3Tick": 2081,
+    "rcl4Tick": 4143,
+    "rcl5Tick": 8918,
+    "cumProgress": 585200,
+    "scoreAt15000": 1729144.1
+  },
+  "v2Champion": {
+    "at10000": {
+      "seed": 11,
+      "tick": 10000,
+      "rcl": 2,
+      "progress": 43257,
+      "cumProgress": 43457,
+      "rcl2Tick": 588,
+      "rcl3Tick": null,
+      "rcl4Tick": null,
+      "rcl5Tick": null,
+      "score": 62281,
+      "scoreCurrentFormula": 43927.6,
+      "ext": 0,
+      "extPlaced": 0,
+      "containers": 0,
+      "sourceContainers": 0,
+      "upgradeContainer": 0,
+      "hasStorage": 0,
+      "roadsBuilt": 0,
+      "roadPlanLen": 0,
+      "remotesActive": 0,
+      "remoteEnergyDelivered": 0,
+      "creeps": 31,
+      "totalSpawned": 141,
+      "roleCounts": {
+        "harvester": 13,
+        "hauler": 0,
+        "upgrader": 18,
+        "builder": 0,
+        "remoteHarvester": 0,
+        "remoteHauler": 0,
+        "reserver": 0
+      },
+      "spawnsByAction": [
+        0,
+        36,
+        0,
+        103,
+        0,
+        0,
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "actionTicks": [
+        0,
+        1627,
+        0,
+        8335,
+        0,
+        0,
+        38,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "errors": 0,
+      "policyInfo": null
+    },
+    "at15000": {
+      "seed": 11,
+      "tick": 15000,
+      "rcl": 3,
+      "progress": 17049,
+      "cumProgress": 62249,
+      "rcl2Tick": 588,
+      "rcl3Tick": 10662,
+      "rcl4Tick": null,
+      "rcl5Tick": null,
+      "score": 134453,
+      "scoreCurrentFormula": 115025.6,
+      "ext": 0,
+      "extPlaced": 0,
+      "containers": 0,
+      "sourceContainers": 0,
+      "upgradeContainer": 0,
+      "hasStorage": 0,
+      "roadsBuilt": 0,
+      "roadPlanLen": 0,
+      "remotesActive": 0,
+      "remoteEnergyDelivered": 0,
+      "creeps": 8,
+      "totalSpawned": 207,
+      "roleCounts": {
+        "harvester": 0,
+        "hauler": 0,
+        "upgrader": 8,
+        "builder": 0,
+        "remoteHarvester": 0,
+        "remoteHauler": 0,
+        "reserver": 0
+      },
+      "spawnsByAction": [
+        0,
+        53,
+        0,
+        152,
+        0,
+        0,
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "actionTicks": [
+        0,
+        2285,
+        0,
+        12677,
+        0,
+        0,
+        38,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "errors": 0,
+      "policyInfo": null
+    }
+  },
+  "v3Step1Champion": {
+    "source": "v3-step1-champion.json 原运行时归档（R1 复审后同权重重评），scoreCurrentFormula 为按 step2 新公式事后统一折算",
+    "trainRuns": [
+      {
+        "rcl": 2,
+        "progress": 18867,
+        "cumProgress": 19067,
+        "rcl2Tick": 519,
+        "rcl3Tick": null,
+        "rcl4Tick": null,
+        "rcl5Tick": null,
+        "score": 38029,
+        "ext": 0,
+        "extPlaced": 0,
+        "containers": 0,
+        "sourceContainers": 0,
+        "upgradeContainer": 0,
+        "hasStorage": 0,
+        "roadsBuilt": 0,
+        "roadPlanLen": 0,
+        "swampRatio": 0.0704,
+        "remotesActive": 0,
+        "remoteEnergyDelivered": 0,
+        "damagedRatio": 0,
+        "creeps": 8,
+        "totalSpawned": 58,
+        "spawnsByAction": [
+          0,
+          0,
+          12,
+          46,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionTicks": [
+          128,
+          15,
+          871,
+          8778,
+          0,
+          0,
+          208,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "roleCounts": {
+          "harvester": 0,
+          "hauler": 1,
+          "upgrader": 7,
+          "builder": 0,
+          "remoteHarvester": 0,
+          "remoteHauler": 0,
+          "reserver": 0
+        },
+        "errors": 0,
+        "policyInfo": {
+          "recipes": {
+            "harvester": {
+              "workBias": 0.8504287804378171,
+              "carryBias": -0.6971839163145246,
+              "moveBias": -0.22107874109405393,
+              "spawnBudgetRatio": 0.5790579718714325
+            },
+            "upgrader": {
+              "workBias": -0.5828379730119017,
+              "carryBias": 0.5258705525499409,
+              "moveBias": 0.6878428959482609,
+              "spawnBudgetRatio": 0.5790579718714325
+            },
+            "builder": {
+              "workBias": 0.6110341404737687,
+              "carryBias": 0.7178960562337363,
+              "moveBias": -0.514094982278672,
+              "spawnBudgetRatio": 0.5790579718714325
+            },
+            "hauler": {
+              "workBias": 0,
+              "carryBias": 0.9061855021968394,
+              "moveBias": 0.40739179549695426,
+              "spawnBudgetRatio": 0.5790579718714325
+            },
+            "remoteHarvester": {
+              "workBias": 0.8504287804378171,
+              "carryBias": -0.6971839163145246,
+              "moveBias": -0.22107874109405393,
+              "spawnBudgetRatio": 0.7270422137684571
+            },
+            "remoteHauler": {
+              "workBias": 0,
+              "carryBias": 0.9061855021968394,
+              "moveBias": 0.40739179549695426,
+              "spawnBudgetRatio": 0.7270422137684571
+            }
+          },
+          "placement": {
+            "wSpawn": 0.9626559384027231,
+            "wSource": -0.3136963879638271,
+            "wCtrl": 0.19716388159085368,
+            "wExit": -0.0026899935116491136,
+            "wParity": 0.24025997900924964
+          },
+          "maxExtRatio": 0.457,
+          "remoteContainerEnabled": true,
+          "homeContainerEnabled": true,
+          "trunkRoadEnabled": true,
+          "upgradeDeliveryBias": 0.1972
+        },
+        "scoreCurrentFormula": 19541.05
+      },
+      {
+        "rcl": 2,
+        "progress": 22835,
+        "cumProgress": 23035,
+        "rcl2Tick": 396,
+        "rcl3Tick": null,
+        "rcl4Tick": null,
+        "rcl5Tick": null,
+        "score": 42243,
+        "ext": 0,
+        "extPlaced": 0,
+        "containers": 0,
+        "sourceContainers": 0,
+        "upgradeContainer": 0,
+        "hasStorage": 0,
+        "roadsBuilt": 0,
+        "roadPlanLen": 0,
+        "swampRatio": 0.016,
+        "remotesActive": 0,
+        "remoteEnergyDelivered": 0,
+        "damagedRatio": 0,
+        "creeps": 9,
+        "totalSpawned": 58,
+        "spawnsByAction": [
+          0,
+          0,
+          9,
+          49,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionTicks": [
+          69,
+          32,
+          588,
+          9117,
+          0,
+          0,
+          194,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "roleCounts": {
+          "harvester": 0,
+          "hauler": 1,
+          "upgrader": 8,
+          "builder": 0,
+          "remoteHarvester": 0,
+          "remoteHauler": 0,
+          "reserver": 0
+        },
+        "errors": 0,
+        "policyInfo": {
+          "recipes": {
+            "harvester": {
+              "workBias": 0.8504287804378171,
+              "carryBias": -0.6971839163145246,
+              "moveBias": -0.22107874109405393,
+              "spawnBudgetRatio": 0.5790579718714325
+            },
+            "upgrader": {
+              "workBias": -0.5828379730119017,
+              "carryBias": 0.5258705525499409,
+              "moveBias": 0.6878428959482609,
+              "spawnBudgetRatio": 0.5790579718714325
+            },
+            "builder": {
+              "workBias": 0.6110341404737687,
+              "carryBias": 0.7178960562337363,
+              "moveBias": -0.514094982278672,
+              "spawnBudgetRatio": 0.5790579718714325
+            },
+            "hauler": {
+              "workBias": 0,
+              "carryBias": 0.9061855021968394,
+              "moveBias": 0.40739179549695426,
+              "spawnBudgetRatio": 0.5790579718714325
+            },
+            "remoteHarvester": {
+              "workBias": 0.8504287804378171,
+              "carryBias": -0.6971839163145246,
+              "moveBias": -0.22107874109405393,
+              "spawnBudgetRatio": 0.7270422137684571
+            },
+            "remoteHauler": {
+              "workBias": 0,
+              "carryBias": 0.9061855021968394,
+              "moveBias": 0.40739179549695426,
+              "spawnBudgetRatio": 0.7270422137684571
+            }
+          },
+          "placement": {
+            "wSpawn": 0.9626559384027231,
+            "wSource": -0.3136963879638271,
+            "wCtrl": 0.19716388159085368,
+            "wExit": -0.0026899935116491136,
+            "wParity": 0.24025997900924964
+          },
+          "maxExtRatio": 0.457,
+          "remoteContainerEnabled": true,
+          "homeContainerEnabled": true,
+          "trunkRoadEnabled": true,
+          "upgradeDeliveryBias": 0.1972
+        },
+        "scoreCurrentFormula": 23515.2
+      },
+      {
+        "rcl": 2,
+        "progress": 28387,
+        "cumProgress": 28587,
+        "rcl2Tick": 326,
+        "rcl3Tick": null,
+        "rcl4Tick": null,
+        "rcl5Tick": null,
+        "score": 47935,
+        "ext": 0,
+        "extPlaced": 0,
+        "containers": 0,
+        "sourceContainers": 0,
+        "upgradeContainer": 0,
+        "hasStorage": 0,
+        "roadsBuilt": 0,
+        "roadPlanLen": 0,
+        "swampRatio": 0.0412,
+        "remotesActive": 0,
+        "remoteEnergyDelivered": 0,
+        "damagedRatio": 0,
+        "creeps": 9,
+        "totalSpawned": 60,
+        "spawnsByAction": [
+          0,
+          0,
+          10,
+          50,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "actionTicks": [
+          106,
+          22,
+          1615,
+          8093,
+          0,
+          0,
+          164,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "roleCounts": {
+          "harvester": 0,
+          "hauler": 1,
+          "upgrader": 8,
+          "builder": 0,
+          "remoteHarvester": 0,
+          "remoteHauler": 0,
+          "reserver": 0
+        },
+        "errors": 0,
+        "policyInfo": {
+          "recipes": {
+            "harvester": {
+              "workBias": 0.8504287804378171,
+              "carryBias": -0.6971839163145246,
+              "moveBias": -0.22107874109405393,
+              "spawnBudgetRatio": 0.5790579718714325
+            },
+            "upgrader": {
+              "workBias": -0.5828379730119017,
+              "carryBias": 0.5258705525499409,
+              "moveBias": 0.6878428959482609,
+              "spawnBudgetRatio": 0.5790579718714325
+            },
+            "builder": {
+              "workBias": 0.6110341404737687,
+              "carryBias": 0.7178960562337363,
+              "moveBias": -0.514094982278672,
+              "spawnBudgetRatio": 0.5790579718714325
+            },
+            "hauler": {
+              "workBias": 0,
+              "carryBias": 0.9061855021968394,
+              "moveBias": 0.40739179549695426,
+              "spawnBudgetRatio": 0.5790579718714325
+            },
+            "remoteHarvester": {
+              "workBias": 0.8504287804378171,
+              "carryBias": -0.6971839163145246,
+              "moveBias": -0.22107874109405393,
+              "spawnBudgetRatio": 0.7270422137684571
+            },
+            "remoteHauler": {
+              "workBias": 0,
+              "carryBias": 0.9061855021968394,
+              "moveBias": 0.40739179549695426,
+              "spawnBudgetRatio": 0.7270422137684571
+            }
+          },
+          "placement": {
+            "wSpawn": 0.9626559384027231,
+            "wSource": -0.3136963879638271,
+            "wCtrl": 0.19716388159085368,
+            "wExit": -0.0026899935116491136,
+            "wParity": 0.24025997900924964
+          },
+          "maxExtRatio": 0.457,
+          "remoteContainerEnabled": true,
+          "homeContainerEnabled": true,
+          "trunkRoadEnabled": true,
+          "upgradeDeliveryBias": 0.1972
+        },
+        "scoreCurrentFormula": 29070.7
+      }
+    ],
+    "blind10k": {
+      "rcl": 2,
+      "progress": 18028,
+      "cumProgress": 18228,
+      "rcl2Tick": 497,
+      "rcl3Tick": null,
+      "rcl4Tick": null,
+      "rcl5Tick": null,
+      "score": 37234,
+      "ext": 0,
+      "extPlaced": 0,
+      "containers": 0,
+      "sourceContainers": 0,
+      "upgradeContainer": 0,
+      "hasStorage": 0,
+      "roadsBuilt": 0,
+      "roadPlanLen": 0,
+      "swampRatio": 0.0144,
+      "remotesActive": 0,
+      "remoteEnergyDelivered": 0,
+      "damagedRatio": 0,
+      "creeps": 9,
+      "totalSpawned": 60,
+      "spawnsByAction": [
+        0,
+        0,
+        10,
+        49,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "actionTicks": [
+        68,
+        33,
+        374,
+        9230,
+        0,
+        0,
+        295,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "roleCounts": {
+        "harvester": 0,
+        "hauler": 1,
+        "upgrader": 8,
+        "builder": 0,
+        "remoteHarvester": 0,
+        "remoteHauler": 0,
+        "reserver": 0
+      },
+      "errors": 0,
+      "policyInfo": {
+        "recipes": {
+          "harvester": {
+            "workBias": 0.8504287804378171,
+            "carryBias": -0.6971839163145246,
+            "moveBias": -0.22107874109405393,
+            "spawnBudgetRatio": 0.5790579718714325
+          },
+          "upgrader": {
+            "workBias": -0.5828379730119017,
+            "carryBias": 0.5258705525499409,
+            "moveBias": 0.6878428959482609,
+            "spawnBudgetRatio": 0.5790579718714325
+          },
+          "builder": {
+            "workBias": 0.6110341404737687,
+            "carryBias": 0.7178960562337363,
+            "moveBias": -0.514094982278672,
+            "spawnBudgetRatio": 0.5790579718714325
+          },
+          "hauler": {
+            "workBias": 0,
+            "carryBias": 0.9061855021968394,
+            "moveBias": 0.40739179549695426,
+            "spawnBudgetRatio": 0.5790579718714325
+          },
+          "remoteHarvester": {
+            "workBias": 0.8504287804378171,
+            "carryBias": -0.6971839163145246,
+            "moveBias": -0.22107874109405393,
+            "spawnBudgetRatio": 0.7270422137684571
+          },
+          "remoteHauler": {
+            "workBias": 0,
+            "carryBias": 0.9061855021968394,
+            "moveBias": 0.40739179549695426,
+            "spawnBudgetRatio": 0.7270422137684571
+          }
+        },
+        "placement": {
+          "wSpawn": 0.9626559384027231,
+          "wSource": -0.3136963879638271,
+          "wCtrl": 0.19716388159085368,
+          "wExit": -0.0026899935116491136,
+          "wParity": 0.24025997900924964
+        },
+        "maxExtRatio": 0.457,
+        "remoteContainerEnabled": true,
+        "homeContainerEnabled": true,
+        "trunkRoadEnabled": true,
+        "upgradeDeliveryBias": 0.1972
+      },
+      "scoreCurrentFormula": 18703.15
+    },
+    "blindExtra10k": {
+      "rcl": 2,
+      "progress": 12432,
+      "cumProgress": 12632,
+      "rcl2Tick": 584,
+      "rcl3Tick": null,
+      "rcl4Tick": null,
+      "rcl5Tick": null,
+      "score": 31464,
+      "ext": 0,
+      "extPlaced": 0,
+      "containers": 0,
+      "sourceContainers": 0,
+      "upgradeContainer": 0,
+      "hasStorage": 0,
+      "roadsBuilt": 0,
+      "roadPlanLen": 0,
+      "swampRatio": 0.0448,
+      "remotesActive": 0,
+      "remoteEnergyDelivered": 0,
+      "damagedRatio": 0,
+      "creeps": 8,
+      "totalSpawned": 59,
+      "spawnsByAction": [
+        0,
+        0,
+        10,
+        48,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "actionTicks": [
+        71,
+        20,
+        1185,
+        8366,
+        0,
+        0,
+        358,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "roleCounts": {
+        "harvester": 0,
+        "hauler": 1,
+        "upgrader": 7,
+        "builder": 0,
+        "remoteHarvester": 0,
+        "remoteHauler": 0,
+        "reserver": 0
+      },
+      "errors": 0,
+      "policyInfo": {
+        "recipes": {
+          "harvester": {
+            "workBias": 0.8504287804378171,
+            "carryBias": -0.6971839163145246,
+            "moveBias": -0.22107874109405393,
+            "spawnBudgetRatio": 0.5790579718714325
+          },
+          "upgrader": {
+            "workBias": -0.5828379730119017,
+            "carryBias": 0.5258705525499409,
+            "moveBias": 0.6878428959482609,
+            "spawnBudgetRatio": 0.5790579718714325
+          },
+          "builder": {
+            "workBias": 0.6110341404737687,
+            "carryBias": 0.7178960562337363,
+            "moveBias": -0.514094982278672,
+            "spawnBudgetRatio": 0.5790579718714325
+          },
+          "hauler": {
+            "workBias": 0,
+            "carryBias": 0.9061855021968394,
+            "moveBias": 0.40739179549695426,
+            "spawnBudgetRatio": 0.5790579718714325
+          },
+          "remoteHarvester": {
+            "workBias": 0.8504287804378171,
+            "carryBias": -0.6971839163145246,
+            "moveBias": -0.22107874109405393,
+            "spawnBudgetRatio": 0.7270422137684571
+          },
+          "remoteHauler": {
+            "workBias": 0,
+            "carryBias": 0.9061855021968394,
+            "moveBias": 0.40739179549695426,
+            "spawnBudgetRatio": 0.7270422137684571
+          }
+        },
+        "placement": {
+          "wSpawn": 0.9626559384027231,
+          "wSource": -0.3136963879638271,
+          "wCtrl": 0.19716388159085368,
+          "wExit": -0.0026899935116491136,
+          "wParity": 0.24025997900924964
+        },
+        "maxExtRatio": 0.457,
+        "remoteContainerEnabled": true,
+        "homeContainerEnabled": true,
+        "trunkRoadEnabled": true,
+        "upgradeDeliveryBias": 0.1972
+      },
+      "scoreCurrentFormula": 13102.8
+    },
+    "blind15k": {
+      "rcl": 2,
+      "progress": 28066,
+      "cumProgress": 28266,
+      "rcl2Tick": 497,
+      "rcl3Tick": null,
+      "rcl4Tick": null,
+      "rcl5Tick": null,
+      "score": 57272,
+      "ext": 0,
+      "extPlaced": 0,
+      "containers": 0,
+      "sourceContainers": 0,
+      "upgradeContainer": 0,
+      "hasStorage": 0,
+      "roadsBuilt": 0,
+      "roadPlanLen": 0,
+      "swampRatio": 0.0144,
+      "remotesActive": 0,
+      "remoteEnergyDelivered": 0,
+      "damagedRatio": 0,
+      "creeps": 10,
+      "totalSpawned": 89,
+      "spawnsByAction": [
+        0,
+        0,
+        13,
+        75,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "actionTicks": [
+        68,
+        33,
+        976,
+        13628,
+        0,
+        0,
+        295,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "roleCounts": {
+        "harvester": 0,
+        "hauler": 1,
+        "upgrader": 9,
+        "builder": 0,
+        "remoteHarvester": 0,
+        "remoteHauler": 0,
+        "reserver": 0
+      },
+      "errors": 0,
+      "policyInfo": {
+        "recipes": {
+          "harvester": {
+            "workBias": 0.8504287804378171,
+            "carryBias": -0.6971839163145246,
+            "moveBias": -0.22107874109405393,
+            "spawnBudgetRatio": 0.5790579718714325
+          },
+          "upgrader": {
+            "workBias": -0.5828379730119017,
+            "carryBias": 0.5258705525499409,
+            "moveBias": 0.6878428959482609,
+            "spawnBudgetRatio": 0.5790579718714325
+          },
+          "builder": {
+            "workBias": 0.6110341404737687,
+            "carryBias": 0.7178960562337363,
+            "moveBias": -0.514094982278672,
+            "spawnBudgetRatio": 0.5790579718714325
+          },
+          "hauler": {
+            "workBias": 0,
+            "carryBias": 0.9061855021968394,
+            "moveBias": 0.40739179549695426,
+            "spawnBudgetRatio": 0.5790579718714325
+          },
+          "remoteHarvester": {
+            "workBias": 0.8504287804378171,
+            "carryBias": -0.6971839163145246,
+            "moveBias": -0.22107874109405393,
+            "spawnBudgetRatio": 0.7270422137684571
+          },
+          "remoteHauler": {
+            "workBias": 0,
+            "carryBias": 0.9061855021968394,
+            "moveBias": 0.40739179549695426,
+            "spawnBudgetRatio": 0.7270422137684571
+          }
+        },
+        "placement": {
+          "wSpawn": 0.9626559384027231,
+          "wSource": -0.3136963879638271,
+          "wCtrl": 0.19716388159085368,
+          "wExit": -0.0026899935116491136,
+          "wParity": 0.24025997900924964
+        },
+        "maxExtRatio": 0.457,
+        "remoteContainerEnabled": true,
+        "homeContainerEnabled": true,
+        "trunkRoadEnabled": true,
+        "upgradeDeliveryBias": 0.1972
+      },
+      "scoreCurrentFormula": 28991.15
+    }
+  },
+  "v3Step2Champion": {
+    "gen": 16,
+    "trainRuns": [
+      {
+        "seed": 3,
+        "tick": 10000,
+        "rcl": 2,
+        "progress": 26587,
+        "cumProgress": 26787,
+        "rcl2Tick": 934,
+        "rcl3Tick": null,
+        "rcl4Tick": null,
+        "rcl5Tick": null,
+        "score": 27240.3,
+        "scoreCurrentFormula": 27240.3,
+        "ext": 0,
+        "extPlaced": 0,
+        "containers": 0,
+        "sourceContainers": 0,
+        "upgradeContainer": 0,
+        "hasStorage": 0,
+        "roadsBuilt": 0,
+        "roadPlanLen": 72,
+        "remotesActive": 2,
+        "remoteEnergyDelivered": 24098,
+        "creeps": 35,
+        "totalSpawned": 208,
+        "roleCounts": {
+          "harvester": 0,
+          "hauler": 7,
+          "upgrader": 10,
+          "builder": 0,
+          "remoteHarvester": 10,
+          "remoteHauler": 8,
+          "reserver": 0
+        },
+        "spawnsByAction": [
+          0,
+          3,
+          20,
+          1,
+          3,
+          0,
+          96,
+          0,
+          0,
+          5,
+          1,
+          2,
+          39,
+          46,
+          0
+        ],
+        "actionTicks": [
+          0,
+          123,
+          1594,
+          16,
+          153,
+          0,
+          3901,
+          0,
+          0,
+          5,
+          1,
+          2,
+          654,
+          1961,
+          0
+        ],
+        "errors": 0,
+        "policyInfo": {
+          "recipes": {
+            "harvester": {
+              "workBias": -0.8551524036562126,
+              "carryBias": -0.5494129122616409,
+              "moveBias": 0.5839923192591866,
+              "spawnBudgetRatio": 0.6984631088095139
+            },
+            "upgrader": {
+              "workBias": 0.9327992362632219,
+              "carryBias": 0.8950960865156329,
+              "moveBias": 0.04608732788155845,
+              "spawnBudgetRatio": 0.6984631088095139
+            },
+            "builder": {
+              "workBias": -0.1309044909865832,
+              "carryBias": -0.017688154951082957,
+              "moveBias": -0.33975010738779526,
+              "spawnBudgetRatio": 0.6984631088095139
+            },
+            "hauler": {
+              "workBias": 0,
+              "carryBias": 0.1910146202519421,
+              "moveBias": -0.46971921420334556,
+              "spawnBudgetRatio": 0.6984631088095139
+            },
+            "remoteHarvester": {
+              "workBias": -0.8551524036562126,
+              "carryBias": -0.5494129122616409,
+              "moveBias": 0.5839923192591866,
+              "spawnBudgetRatio": 0.6091931362087797
+            },
+            "remoteHauler": {
+              "workBias": 0,
+              "carryBias": 0.1910146202519421,
+              "moveBias": -0.46971921420334556,
+              "spawnBudgetRatio": 0.6091931362087797
+            }
+          },
+          "placement": {
+            "wSpawn": -0.20275116280571245,
+            "wSource": 0.8711910339238134,
+            "wCtrl": -0.7698706089327123,
+            "wExit": 0.017558195326185407,
+            "wParity": -0.9826768603414444
+          },
+          "maxExtCap": 10,
+          "maxExtRatio": 0.3333,
+          "remoteContainerEnabled": false,
+          "homeContainerEnabled": false,
+          "trunkRoadEnabled": true,
+          "upgradeDeliveryBias": -0.7699,
+          "actionTemp": 1.1292,
+          "spawnPatience": 62,
+          "spawnReserveRatio": 0.5544
+        }
+      },
+      {
+        "seed": 2,
+        "tick": 10000,
+        "rcl": 2,
+        "progress": 31717,
+        "cumProgress": 31917,
+        "rcl2Tick": 788,
+        "rcl3Tick": null,
+        "rcl4Tick": null,
+        "rcl5Tick": null,
+        "score": 32377.6,
+        "scoreCurrentFormula": 32377.6,
+        "ext": 0,
+        "extPlaced": 0,
+        "containers": 0,
+        "sourceContainers": 0,
+        "upgradeContainer": 0,
+        "hasStorage": 0,
+        "roadsBuilt": 0,
+        "roadPlanLen": 81,
+        "remotesActive": 2,
+        "remoteEnergyDelivered": 40363,
+        "creeps": 56,
+        "totalSpawned": 307,
+        "roleCounts": {
+          "harvester": 0,
+          "hauler": 10,
+          "upgrader": 18,
+          "builder": 0,
+          "remoteHarvester": 15,
+          "remoteHauler": 13,
+          "reserver": 0
+        },
+        "spawnsByAction": [
+          0,
+          3,
+          45,
+          1,
+          1,
+          0,
+          116,
+          0,
+          0,
+          5,
+          1,
+          2,
+          59,
+          82,
+          0
+        ],
+        "actionTicks": [
+          0,
+          78,
+          1595,
+          46,
+          61,
+          0,
+          3434,
+          0,
+          0,
+          5,
+          1,
+          2,
+          838,
+          1543,
+          0
+        ],
+        "errors": 0,
+        "policyInfo": {
+          "recipes": {
+            "harvester": {
+              "workBias": -0.8551524036562126,
+              "carryBias": -0.5494129122616409,
+              "moveBias": 0.5839923192591866,
+              "spawnBudgetRatio": 0.6984631088095139
+            },
+            "upgrader": {
+              "workBias": 0.9327992362632219,
+              "carryBias": 0.8950960865156329,
+              "moveBias": 0.04608732788155845,
+              "spawnBudgetRatio": 0.6984631088095139
+            },
+            "builder": {
+              "workBias": -0.1309044909865832,
+              "carryBias": -0.017688154951082957,
+              "moveBias": -0.33975010738779526,
+              "spawnBudgetRatio": 0.6984631088095139
+            },
+            "hauler": {
+              "workBias": 0,
+              "carryBias": 0.1910146202519421,
+              "moveBias": -0.46971921420334556,
+              "spawnBudgetRatio": 0.6984631088095139
+            },
+            "remoteHarvester": {
+              "workBias": -0.8551524036562126,
+              "carryBias": -0.5494129122616409,
+              "moveBias": 0.5839923192591866,
+              "spawnBudgetRatio": 0.6091931362087797
+            },
+            "remoteHauler": {
+              "workBias": 0,
+              "carryBias": 0.1910146202519421,
+              "moveBias": -0.46971921420334556,
+              "spawnBudgetRatio": 0.6091931362087797
+            }
+          },
+          "placement": {
+            "wSpawn": -0.20275116280571245,
+            "wSource": 0.8711910339238134,
+            "wCtrl": -0.7698706089327123,
+            "wExit": 0.017558195326185407,
+            "wParity": -0.9826768603414444
+          },
+          "maxExtCap": 10,
+          "maxExtRatio": 0.3333,
+          "remoteContainerEnabled": false,
+          "homeContainerEnabled": false,
+          "trunkRoadEnabled": true,
+          "upgradeDeliveryBias": -0.7699,
+          "actionTemp": 1.1292,
+          "spawnPatience": 62,
+          "spawnReserveRatio": 0.5544
+        }
+      },
+      {
+        "seed": 7,
+        "tick": 10000,
+        "rcl": 2,
+        "progress": 32221,
+        "cumProgress": 32421,
+        "rcl2Tick": 1422,
+        "rcl3Tick": null,
+        "rcl4Tick": null,
+        "rcl5Tick": null,
+        "score": 32849.9,
+        "scoreCurrentFormula": 32849.9,
+        "ext": 0,
+        "extPlaced": 0,
+        "containers": 0,
+        "sourceContainers": 0,
+        "upgradeContainer": 0,
+        "hasStorage": 0,
+        "roadsBuilt": 0,
+        "roadPlanLen": 65,
+        "remotesActive": 2,
+        "remoteEnergyDelivered": 21867,
+        "creeps": 36,
+        "totalSpawned": 208,
+        "roleCounts": {
+          "harvester": 0,
+          "hauler": 5,
+          "upgrader": 6,
+          "builder": 0,
+          "remoteHarvester": 9,
+          "remoteHauler": 16,
+          "reserver": 0
+        },
+        "spawnsByAction": [
+          0,
+          2,
+          17,
+          3,
+          0,
+          0,
+          66,
+          0,
+          0,
+          5,
+          1,
+          2,
+          45,
+          75,
+          0
+        ],
+        "actionTicks": [
+          0,
+          2,
+          893,
+          118,
+          124,
+          0,
+          2683,
+          0,
+          0,
+          5,
+          1,
+          2,
+          1576,
+          2953,
+          0
+        ],
+        "errors": 0,
+        "policyInfo": {
+          "recipes": {
+            "harvester": {
+              "workBias": -0.8551524036562126,
+              "carryBias": -0.5494129122616409,
+              "moveBias": 0.5839923192591866,
+              "spawnBudgetRatio": 0.6984631088095139
+            },
+            "upgrader": {
+              "workBias": 0.9327992362632219,
+              "carryBias": 0.8950960865156329,
+              "moveBias": 0.04608732788155845,
+              "spawnBudgetRatio": 0.6984631088095139
+            },
+            "builder": {
+              "workBias": -0.1309044909865832,
+              "carryBias": -0.017688154951082957,
+              "moveBias": -0.33975010738779526,
+              "spawnBudgetRatio": 0.6984631088095139
+            },
+            "hauler": {
+              "workBias": 0,
+              "carryBias": 0.1910146202519421,
+              "moveBias": -0.46971921420334556,
+              "spawnBudgetRatio": 0.6984631088095139
+            },
+            "remoteHarvester": {
+              "workBias": -0.8551524036562126,
+              "carryBias": -0.5494129122616409,
+              "moveBias": 0.5839923192591866,
+              "spawnBudgetRatio": 0.6091931362087797
+            },
+            "remoteHauler": {
+              "workBias": 0,
+              "carryBias": 0.1910146202519421,
+              "moveBias": -0.46971921420334556,
+              "spawnBudgetRatio": 0.6091931362087797
+            }
+          },
+          "placement": {
+            "wSpawn": -0.20275116280571245,
+            "wSource": 0.8711910339238134,
+            "wCtrl": -0.7698706089327123,
+            "wExit": 0.017558195326185407,
+            "wParity": -0.9826768603414444
+          },
+          "maxExtCap": 10,
+          "maxExtRatio": 0.3333,
+          "remoteContainerEnabled": false,
+          "homeContainerEnabled": false,
+          "trunkRoadEnabled": true,
+          "upgradeDeliveryBias": -0.7699,
+          "actionTemp": 1.1292,
+          "spawnPatience": 62,
+          "spawnReserveRatio": 0.5544
+        }
+      }
+    ],
+    "blind10k": {
+      "seed": 11,
+      "tick": 10000,
+      "rcl": 2,
+      "progress": 24628,
+      "cumProgress": 24828,
+      "rcl2Tick": 1657,
+      "rcl3Tick": null,
+      "rcl4Tick": null,
+      "rcl5Tick": null,
+      "score": 25245.15,
+      "scoreCurrentFormula": 25245.15,
+      "ext": 0,
+      "extPlaced": 0,
+      "containers": 0,
+      "sourceContainers": 0,
+      "upgradeContainer": 0,
+      "hasStorage": 0,
+      "roadsBuilt": 0,
+      "roadPlanLen": 68,
+      "remotesActive": 2,
+      "remoteEnergyDelivered": 22190,
+      "creeps": 37,
+      "totalSpawned": 206,
+      "roleCounts": {
+        "harvester": 0,
+        "hauler": 3,
+        "upgrader": 14,
+        "builder": 0,
+        "remoteHarvester": 6,
+        "remoteHauler": 14,
+        "reserver": 0
+      },
+      "spawnsByAction": [
+        0,
+        2,
+        15,
+        1,
+        0,
+        0,
+        75,
+        0,
+        0,
+        5,
+        1,
+        2,
+        34,
+        79,
+        0
+      ],
+      "actionTicks": [
+        0,
+        15,
+        1142,
+        7,
+        0,
+        0,
+        3631,
+        0,
+        0,
+        5,
+        1,
+        2,
+        898,
+        2722,
+        0
+      ],
+      "errors": 0,
+      "policyInfo": {
+        "recipes": {
+          "harvester": {
+            "workBias": -0.8551524036562126,
+            "carryBias": -0.5494129122616409,
+            "moveBias": 0.5839923192591866,
+            "spawnBudgetRatio": 0.6984631088095139
+          },
+          "upgrader": {
+            "workBias": 0.9327992362632219,
+            "carryBias": 0.8950960865156329,
+            "moveBias": 0.04608732788155845,
+            "spawnBudgetRatio": 0.6984631088095139
+          },
+          "builder": {
+            "workBias": -0.1309044909865832,
+            "carryBias": -0.017688154951082957,
+            "moveBias": -0.33975010738779526,
+            "spawnBudgetRatio": 0.6984631088095139
+          },
+          "hauler": {
+            "workBias": 0,
+            "carryBias": 0.1910146202519421,
+            "moveBias": -0.46971921420334556,
+            "spawnBudgetRatio": 0.6984631088095139
+          },
+          "remoteHarvester": {
+            "workBias": -0.8551524036562126,
+            "carryBias": -0.5494129122616409,
+            "moveBias": 0.5839923192591866,
+            "spawnBudgetRatio": 0.6091931362087797
+          },
+          "remoteHauler": {
+            "workBias": 0,
+            "carryBias": 0.1910146202519421,
+            "moveBias": -0.46971921420334556,
+            "spawnBudgetRatio": 0.6091931362087797
+          }
+        },
+        "placement": {
+          "wSpawn": -0.20275116280571245,
+          "wSource": 0.8711910339238134,
+          "wCtrl": -0.7698706089327123,
+          "wExit": 0.017558195326185407,
+          "wParity": -0.9826768603414444
+        },
+        "maxExtCap": 10,
+        "maxExtRatio": 0.3333,
+        "remoteContainerEnabled": false,
+        "homeContainerEnabled": false,
+        "trunkRoadEnabled": true,
+        "upgradeDeliveryBias": -0.7699,
+        "actionTemp": 1.1292,
+        "spawnPatience": 62,
+        "spawnReserveRatio": 0.5544
+      }
+    },
+    "blindExtra10k": {
+      "seed": 19,
+      "tick": 10000,
+      "rcl": 2,
+      "progress": 10018,
+      "cumProgress": 10218,
+      "rcl2Tick": 1159,
+      "rcl3Tick": null,
+      "rcl4Tick": null,
+      "rcl5Tick": null,
+      "score": 10660.05,
+      "scoreCurrentFormula": 10660.05,
+      "ext": 0,
+      "extPlaced": 0,
+      "containers": 0,
+      "sourceContainers": 0,
+      "upgradeContainer": 0,
+      "hasStorage": 0,
+      "roadsBuilt": 0,
+      "roadPlanLen": 75,
+      "remotesActive": 2,
+      "remoteEnergyDelivered": 19714,
+      "creeps": 28,
+      "totalSpawned": 180,
+      "roleCounts": {
+        "harvester": 0,
+        "hauler": 3,
+        "upgrader": 13,
+        "builder": 0,
+        "remoteHarvester": 5,
+        "remoteHauler": 7,
+        "reserver": 0
+      },
+      "spawnsByAction": [
+        0,
+        2,
+        27,
+        3,
+        2,
+        2,
+        74,
+        0,
+        0,
+        5,
+        1,
+        2,
+        25,
+        45,
+        0
+      ],
+      "actionTicks": [
+        0,
+        8,
+        1264,
+        117,
+        80,
+        67,
+        4474,
+        0,
+        0,
+        5,
+        1,
+        2,
+        714,
+        1842,
+        0
+      ],
+      "errors": 0,
+      "policyInfo": {
+        "recipes": {
+          "harvester": {
+            "workBias": -0.8551524036562126,
+            "carryBias": -0.5494129122616409,
+            "moveBias": 0.5839923192591866,
+            "spawnBudgetRatio": 0.6984631088095139
+          },
+          "upgrader": {
+            "workBias": 0.9327992362632219,
+            "carryBias": 0.8950960865156329,
+            "moveBias": 0.04608732788155845,
+            "spawnBudgetRatio": 0.6984631088095139
+          },
+          "builder": {
+            "workBias": -0.1309044909865832,
+            "carryBias": -0.017688154951082957,
+            "moveBias": -0.33975010738779526,
+            "spawnBudgetRatio": 0.6984631088095139
+          },
+          "hauler": {
+            "workBias": 0,
+            "carryBias": 0.1910146202519421,
+            "moveBias": -0.46971921420334556,
+            "spawnBudgetRatio": 0.6984631088095139
+          },
+          "remoteHarvester": {
+            "workBias": -0.8551524036562126,
+            "carryBias": -0.5494129122616409,
+            "moveBias": 0.5839923192591866,
+            "spawnBudgetRatio": 0.6091931362087797
+          },
+          "remoteHauler": {
+            "workBias": 0,
+            "carryBias": 0.1910146202519421,
+            "moveBias": -0.46971921420334556,
+            "spawnBudgetRatio": 0.6091931362087797
+          }
+        },
+        "placement": {
+          "wSpawn": -0.20275116280571245,
+          "wSource": 0.8711910339238134,
+          "wCtrl": -0.7698706089327123,
+          "wExit": 0.017558195326185407,
+          "wParity": -0.9826768603414444
+        },
+        "maxExtCap": 10,
+        "maxExtRatio": 0.3333,
+        "remoteContainerEnabled": false,
+        "homeContainerEnabled": false,
+        "trunkRoadEnabled": true,
+        "upgradeDeliveryBias": -0.7699,
+        "actionTemp": 1.1292,
+        "spawnPatience": 62,
+        "spawnReserveRatio": 0.5544
+      }
+    },
+    "blind15k": {
+      "seed": 11,
+      "tick": 15000,
+      "rcl": 2,
+      "progress": 27943,
+      "cumProgress": 28143,
+      "rcl2Tick": 1657,
+      "rcl3Tick": null,
+      "rcl4Tick": null,
+      "rcl5Tick": null,
+      "score": 28810.15,
+      "scoreCurrentFormula": 28810.15,
+      "ext": 0,
+      "extPlaced": 0,
+      "containers": 0,
+      "sourceContainers": 0,
+      "upgradeContainer": 0,
+      "hasStorage": 0,
+      "roadsBuilt": 0,
+      "roadPlanLen": 68,
+      "remotesActive": 2,
+      "remoteEnergyDelivered": 30948,
+      "creeps": 28,
+      "totalSpawned": 316,
+      "roleCounts": {
+        "harvester": 0,
+        "hauler": 2,
+        "upgrader": 1,
+        "builder": 0,
+        "remoteHarvester": 9,
+        "remoteHauler": 16,
+        "reserver": 0
+      },
+      "spawnsByAction": [
+        0,
+        2,
+        20,
+        1,
+        0,
+        2,
+        81,
+        0,
+        0,
+        5,
+        1,
+        2,
+        68,
+        142,
+        0
+      ],
+      "actionTicks": [
+        0,
+        15,
+        1359,
+        7,
+        0,
+        34,
+        4035,
+        0,
+        0,
+        5,
+        1,
+        2,
+        1682,
+        5497,
+        0
+      ],
+      "errors": 0,
+      "policyInfo": {
+        "recipes": {
+          "harvester": {
+            "workBias": -0.8551524036562126,
+            "carryBias": -0.5494129122616409,
+            "moveBias": 0.5839923192591866,
+            "spawnBudgetRatio": 0.6984631088095139
+          },
+          "upgrader": {
+            "workBias": 0.9327992362632219,
+            "carryBias": 0.8950960865156329,
+            "moveBias": 0.04608732788155845,
+            "spawnBudgetRatio": 0.6984631088095139
+          },
+          "builder": {
+            "workBias": -0.1309044909865832,
+            "carryBias": -0.017688154951082957,
+            "moveBias": -0.33975010738779526,
+            "spawnBudgetRatio": 0.6984631088095139
+          },
+          "hauler": {
+            "workBias": 0,
+            "carryBias": 0.1910146202519421,
+            "moveBias": -0.46971921420334556,
+            "spawnBudgetRatio": 0.6984631088095139
+          },
+          "remoteHarvester": {
+            "workBias": -0.8551524036562126,
+            "carryBias": -0.5494129122616409,
+            "moveBias": 0.5839923192591866,
+            "spawnBudgetRatio": 0.6091931362087797
+          },
+          "remoteHauler": {
+            "workBias": 0,
+            "carryBias": 0.1910146202519421,
+            "moveBias": -0.46971921420334556,
+            "spawnBudgetRatio": 0.6091931362087797
+          }
+        },
+        "placement": {
+          "wSpawn": -0.20275116280571245,
+          "wSource": 0.8711910339238134,
+          "wCtrl": -0.7698706089327123,
+          "wExit": 0.017558195326185407,
+          "wParity": -0.9826768603414444
+        },
+        "maxExtCap": 10,
+        "maxExtRatio": 0.3333,
+        "remoteContainerEnabled": false,
+        "homeContainerEnabled": false,
+        "trunkRoadEnabled": true,
+        "upgradeDeliveryBias": -0.7699,
+        "actionTemp": 1.1292,
+        "spawnPatience": 62,
+        "spawnReserveRatio": 0.5544
+      }
+    }
+  }
+}

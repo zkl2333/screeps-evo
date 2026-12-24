@@ -2,24 +2,30 @@
 
 > Neuroevolution workbench for a Screeps macro commander neural network running on the `krebs` sandbox.
 
-本项目探索**宏观总指挥神经进化**方案：让一个纯 JavaScript、零第三方运行时依赖的前馈神经网络在本地 `krebs` Rust 沙盒中，通过客观冲级得分自主进化孵化、基建与外矿扩张策略。**v3-step1** 在保留宏观 MLP（`22 → 28 (tanh) → 15`，1,079 权重）的同时，在扁平权重尾部追加 **22 个连续策略基因**（合计 **1,101** 个 [-6, 6] 进化基因位），拆除 v2 的 5 道人工枷锁，且不向 AI 喂入任何人工最优答案。
+本项目探索**宏观总指挥神经进化**方案：让一个纯 JavaScript、零第三方运行时依赖的前馈神经网络在本地 `krebs` Rust 沙盒中，以**纯客观 Speedrun（多图发育竞速）**结果为目标自主进化孵化、基建与外矿扩张策略。**当前版本 `v3-step2`** 保持宏观 MLP（`22 → 28 (tanh) → 15`，1,079 权重）拓扑不变，尾部连续策略基因扩至 **25 个**（合计 **1,104** 个 `[-6, 6]` 基因位），把单一动作 `argmax` 改为**基建/扩张与母巢孵化双物理通道独立采样**，全程不给任何人类运营套路、兵种人数比例、固定阶段脚本或过程引导加分。
 
-## 核心设计思路（v3-step1）
+## 核心设计思路（v3-step2）
 
-- **扁平基因组 + 纯函数解码（向后兼容）**：
-  - `weights = [...mlpWeights, ...strategyGenes]`，策略基因与 MLP 权重共用同一套随机初始化、均匀交叉与高斯截断变异算子。
-  - [`src/genome.js`](src/genome.js) 提供纯函数 `decodeGenome(weights, netSpec)` 与通用身体构造器 `buildBodyFromRecipe(role, availableBudget, recipe)`：所有偏置经 `tanh` 映射到 `[-1, 1]`、预算比例经 `sigmoid` 映射到 `[0.35, 1.0]`，基因值 `0` 对应中性中心点，不写死“8 扩展”等魔法答案。
-  - 当传入权重长度恰为 `netWeightCount(netSpec)`（如 `v1-shortrun-gen21.json`、`v2-longrun-gen19.json`）时自动补零策略基因；[`src/checkpoint.js`](src/checkpoint.js) 同步支持加载含策略基因的归档。
-- **4 组开放原语（零人工策略答案）**：
-  1. **连续身体配方与抢孵预算**：`harvester` / `remoteHarvester` 可演化出 `0-CARRY` 纯 `WORK+MOVE` 掉地体（WORK 上限 6 贴合单矿吞吐），`upgrader` 可演化 `1-MOVE` 高 `WORK` 重装体，`hauler` / `remoteHauler` 连续覆盖 `1C:1M`～`2C:1M` 配比；任何 `>=200` 能量预算下硬护栏保证 `1 <= 部件数 <= 50`、造价不超预算、`MOVE>=1`、功能部件下限。
-  2. **4 维空间引力 + 防堵死护栏**（[`src/placement.js`](src/placement.js)）：删除矿坑 `3x3` 与控制器 `3x3` 扩展禁区，按 `wSpawn*(-distSpawn) + wSource*(-distNearestSource) + wCtrl*(-distCtrl) + wExit*(-distActiveExit) + wParity*parityMatch` 打分；全图 BFS 护栏确保放置扩展/容器后母巢与各矿坑仍保留原有可达邻格（至少 2 个或原有全部）、不封死唯一走廊、不侵入出口前 2 格。
-  3. **坐矿直充 / 0 容器掉地 / 直投升级区 / 窄矿口让位**：采矿兵 `range<=1` 持续坐矿，邻格未满母巢/扩展顺手直充，其余掉在脚下或入脚下容器；外矿容器改为独立基因开关且**绝不中断坐矿去强修容器**；搬运按量/距离/认领数去拥挤，并按基因偏好决定先喂扩展还是直投控制器 `range<=3` / 邻近升级兵；当矿口满且新兵多 `>=2 WORK` 且已到 `range<=2` 时旧小兵**单向降级为 `upgrader`**，绝不回切震荡。开局 `hauler===0` 时触发保底 CARRY/互保送能，杜绝断代饿死。
-  4. **基建定额封顶与按缺口外矿**：`maxExtRatio` 连续控制 RCL 扩展配额封顶比例（可 0 个也可全满），主房矿容器、外矿容器与主干路各有独立基因开关；外矿允许 RCL 1/2 极早激活，`remoteHarvester` 按目标矿源 `WORK` 缺口（未知房先派 1 名探路兵）、`remoteHauler` 按地面/容器积压与在途容量缺口、`reserver` 按剩余预定时间最短（`energyAvail>=650`）派兵，废除 `remoteSpawnCursor % remotes.length` 盲轮询。
-- **多地形白板与防早筛误杀**：
-  - 训练集 3 张地形迥异 `3x3` 种子：`Seed 3`（单矿主房、控制器东南）、`Seed 2`（双矿分散主房）、`Seed 7`（单矿偏南、沼泽 `4.12%`、邻房双 2 矿布局）；盲测集 `Seed 11`（与 v2 纵向同图对照）+ `Seed 19`（训练全程零触碰的第二盲测图）。
-  - 默认从随机白板起跑（不 `--warm-start`），`pop=20, gens=16, workers=8`，单局 `10,000 tick`，第 1 关 `stage1Ticks=3,500`、晋级 `Top 6` 跑满全程。Stage 1 排序分仅温和附加已运回外矿能量（`score + min(5000, 1.5*remoteEnergyDelivered)`）防早筛误杀；**Stage 2 严格保持原 `computeScore` 纯结果公式**，晋级个体排序严格位于淘汰个体之前，进化结束后额外补测 `Seed 11` 的 `15,000 tick` 与 `Seed 19` 的 `10,000 tick`。
-  - 所有 Bot 运行时 `evo/src/*.js` 与 `evo/config.mjs` 均保持 `< 500` 行。
-- **零外部运行时依赖**：仅依赖 Node.js（>= 20）内置模块与本地 `krebs` 沙盒二进制。
+- **双物理通道 + 纯游戏规则合法性过滤**（[`src/action-mask.js`](src/action-mask.js)）：
+  - **通道 A（基建/扩张 `{0,7,8,9,10,11}`）**：每 tick 与通道 B 独立并行决策，不再因为选了基建就放弃母巢孵化；`0`（不放建筑）永远合法，动作 `7..11` 仅在官方 RCL 配额、工地数（`<20`）、开关基因与邻房候选等物理条件允许时进入候选集。外矿邻房上限 `__V2_MAX_REMOTES` 由 4 放开到 **8**。
+  - **通道 B（母巢孵化 `{0,1,2,3,4,5,6,12,13,14}`）**：仅在 `!spawn.spawning` 时运行，同样只从当前物理合法动作集选择（空房禁止孵 `0-WORK` hauler、无工地/维修目标不孵 builder、无外矿或无资格时不孵 `12..14`）。
+  - **确定性温度采样**：按基因映射温度 `τ = 0.05 + 2.45 * sigmoid(g22)^2`，用 `(Game.time, energyAvailable, mem.seq, rcl)` 混合 Mulberry32 状态做**无状态确定性 softmax 抽样**（`τ <= 0.06` 退化为合法集 `argmax`）。同一权重 + 同一地图种子 100% 比特级复现，赛后盲测复跑已验证 `deterministicMatch=true`。
+- **防截胡蓄力锁 + 防断代可达能量上限**：
+  - `spawnPatience`（基因 23）映射 `15..150 tick` 耐心窗口。选中孵兵动作后写入 `mem.pendingSpawnAction` / `pendingSpawnUntil`，未超时且仍合法时**不重新掷骰子**，避免攒钱孵大兵被便宜小兵每 tick 截胡；超时或不再合法立即解锁重选，成功孵化后清空锁。
+  - `reachableCap`：主房存活本房工兵（harvester+hauler+upgrader+builder）为 0 时退回 `max(energyAvail, min(300, energyCap))`，防有扩展填不满导致母巢死等；否则取 `energyCap`。
+  - 身体预算统一：`action 1/3` 按现钱预算抢孵；`2/4/5/6/12/13/14` 把 `reachableCap` 传给 `buildBodyFromRecipe`，彻底修复 Step 1 中 `2/4` 固定传 `energyAvail` 导致永远只能孵 100/200 小体的问题；`12..14` 的外矿缺口/预定资格判断也改传 `reachableCap`。
+- **25 维连续策略基因（向后兼容）**（[`src/genome.js`](src/genome.js)）：
+  - 前 22 维沿用 Step 1 身体配方、落点引力与开关基因，其中扩展上限改为 `maxExtCap = round(30 * sigmoid(g18)^1.6)`（中性 `0` 对应 `10`，`g=-5` 为 `0` 仍可零扩展裸冲，`maxAllowed = min(官方maxExt, maxExtCap)`，报告同时保留 `maxExtRatio = maxExtCap/30`）。
+  - 新增 `actionTemp`（基因 22，温度）、`spawnPatience`（基因 23，蓄力耐心）、`spawnReserveBias`（基因 24，映射 `spawnReserveRatio = sigmoid(g24)`）。
+  - 兼容权重长度 `1079`（纯 MLP）、`1101`（Step 1 尾部 22 基因，自动补 3 个 `0`）与 `1104`（25 基因）；[`src/checkpoint.js`](src/checkpoint.js) 的 `validateWeights` / `widenWeights` 与打包器同步支持三种长度。
+- **物流保能阈值基因化**（[`src/worker-roles.js`](src/worker-roles.js)）：删除写死的 `homeEnergyAvailable < 350`，改为按 `homeEnergyAvailable / homeEnergyCapacity < spawnReserveRatio` 与 `unfilled.length > 0` 判断是否需要保母巢孵化水位，再与 `upgradeDeliveryBias` 协同决定喂母巢/扩展还是直投升级区。
+- **100% 纯客观 Speedrun 计分（Stage 1 / Stage 2 单一真源）**（[`config.mjs`](config.mjs) + `EVO_END`）：
+  - **删除 `remoteBonus`**，`computeStage1Score(run)` 直接返回 `run.score`，两阶段完全使用同一 `computeScore` 公式。
+  - 里程碑竞速系数对齐真实升级能量阶梯（RCL2 仅 200 能量，RCL3/4/5 分别为 45k/135k/405k）：`rcl2Bonus` 系数 `0.05`（仅作同进度平局决胜），`rcl3/4/5` 分别为 `12 / 35 / 100`，总分 `cumProgress + rcl2Bonus + rcl3Bonus + rcl4Bonus + rcl5Bonus`。两段式淘汰的晋级隔离规则保持不变（Stage 2 个体排在 Stage 1 淘汰个体之前），但同阶段内不再有任何外矿运回过程加分。
+- **结构感知交叉与尾部强化变异**（`crossoverGenome` / `mutateGenome`，保留旧 `crossoverUniform` / `mutateGaussian` 导出）：
+  - MLP 部分按隐藏神经元 `j` 整块交叉：每个神经元的输入权重行 `W1[j,:]`、偏置 `b1[j]` 和全部输出列 `W2[:,j]` 以 50% 概率整套继承同一父代，输出偏置 `b2` 按通道交叉，避免逐权重均匀交叉把特征回路搅碎。
+  - 尾部 25 个策略基因做 `α∈[-0.15,1.15]` 实数混合交叉（50%）或二选一继承，全部截断 `[-6,6]`；变异时尾部采用 `2.5x` 活跃率（夹在 `[0.18,0.45]`）和 `max(0.25, 1.15*sigma)` 步长。
+- **多图白板与赛期隔离**：训练图固定 `Seed 3 / 2 / 7`（异构 `3x3`），纯白板随机起步（`--warm-start` 不传），盲测 `Seed 11`（10k、15k）与训练零触碰的 `Seed 19`（10k）只在进化结束后运行。所有 `evo/src/*.js` 与 `evo/config.mjs` 均 `<500` 行。
 
 ## 目录结构
 
@@ -27,66 +33,60 @@
 
 ```text
 evo/
-├── config.mjs                       # 环境变量解析、拓扑/动作单一真源、评分与打包组装
-├── package.json                     # 标准 npm scripts（含 evolve:v2）
+├── config.mjs                       # 拓扑/动作单一真源、纯 computeScore、神经元交叉/变异与打包组装
+├── package.json                     # 标准 npm scripts（含 evolve:v3-step2 / benchmarks:v3-step2）
 ├── src/
-│   ├── genome.js                    # v3 22 维连续策略基因解码、通用身体构造与让位/保底原语
+│   ├── action-mask.js               # 双通道物理合法集、Mulberry32 温度采样与 pendingSpawn 蓄力锁（纯函数）
+│   ├── genome.js                    # 25 维连续策略基因解码（兼容 22 维补零）、身体构造与保底原语
 │   ├── placement.js                 # 连续落点引力、全图 BFS 防堵死护栏与缺口外矿选择
-│   ├── planner-v2.js                # 容器/仓库几何选址、主干路、公路房过滤与跨房防抖导航
-│   ├── worker-roles.js              # 主房 4 兵种执行器（直充/掉地/互保/让位）
+│   ├── planner-v2.js                # 容器/仓库/扩展/道路选址执行、主干路规划与跨房导航
+│   ├── worker-roles.js              # 主房 4 兵种执行器（保能比例基因化、坐矿/让位）
 │   ├── remote-workers.js            # 外矿 3 兵种执行器（可选容器、掉地外矿与搬运）
-│   ├── commander-bot.js             # 宏观总指挥运行时（MLP 22->28->15 + 策略基因调度）
-│   └── checkpoint.js                # 权重/断点读写、热启动、无损扩维与参考前向推理
+│   ├── commander-bot.js             # 双通道总指挥运行时（420 行，EVO_END 与 computeScore 同系数）
+│   └── checkpoint.js                # 权重/断点读写、热启动、无损扩维（1079/1101/1104 兼容）与前向参考
 ├── scripts/
-│   ├── evolve.mjs                   # 两段式并行进化训练（支持 3x3、热启动与续训）
-│   ├── export-bot.mjs               # 导出可直接运行的单文件 dist/main.js
-│   ├── run-baseline.mjs             # 运行外部对照 Bot（需通过 --bot 或 BASELINE_BOT 指定）
-│   ├── record-replays.mjs           # 录制 50×50 房间 2D 回放数据（含逐场 errors 校验）
-│   ├── run-v3-benchmarks.mjs        # 从基线提交取历史 v2 源码做同图串行对照与人类标尺归档
-│   └── build-report.mjs             # 构建零外部 CDN 的离线单文件 report.html（含冠军解码卡）
+│   ├── evolve.mjs                   # 两段式并行进化训练（结构感知交叉/变异，支持白板/热启动/续训）
+│   ├── run-v3-step2-benchmarks.mjs  # step2 冠军归档、赛后确定性核验、v2/v3-step1 对照与统一公式折算
+│   ├── record-replays.mjs           # 录制 6 场 2D 回放数据（逐场 errors=0 硬校验）
+│   └── build-report.mjs             # 构建离线单文件 report.html（支持 --input / --benchmarks）
 ├── checkpoints/
-│   ├── v1-shortrun-gen21.json       # v1 短局（3,000 tick）第 21 代冠军权重归档
-│   ├── v2-longrun-gen19.json        # v2 长局（3x3, 15,000 tick）第 19 代冠军权重归档
-│   └── v3-step1-champion.json       # v3-step1 纯白板第 16 代全局最强（含 22 策略基因与解码摘要）
+│   ├── v1-shortrun-gen21.json       # v1 短局冠军
+│   ├── v2-longrun-gen19.json        # v2 长局冠军（保留作纵向对照）
+│   ├── v3-step1-champion.json       # v3-step1 冠军（完整保留）
+│   └── v3-step2-champion.json       # v3-step2 纯白板第 16 代全局最强（含 25 基因与解码摘要）
 ├── data/
-│   ├── evolution.json               # 最新进化实验日志与冠军权重
-│   └── baseline.json                # 规则型长跑参考 Bot 的匿名公开数值对照（3,000 tick 口径）
-├── replays/
-│   ├── index.json                   # 相对路径回放索引
-│   └── *.json                       # 4 场真实录制的 krebs 房间回放
+│   ├── evolution.json               # v3-step1 进化历史归档（未覆盖）
+│   ├── v3-step2-evolution.json      # v3-step2 完整进化历史、冠军权重与终考结果
+│   ├── v3-step1-benchmarks.json     # v3-step1 历史对照归档（未覆盖）
+│   └── v3-step2-benchmarks.json     # v3-step2 / v2 / v3-step1 / 人类标尺对照数据
+├── replays/                         # 最新一轮 6 场真实回放及 index.json
 ├── test/
-│   ├── evo.test.mjs                 # v1/v2 兼容与计分单元测试（node:test）
-│   └── v3-step1.test.mjs            # v3 三道逆向反例先败后通单测
+│   ├── evo.test.mjs                 # v1/v2 兼容、计分与不变量单测
+│   ├── v3-step1.test.mjs            # v3-step1 逆向反例单测
+│   └── v3-step2.test.mjs            # v3-step2 死按钮/断代、蓄力锁、确定性与算子单测
 └── report.html                      # 离线交互式进化曲线与 2D 动画回放画布
 ```
 
 ## 环境准备
 
 1. **Node.js**：推荐 Node.js `>= 20`（无需执行 `npm install`，零外部依赖）。
-2. **`krebs` 沙盒**：优先读取环境变量 `KREBS_BIN`，其次按序检查 `../../krebs/target/fast/release/krebs`（`screeps-lab/evo` 合仓平级结构）与 `../krebs/target/fast/release/krebs`（旧平级结构），最后回退到 `PATH` 中的 `krebs`。
-
-```bash
-export KREBS_BIN=/path/to/krebs
-```
+2. **`krebs` 沙盒**：优先读取环境变量 `KREBS_BIN`，其次自动探测 `../../krebs/target/fast/release/krebs`、`../../../krebs/target/fast/release/krebs`（worktree 布局）与 `../krebs/...`，最后回退 `PATH` 中的 `krebs`。
 
 ## 快速开始
 
 ```bash
-# 1. 运行单元测试（含逆向反例不变量）
+# 1. 运行单元测试（37 项，含 v3-step2 三组逆向反例）
 npm test
 
-# 2. 启动 v3-step1 纯白板进化（3 训练图，10,000 tick，Stage1 3,500 tick）
-npm run evolve:v3
+# 2. 启动 v3-step2 纯白板进化（精确对应本轮 16 代 / 3 训练图 / 3,800t 早筛参数）
+npm run evolve:v3-step2
 
-# 复现 v2 与 v3 在盲测 Seed 11 的 10,000 / 15,000 tick 串行对照
-npm run benchmarks:v3
+# 3. 基于 v3-step2 结果生成冠军存档与盲测/基线对照
+npm run benchmarks:v3-step2
 
-# 3. 导出独立单文件 Bot（自动读取权重拓扑与 maxTicks，record=false）
-node scripts/export-bot.mjs --input checkpoints/v2-longrun-gen19.json --out dist/main.js --ticks 15000
-
-# 4. 重新录制回放并构建离线 report.html
-node scripts/record-replays.mjs --world 3x3 --ticks 15000 --sample-every 50
-npm run report
+# 4. 录制 6 场回放并重新生成离线报告
+node scripts/record-replays.mjs --input data/v3-step2-evolution.json --world 3x3 --ticks 10000 --sample-every 50
+node scripts/build-report.mjs --input data/v3-step2-evolution.json --benchmarks data/v3-step2-benchmarks.json
 ```
 
 ## v3-step1 实测战报（纯白板 · 3 训练图 · 双盲测 · 真实 `krebs`）
@@ -141,6 +141,82 @@ npm run report
 1. **单动作 `argmax` 吸引子锁死（最核心）**：MLP 坍缩到 `action 3`（~90% tick 选它），把在更早年份演化出的 `0-CARRY` 采矿体、贴矿/外矿自由度全部“关进抽屉”。下一棒可在**不改 Stage 2 纯结果计分公式**的前提下，改进宏观动作探索/动作熵多样性或交叉变异的邻域保持，避免单一动作先验吞掉其他动作通道。
 2. **零扩展下的固定阈值退化**：房间能量上限因 `0` 扩展恒为 `300`，而搬运逻辑中固定的低能保护线 `homeEnergyAvailable < 350` 永远为真，使 `preferUpgrade`（`upgradeDeliveryBias=0.197` 本来已越过 `0.15` 门槛）永远关闭，搬运兵只回填母巢以维持不停刷兵，升级兵只能在矿坑与控制器之间频繁往返、平均携带能量仅约 `29.5`。下一棒应把这类生存阈值改为相对房间容量/母巢状态的连续量，并观察是否自然涌现出“少量扩展保容量 vs 全 `0` 扩展”的真正选择压力。
 3. **`1W` 超小体周转吞吐天花板**：`1W1C1M` 仅 `1 WORK`（2 能量/tick 采集）与 `1 CARRY`（50 容量），扣除往返、采集装满与 ~9 个并发 creep 的寿命补充成本后，净灌入控制器的功率只够维持 `~2 energy/tick` 量级（15k 累计进度从 2k 的 `2,270` 线性爬到 `28,266`）。此外原 `computeScore` 中 RCL 2 竞速奖励在 10k 窗口约占冠军总分 `51.0%`（`19,006 / 37,234`），纯结果公式按任务要求本轮保持不变，但纯白板下它强化了“早熟 R2 后快速坍缩刷小兵”的局部最优；后续可通过动作探索与更长程多样性保持寻找 RCL 3～5 的跳迁。
+
+## v3-step2 实测战报（纯 Speedrun · 双物理通道 · 3 训练图 · 双盲测）
+
+### 1. 实验口径、耗时与总账（如实记录）
+
+- **起跑与超参**：纯随机白板起跑（`warmStartFrom: null`，未使用任何 v1/v2/v3-step1 权重），`rngSeed=20261224`，`world=3x3`，训练种子 `[3, 2, 7]`，`pop=20, gens=16, elites=4, immigrants=2, workers=8`，单局 `maxTicks=10,000`，Stage 1 `3,800 tick` 晋级 `Top 6` 跑满 `10,000 tick`。基因组 `1,079 MLP + 25 策略基因 = 1,104` 维。
+- **计分一致性**：Stage 1 与 Stage 2 完全使用同一个纯结果 `computeScore`（无 `remoteBonus`），`EVO_END` 日志系数同步为 `0.05 / 12 / 35 / 100`。
+- **总账与报错**：共 **1,251 局**真实 `krebs` 训练/终考对局，`totalErrors = 0`；赛后 6 项 fresh benchmark 与 6 场回放录制也全部 `errors = 0`。
+- **耗时未达标（不粉饰）**：题目目标为进化总耗时约 **15–18 分钟**，实际 `meta.totalWallSec = 1,603.57s`（**26 分 43.6 秒**），超出目标窗口约 8.7 分钟；加上赛后 benchmark、回放录制和报告生成的整条托管链总墙钟为 **27 分 54 秒**（1,674 秒）。单代耗时从第 1 代 `92.6s` 升至第 10–16 代约 `110–117s`（第 4 代最低 `74.2s`）。可观察到的直接原因是本轮双通道并行后每局存活 creep 与外矿后勤规模显著增大（冠军 Seed 11 终局存活 37 个外矿/主房 creep，15k 累计孵化 316 只），以及 `stage1Ticks` 从 Step 1 的 `3,500` 提高到指定的 `3,800`、外矿视野/寻路开销增加。参数严格按指定值执行，未为压时间而中途偷改超参或热启动。
+- **进化曲线**：训练期当代最高均分从第 1 代 `15,163.92`（平均累计进度 `14,694.67`、平均 R2 `615t`）提升到第 16 代 **`30,822.6`**（平均累计进度 `30,375`、平均 R2 `1,048t`）。第 6 代首次跃迁至 `27,934.73`，第 14 代 `30,780.3`，16 代全程训练图最优个体最高只到 **RCL 2**（没有任何训练个体达成 RCL 3）。全局最强来自**第 16 代**，归档 [`checkpoints/v3-step2-champion.json`](checkpoints/v3-step2-champion.json)。
+- **真实引擎确定性核验**：进化内部终考的盲测结果与赛后单独重跑同一 champion bundle 的 `cumProgress` 与 `score` 完全一致（`data/v3-step2-benchmarks.json` 中 `deterministicMatch: true`）。
+
+### 2. 与 v2、v3-step1、人类世界纪录对比
+
+盲测 `Seed 11` 纵向对照。v2 由历史提交 `f14cc42` 源码现场复跑；v3-step1 取自 `v3-step1-champion.json` 在原运行时的归档重评；v3-step2 为本轮新权重实跑。**总分列统一用 v3-step2 新公式事后折算**（v2 原日志总分为 62,281 / 134,453，v3-step1 原日志总分为 37,234 / 57,272，因旧公式 R2 系数为 2 而不可直接横比）：
+
+| 选手 / 赛程 | 终态 RCL | RCL 2 tick | RCL 3 tick | 累计控制器进度 | 统一新公式总分* | 建成扩展 / 容器 / 道路 | 激活外矿（运回能量记账） | 报错 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| v2 冠军 · 10,000t | RCL 2 | 588 | — | **43,457** | **43,927.6** | 0 / 0 / 0 | 0（0） | 0 |
+| v3-step1 冠军 · 10,000t | RCL 2 | **497** | — | 18,228 | 18,703.15 | 0 / 0 / 0 | 0（0） | 0 |
+| **v3-step2 冠军 · 10,000t** | RCL 2 | 1,657 | — | 24,828 | 25,245.15 | 0 / 0 / 0 | **2（22,190）** | 0 |
+| v2 冠军 · 15,000t | **RCL 3** | 588 | **10,662** | **62,249** | **115,025.6** | 0 / 0 / 0 | 0（0） | 0 |
+| v3-step1 冠军 · 15,000t | RCL 2 | **497** | — | **28,266** | **28,991.15** | 0 / 0 / 0 | 0（0） | 0 |
+| **v3-step2 冠军 · 15,000t** | RCL 2 | 1,657 | — | 28,143 | 28,810.15 | 0 / 0 / 0 | **2（30,948）** | 0 |
+| 人类 RCL 5 世界纪录标尺（异图） | **RCL 5** | **578** | **2,081** | **585,200**（升 R5 时点） | ≥**1,729,144.1**（按 15k 折算） | — | — | — |
+
+\* 人类标尺里程碑为 `R2=578 / R3=2,081 / R4=4,143 / R5=8,918 tick`；其 15k 折算分按 RCL 5 额外 `progress=0` 的保守下界计算，且人类成绩来自异图，仅作速度标尺。外矿“运回能量”采用引擎 `remoteEnergyDelivered` 记账（送入主房未填满建筑/存储的 transfer，加上控制器 range≤3 内的 drop），不等于全部转化为控制器升级进度。
+
+训练图与第二盲测 `Seed 19` 表现：
+
+| 地图 | 角色 | 终态 RCL | RCL 2 | 累计进度 | 总分（新公式） | 扩展（放置工地） | 外矿（运回能量） | 报错 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Seed 3` | 训练图 1 | RCL 2 | 934 | 26,787 | 27,240.3 | 0（0） | 2（24,098） | 0 |
+| `Seed 2` | 训练图 2 | RCL 2 | 788 | 31,917 | 32,377.6 | 0（0） | 2（40,363） | 0 |
+| `Seed 7` | 训练图 3 | RCL 2 | 1,422 | 32,421 | 32,849.9 | 0（0） | 2（21,867） | 0 |
+| `Seed 19` | 第二盲测（训练零触碰） | RCL 2 | 1,159 | 10,218 | 10,660.05 | 0（0） | 2（19,714） | 0 |
+
+**总体结论（好坏如实）**：
+- **基建锁死与早达泡沫已部分解开，但没有换来 RCL 3**：双通道与纯结果计分让进化**主动开启了外矿**（所有训练图和两张盲测图都激活 2 个邻房，10k 运回记账能量约 1.97～4.04 万），不再出现 Step 1 那种 `92% tick` 只按 `action 3` 的单一死按钮。可是冠军在盲测 `Seed 11` 的 R2 到达时间反而慢到 **`1,657t`**（Step 1 为 `497t`、v2 为 `588t`、人类标尺 `578t`），10k/15k 累计进度 `24,828 / 28,143` 低于 v2（`43,457 / 62,249`），15k 进度甚至略低于 v3-step1（`28,266`），第二盲测 `Seed 19` 进度（`10,218`）也低于 Step 1（`12,632`）。它赢在探索出了外矿能量流，输在把大量产能耗在外矿后勤替换和 200 小升级兵身上。
+
+### 3. 冠军到底实际按出了什么策略？（基因解码 + 6 场回放交叉验证）
+
+#### A. 尾部基因解码：高温探索、低耐心蓄力、贴矿引力，但从未放扩展
+
+- **温度与蓄力基因**：基因 22 = `+0.6798` → **`τ = 1.129`**（远高于中性 `0.6625`，属于偏混合的高温探索，并未收敛到纯 `argmax`）；基因 23 = `-0.636` → **`spawnPatience = 62 tick`**；基因 24 = `+0.218` → **`spawnReserveRatio = 0.554`**。
+- **扩展与开关**：基因 18 = `-0.0136`（近中性）→ **`maxExtCap = 10`**（足以容纳 RCL 2 全部 5 个扩展），`maxExtRatio=0.333`。但 `remoteContainer=false`（基因 `-0.868`）、`homeContainer=false`（`-0.362`）、`trunkRoad=true`（`+0.106`）。落点引力为 `wSource=+0.871`（强贴矿倾向）、`wSpawn=-0.203`、`wCtrl=-0.770`、`wExit=+0.018`、`wParity=-0.983`——然而 **`Seed 11` 10k/15k 中通道 A 采样到动作 `7` 的次数 `actionTicks[7] = 0`，`extPlaced = 0`**，这套贴矿扩展落点基因从未被触发使用。
+- **直投升级偏好极低**：`upgradeDeliveryBias = wCtrl = -0.770`（远低于 `0.15` 门槛），搬运兵/外矿搬运兵不会优先直投控制器升级区，而是优先喂 `unfilled`（母巢）或转运。
+
+#### B. 实际孵兵体型与造价：hauler 体型修复生效，但 0 扩展把 reachableCap 锁在 300
+
+解码预算比例：主房 `spawnBudgetRatio = 0.698`，外矿 `remoteBudgetRatio = 0.609`。`harvester` 配方 `workBias=-0.855, carryBias=-0.549, moveBias=+0.584`（极低 WORK/低 CARRY、偏高机动），导致它在 `200/550/1300/1800` 预算下**理论构造也始终是 `1W0C1M`（150 能量）**；`remoteHarvester` 同样如此。相比之下 `upgrader` 高 WORK 基因在 `1,800` 预算下理论可造 `8W2C7M`（1,250），`hauler` 在 `800` 预算下可造 `7C4M`（550）——但前提是房间 `energyCap` 足够大。
+
+由于冠军 **0 扩展，`energyCapacityAvailable` 恒为 `300`**，非抢孵动作拿到的 `reachableCap` 也只有 `300`，再乘以 `0.698` 预算比例后有效身体预算仅约 `209`，于是 15,000 tick 的 `Seed 11` 回放里实际孵化结果高度单一：
+
+| 实际孵出角色（动作来源） | 10k 次数 | 实际体型与单兵造价 | 10k 孵化耗能 | 15k 次数 / 耗能 | 15k 终局存活数 |
+| --- | ---: | --- | ---: | ---: | ---: |
+| `harvester`（动作 1） | 2 | 全部 `1W0C1M` / 150（0-CARRY 掉地体） | 300 | 4 / 600 | **0** |
+| `hauler`（动作 2） | 15 | 全部 **`2C2M` / 200**（不再是 Step 1 的 `1C1M/100`） | 3,000 | 20 / 4,000 | 2 |
+| `upgrader`（动作 3 共 1 次 + 动作 6 共 75 次） | **76** | **全部仍是 `1W1C1M` / 200**（300 容量 × 0.698 预算封顶） | 15,200 | 82 / 16,400 | **1** |
+| `remoteHarvester`（动作 12） | 34 | 全部 `1W0C1M` / 150（无外矿容器基因，坐矿掉地） | 5,100 | 68 / 10,200 | 9 |
+| `remoteHauler`（动作 13） | **79** | 全部 `1C2M` / 150（小容量跨房往返） | 11,850 | 142 / 21,300 | **16** |
+| `builder` / `reserver`（动作 4 / 14） | **0 / 0** | 从未孵出 | 0 | 0 / 0 | 0 |
+| **合计** | **206**（母巢总孵化 `totalSpawned=206`） | — | **35,450** | **316 / 52,500** | 共 28 只（其中 25 只是外矿兵） |
+
+可见底层修复确实打破了 Step 1 的 `hauler=1C1M/100` 上限（变成 `2C2M/200`），蓄力锁也确实让动作 6 在 3,631 tick 里被反复锁定执行了 75 次；但只要**扩展数 = 0**，`reachableCap` 上限就只有 300，所谓的“蓄力大升级兵”物理上只能停在 `1W1C1M`。同时 `0-CARRY` 本房采矿兵（仅孵 2 只）在 tick 3,000 后全部死光/让位，终局 `harvester = 0`。
+
+#### C. 回放还原的基建与外矿全过程：前 8 tick 定型的两条锁链
+
+`final_best_blind`（10k）与 `final_best_blind15k` 的事件流完全一致，前几 tick 发生了决定性分叉：
+
+1. **第 1 tick**：通道 A 在控制器旁 `(27,39)` 放下 **1 个升级容器工地**（动作 10）。
+2. **第 2–6 tick**：通道 A 连续 5 tick 选择动作 9（主干路），每批放 4 格道路工地（最后一批 3 格），共放置 **19 块道路工地**（规划路长 68 格）。至此 `sites.length = 1 + 19 = 20`，**顶满 `__V2_MAX_SITES = 20` 硬上限**。
+3. **第 7–8 tick**：通道 A 选择动作 11，以极早的 RCL 1 时点先后激活 **`W8N9`（tick 7）和 `W9N8`（tick 8）** 两个外矿，此后整局维持 `remotes = 2`，没有再开第 3 个外矿。
+4. **工地永远不施工 → 基建物理死锁**：`worker-roles.js` 中只有 `builder` 会执行 `build(site)`，而本冠军在 Seed 11 **15,000 tick 全程孵了 0 个 builder**（`actionTicks[4] = 0`，整局从未选择过动作 4，也从未孵出 builder）。于是 20 块工地从 tick 7 一直原封不动挂到 tick 15,000（建成道路 `0`、建成容器 `0`）。由于动作 `7/8/9/10` 的物理合法条件都包含 `sites.length < 20`，**从第 7 tick 起四种基建放置动作全部被永久过滤为非法**，即使 `maxExtCap=10` 也放不出任何扩展工地（`extPlaced=0`）。动作 9 的 `actionTicks[9]=5` 和动作 10 的 `actionTicks[10]=1` 也都恰好只发生在第 1–6 tick。
+5. **外矿能量流是真的跑通了，但转化效率低**：2 个外矿从 tick 7/8 起持续运作，10k 累计运回记账 **`22,190`** 能量（训练 Seed 2 高达 `40,363`），15k 达 **`30,948`**。不过外矿矿工全是 `1W0C1M` 掉地体、外矿搬运全是小容量 `1C2M` 跨房跑腿，寿命折损高，需要不断重复孵兵（15k 孵了 68 个外矿矿工、142 个外矿搬运兵）。大量能量和母巢时间被“补兵维持外矿物流”吃掉，而不是投入控制器升级。
+6. **升级曲线前段有冲劲、后段失速**：Seed 11 在 `1,657t` 升 RCL 2，累计进度在 `3k / 5k / 8k / 10k / 15k` 分别为 `4,575 / 10,748 / 18,786 / 24,828 / 28,143`（前段约 2.7～3.1 能量/tick，最后 5k tick 平均仅约 **0.66 能量/tick**）。到 15k 时主房只剩 **1 个 upgrader、0 个 harvester、2 个 hauler**，场上 28 只存活 creep 里有 **25 只是外矿兵**。进化用 16 代找到了“早开外矿 + 高温混合动作 + 蓄力刷后勤/小升级兵”的区域性增长策略，却没能跨过“造 builder 清工地 → 建扩展抬容量 → 大体型升级兵破 RCL 3”这道台阶。
 
 ## v2 首轮长局实测战绩（`3x3` · `15,000 tick` · 两段式淘汰）
 

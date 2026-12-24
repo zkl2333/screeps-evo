@@ -65,7 +65,7 @@ function runEval(bundle, seed, maxTicks) {
         return;
       }
       const errors = errMatch ? Number(errMatch[1]) : 0;
-      resolvePromise(withComparable({...end, errors, firstError: errMatch ? errMatch[2] : null}, maxTicks));
+      resolvePromise(withComparable({seed, ...end, errors, firstError: errMatch ? errMatch[2] : null}, maxTicks));
     });
   });
 }

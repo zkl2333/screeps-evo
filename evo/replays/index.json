@@ -1,50 +1,50 @@
 {
-  "createdAt": "2026-12-24T04:25:31.765Z",
+  "createdAt": "2026-12-24T05:36:10.620Z",
   "world": "3x3",
   "maxTicks": 10000,
-  "midGen": 6,
+  "midGen": 3,
   "replays": [
     {
       "id": "gen1_typical",
       "file": "replays/gen1_typical.json",
-      "bytes": 32169,
+      "bytes": 167312,
       "frames": 201,
-      "events": 2
+      "events": 144
     },
     {
       "id": "mid_gen_best",
       "file": "replays/mid_gen_best.json",
-      "bytes": 80594,
+      "bytes": 128707,
       "frames": 201,
-      "events": 76
+      "events": 82
     },
     {
       "id": "final_best_train1",
       "file": "replays/final_best_train1.json",
-      "bytes": 71200,
+      "bytes": 196833,
       "frames": 201,
-      "events": 59
+      "events": 217
     },
     {
       "id": "final_best_blind",
       "file": "replays/final_best_blind.json",
-      "bytes": 71901,
+      "bytes": 176053,
       "frames": 201,
-      "events": 61
+      "events": 215
     },
     {
       "id": "final_best_blind15k",
       "file": "replays/final_best_blind15k.json",
-      "bytes": 107400,
+      "bytes": 264317,
       "frames": 301,
-      "events": 90
+      "events": 325
     },
     {
       "id": "final_best_blind_extra",
       "file": "replays/final_best_blind_extra.json",
-      "bytes": 71554,
+      "bytes": 178012,
       "frames": 201,
-      "events": 60
+      "events": 189
     }
   ]
 }
