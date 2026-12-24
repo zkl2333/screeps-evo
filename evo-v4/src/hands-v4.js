@@ -222,7 +222,7 @@ function runCreepHandSlots(creep, st, ctx, genome, tc, tickLocks) {
     const blockedContIds = new Set();
     if (slot.harvestedSourceId) {
       for (const s of structs) {
-        if (s.structureType === contT && v4Cheb(s.pos, adjActiveSrc ? adjActiveSrc.pos : creep.pos) <= 1) blockedContIds.add(s.id);
+        if (s.structureType === contT && pv4Cheb(s.pos, adjActiveSrc ? adjActiveSrc.pos : creep.pos) <= 1) blockedContIds.add(s.id);
       }
     }
     const freeRatio = st.cap > 0 ? carryFreeNow / st.cap : 0;

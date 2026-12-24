@@ -185,6 +185,26 @@ test('1-foot 3-hand concurrency and anti-pingpong locks', () => {
   );
   assert.equal(hrD.didWork, true);
   assert.equal(withdrewFromSrcCont, false);
+
+  // Case E (anti-rule 3, empty carry): estCarry === 0 harvests FIRST, sets harvestedSourceId,
+  // then executes the blockedContIds pv4Cheb branch without throwing and blocks withdraw from sc1.
+  let withdrewEmpty = false;
+  const emptyMiner = {
+    id: 'm2', name: 'm2', pos: {x: 31, y: 31, roomName: 'W1N1'},
+    body: ['work', 'carry'], store: makeStore(0, 50),
+    harvest: () => 0,
+    withdraw: (t) => { if (t.id === 'sc1') withdrewEmpty = true; return 0; },
+    transfer: () => 0,
+  };
+  const tcE = createTrafficContext([emptyMiner], 'W1N1');
+  const hrE = runCreepHandSlots(
+    emptyMiner, v4CreepStats(emptyMiner),
+    {sources: [src], drops: [], tombs: [], ruins: [], structs: [sCont], sites: [], ctrl, livingCreeps: [emptyMiner], mem: {harvestedEnergy: 0, deliveredSpawnEnergy: 0}},
+    genome, tcE, {creepTransfers: new Set()},
+  );
+  assert.equal(hrE.didWork, true);
+  assert.equal(hrE.didTake, false);
+  assert.equal(withdrewEmpty, false);
 });
 
 test('tug docking atomic swap and movePlan blocker conflict resolution', () => {
