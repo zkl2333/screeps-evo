@@ -28,8 +28,11 @@ import {
   assertSameScaleFinalists,
   buildWarmStartPopulation,
   computePromotionCounts,
+  evalBatch,
   getFunnelConfig,
   rankCandidates,
+  resolveKrebsSpawnCommand,
+  runPool,
 } from '../scripts/evolve.mjs';
 
 function makeStore(energy, cap) {
@@ -585,4 +588,101 @@ test('phase3 fixes: RCL1 guard, container zone & dead-site cooldown, saturation 
   assert.equal(ws.pop.length, 24);
   assert.deepEqual(ws.pop[0], prior);
   assert.notDeepEqual(ws.pop[1], prior);
+});
+
+test('128-core scheduler: resolveKrebsSpawnCommand pinning, flat (item,seed) concurrency, and empty guard', async () => {
+  // 1) Linux + tasksetAvailable + workerSlot=130, cpuCount=128 -> taskset -c 2 without duplicating --runner-threads
+  const pinned = resolveKrebsSpawnCommand(
+    '/opt/krebs',
+    ['bench', '--runner-threads', '1', '--seed', '3'],
+    {platform: 'linux', tasksetAvailable: true, pinCores: true, workerSlot: 130, cpuCount: 128},
+  );
+  assert.deepEqual(pinned, {
+    command: 'taskset',
+    args: ['-c', '2', '/opt/krebs', 'bench', '--runner-threads', '1', '--seed', '3'],
+  });
+  assert.equal(pinned.args.filter(a => a === '--runner-threads').length, 1);
+
+  const pinnedAddRT = resolveKrebsSpawnCommand(
+    '/opt/krebs',
+    ['bench', '--seed', '7'],
+    {platform: 'linux', tasksetAvailable: true, pinCores: true, workerSlot: 5, cpuCount: 128},
+  );
+  assert.deepEqual(pinnedAddRT, {
+    command: 'taskset',
+    args: ['-c', '5', '/opt/krebs', 'bench', '--seed', '7', '--runner-threads', '1'],
+  });
+
+  const pinnedEqRT = resolveKrebsSpawnCommand(
+    '/opt/krebs',
+    ['bench', '--runner-threads=1', '--seed', '7'],
+    {platform: 'linux', tasksetAvailable: true, pinCores: true, workerSlot: 1, cpuCount: 4},
+  );
+  assert.equal(pinnedEqRT.args.filter(a => String(a).startsWith('--runner-threads')).length, 1);
+
+  // macOS (darwin) and --no-pin-cores return raw krebsBin directly
+  const macCmd = resolveKrebsSpawnCommand(
+    '/opt/krebs',
+    ['bench'],
+    {platform: 'darwin', tasksetAvailable: true, pinCores: true, workerSlot: 3, cpuCount: 128},
+  );
+  assert.deepEqual(macCmd, {command: '/opt/krebs', args: ['bench', '--runner-threads', '1']});
+
+  const unpinned = resolveKrebsSpawnCommand(
+    '/opt/krebs',
+    ['bench'],
+    {platform: 'linux', tasksetAvailable: true, pinCores: false, workerSlot: 3, cpuCount: 128},
+  );
+  assert.deepEqual(unpinned, {command: '/opt/krebs', args: ['bench', '--runner-threads', '1']});
+
+  // 2) Flat 2D (3 items x 6 seeds) reaches in-flight concurrency = 18 and preserves seed & item order
+  const rng = createRng(2026);
+  const items = [10, 20, 30].map(idx => ({idx, weights: randomWeights(rng, 0.5, TOTAL_WEIGHTS)}));
+  const trainSeeds = [3, 2, 7, 11, 13, 17];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const seenSlots = new Set();
+  const seenBundles = [];
+  const results = await evalBatch(items, 200, 2, trainSeeds, 'test-world', null, 18, {
+    pinOpts: {platform: 'linux', tasksetAvailable: true, pinCores: true, cpuCount: 128},
+    evalRunner: async (bundle, seed, maxTicks, world, _wc, opts) => {
+      seenBundles.push(bundle);
+      seenSlots.add(opts.workerSlot);
+      inFlight++;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      // Earlier seeds finish slower than later seeds to prove ordering is not completion-order dependent
+      const delay = (trainSeeds.length - trainSeeds.indexOf(seed)) * 8;
+      await new Promise(r => setTimeout(r, delay));
+      inFlight--;
+      return {seed, score: seed * 10, fitness: seed * 10, cumProgress: seed, rcl: 1, errors: 0};
+    },
+  });
+  assert.equal(maxInFlight, 18, `Expected flat concurrency 18, got ${maxInFlight}`);
+  assert.equal(seenSlots.size, 18);
+  assert.equal(results.length, 3);
+  assert.deepEqual(results.map(r => r.idx), [10, 20, 30]);
+  for (const res of results) {
+    assert.deepEqual(res.runs.map(r => r.seed), trainSeeds, 'Per-candidate runs must stay in trainSeeds order');
+    assert.equal(res.stage, 2);
+    assert.equal(res.ticksEvaluated, 200);
+  }
+  assert.equal(new Set(seenBundles).size, 3, 'Each candidate bundle should be built once and reused across its seeds');
+
+  // 3) Empty items boundary safely returns []
+  const emptyRes = await evalBatch([], 200, 1, trainSeeds, 'test-world', null, 18, {
+    evalRunner: async () => { throw new Error('Should not be called for empty items'); },
+  });
+  assert.deepEqual(emptyRes, []);
+
+  // runPool surfaces first error immediately without running unstarted tasks
+  let started = 0;
+  await assert.rejects(
+    () => runPool([
+      async () => { started++; throw new Error('boom-0'); },
+      async () => { started++; await new Promise(r => setTimeout(r, 10)); },
+      async () => { started++; },
+    ], 1),
+    /boom-0/,
+  );
+  assert.equal(started, 1);
 });

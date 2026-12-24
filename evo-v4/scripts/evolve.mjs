@@ -4,9 +4,9 @@
  * (12,000 -> 25,000 ticks) with same-scale elite re-evaluation, blind-seed isolation,
  * and lossless checkpoint resume.
  */
-import {spawn} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
 import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
-import {tmpdir} from 'node:os';
+import {cpus, tmpdir} from 'node:os';
 import {dirname, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {
@@ -26,7 +26,15 @@ import {
 } from '../config.mjs';
 import {prepareWorldCache, writePatchedSnapshot} from './world-cache.mjs';
 
-const SCRATCH_ROOT = resolve(tmpdir(), 'screeps-evo-v4-tmp');
+function resolveScratchRoot() {
+  if (process.env.SCREEPS_EVO_TMP) return resolve(process.env.SCREEPS_EVO_TMP, 'screeps-evo-v4-tmp');
+  if (process.platform === 'linux' && existsSync('/dev/shm')) {
+    const shm = '/dev/shm/screeps-evo-v4-tmp';
+    try { mkdirSync(shm, {recursive: true}); return shm; } catch { /* fallback to tmpdir */ }
+  }
+  return resolve(tmpdir(), 'screeps-evo-v4-tmp');
+}
+const SCRATCH_ROOT = resolveScratchRoot();
 mkdirSync(SCRATCH_ROOT, {recursive: true});
 
 function parseArgs(argv) {
@@ -119,7 +127,16 @@ function tournamentPick(ranked, rng, k = 3) {
   return best;
 }
 
-function runOneEval(bundle, seed, maxTicks, world, worldCache) {
+function resolveKrebsSpawnCommand(krebsBin, args, {platform = process.platform, tasksetAvailable = false, pinCores = true, workerSlot = null, cpuCount = 1} = {}) {
+  const hasRT = args.some(a => a === '--runner-threads' || (typeof a === 'string' && a.startsWith('--runner-threads=')));
+  const krebsArgs = hasRT ? args.slice() : [...args, '--runner-threads', '1'];
+  if (pinCores && platform === 'linux' && tasksetAvailable && Number.isInteger(workerSlot) && workerSlot >= 0 && cpuCount > 1) {
+    return {command: 'taskset', args: ['-c', String(workerSlot % cpuCount), krebsBin, ...krebsArgs]};
+  }
+  return {command: krebsBin, args: krebsArgs};
+}
+
+function runOneEval(bundle, seed, maxTicks, world, worldCache, pinOpts = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
     const dir = mkdtempSync(resolve(SCRATCH_ROOT, 'run-'));
     const botFile = resolve(dir, 'main.js');
@@ -140,7 +157,8 @@ function runOneEval(bundle, seed, maxTicks, world, worldCache) {
       rmSync(dir, {recursive: true, force: true});
       return rejectPromise(err);
     }
-    const child = spawn(KREBS_BIN, args, {env: {...process.env, TMPDIR: dir}, stdio: ['ignore', 'pipe', 'pipe']});
+    const cmd = resolveKrebsSpawnCommand(KREBS_BIN, args, pinOpts);
+    const child = spawn(cmd.command, cmd.args, {env: {...process.env, TMPDIR: dir}, stdio: ['ignore', 'pipe', 'pipe']});
     let stdout = '', stderr = '';
     child.stdout.on('data', c => { stdout += c.toString('utf8'); });
     child.stderr.on('data', c => { stderr += c.toString('utf8'); });
@@ -163,20 +181,21 @@ function runOneEval(bundle, seed, maxTicks, world, worldCache) {
 }
 
 async function runPool(tasks, concurrency) {
+  if (!tasks.length) return [];
   const results = new Array(tasks.length);
   let next = 0, stopped = false, firstErr = null;
-  async function worker() {
+  async function worker(slot) {
     while (!stopped) {
       const idx = next++;
       if (idx >= tasks.length) return;
-      try { results[idx] = await tasks[idx](); } catch (err) {
+      try { results[idx] = await tasks[idx](slot); } catch (err) {
         if (!stopped) { stopped = true; firstErr = err; }
         return;
       }
     }
   }
   const ws = [];
-  for (let i = 0; i < Math.min(concurrency, tasks.length); i++) ws.push(worker());
+  for (let i = 0; i < Math.min(Math.max(1, concurrency), tasks.length); i++) ws.push(worker(i));
   await Promise.allSettled(ws);
   if (stopped) throw firstErr;
   return results;
@@ -234,14 +253,24 @@ function compactSummary(c) {
   };
 }
 
-async function evalBatch(items, ticks, stage, trainSeeds, world, worldCache, workers) {
-  const tasks = items.map(it => async () => {
-    const bundle = buildBotBundle(it.weights, {maxTicks: ticks});
-    const runs = [];
-    for (const seed of trainSeeds) runs.push(await runOneEval(bundle, seed, ticks, world, worldCache));
-    return {idx: it.idx, ...summarizeCandidate(it.weights, runs, stage, ticks)};
-  });
-  return runPool(tasks, workers);
+async function evalBatch(items, ticks, stage, trainSeeds, world, worldCache, workers, opts = {}) {
+  if (!items.length) return [];
+  const evalRunner = opts.evalRunner || runOneEval;
+  const pinOpts = opts.pinOpts || {};
+  const bundles = items.map(it => buildBotBundle(it.weights, {maxTicks: ticks}));
+  const numSeeds = trainSeeds.length;
+  const flatTasks = [];
+  for (let i = 0; i < items.length; i++) {
+    for (let s = 0; s < numSeeds; s++) {
+      const bundle = bundles[i], seed = trainSeeds[s];
+      flatTasks.push(workerSlot => evalRunner(bundle, seed, ticks, world, worldCache, {...pinOpts, workerSlot}));
+    }
+  }
+  const flatResults = await runPool(flatTasks, workers);
+  return items.map((it, i) => ({
+    idx: it.idx,
+    ...summarizeCandidate(it.weights, flatResults.slice(i * numSeeds, (i + 1) * numSeeds), stage, ticks),
+  }));
 }
 
 async function main() {
@@ -255,6 +284,10 @@ async function main() {
   const autoHorizon = !args['no-auto-horizon'];
   const fixedTicks = Number(args.ticks || MAX_TICKS);
   const workers = Math.max(1, Number(args.workers || 8));
+  const cpuCount = Math.max(1, cpus().length || 1);
+  const pinCores = !args['no-pin-cores'];
+  const tasksetAvailable = process.platform === 'linux' && pinCores && spawnSync('taskset', ['--version'], {stdio: 'ignore'}).status === 0;
+  const pinOpts = {platform: process.platform, tasksetAvailable, pinCores, cpuCount};
   const rngSeed = Number(args.seed || 20261224);
   const outPath = resolve(process.cwd(), args.out || resolve(PROJECT_ROOT, 'data/v4-phase2-pilot.json'));
   const ckptPath = resolve(process.cwd(), args['checkpoint-out'] || resolve(PROJECT_ROOT, 'data/v4-phase2-pilot-ckpt.json'));
@@ -298,6 +331,7 @@ async function main() {
     }
     const initF = getFunnelConfig(horizonMode, fixedTicks, autoHorizon);
     console.log(`[evo-v4] weights=${TOTAL_WEIGHTS} seeds=[${trainSeeds.join(',')}] pop=${popSize} gens=${gens} autoHorizon=${autoHorizon} mode=${horizonMode} rungs=[${initF.rung1},${initF.rung2},${initF.rung3}] workers=${workers}`);
+    console.log(`[evo-v4] scratch=${SCRATCH_ROOT} cpus=${cpuCount} pinCores=${pinCores} taskset=${tasksetAvailable}`);
 
     for (let gen = startGen; gen <= gens; gen++) {
       const gStart = Date.now();
@@ -319,17 +353,17 @@ async function main() {
       let finalNewcomers;
       if (useFunnel) {
         const {keep1, keep2} = computePromotionCounts(newcomerItems.length);
-        const r1 = await evalBatch(newcomerItems, funnel.rung1, 1, trainSeeds, world, worldCache, workers);
+        const r1 = await evalBatch(newcomerItems, funnel.rung1, 1, trainSeeds, world, worldCache, workers, {pinOpts});
         const promote1 = rankCandidates(r1).slice(0, keep1);
-        const r2 = await evalBatch(promote1, funnel.rung2, 2, trainSeeds, world, worldCache, workers);
+        const r2 = await evalBatch(promote1, funnel.rung2, 2, trainSeeds, world, worldCache, workers, {pinOpts});
         const promote2 = rankCandidates(r2).slice(0, keep2);
-        const r3 = await evalBatch(promote2, funnel.rung3, 3, trainSeeds, world, worldCache, workers);
+        const r3 = await evalBatch(promote2, funnel.rung3, 3, trainSeeds, world, worldCache, workers, {pinOpts});
         const byIdx = new Map(r1.map(c => [c.idx, c]));
         for (const c of r2) byIdx.set(c.idx, c);
         for (const c of r3) byIdx.set(c.idx, c);
         finalNewcomers = Array.from(byIdx.values());
       } else {
-        finalNewcomers = await evalBatch(newcomerItems, funnel.rung3, 3, trainSeeds, world, worldCache, workers);
+        finalNewcomers = await evalBatch(newcomerItems, funnel.rung3, 3, trainSeeds, world, worldCache, workers, {pinOpts});
       }
 
       let finalPool = validElites.concat(finalNewcomers);
@@ -348,7 +382,7 @@ async function main() {
         expandedThisGen = true;
         console.log(`[evo-v4] RCL >= 3 reached in gen ${gen}! Expanding horizon 12000 -> ${currentFinalTicks} and re-evaluating top ${elites} elites at same scale...`);
         const toReeval = ranked.slice(0, elites).map((c, i) => ({idx: i, weights: c.weights}));
-        const reevaled = await evalBatch(toReeval, currentFinalTicks, 3, trainSeeds, world, worldCache, workers);
+        const reevaled = await evalBatch(toReeval, currentFinalTicks, 3, trainSeeds, world, worldCache, workers, {pinOpts});
         totalErrors += reevaled.reduce((s, c) => s + (c.totalErrors || 0), 0);
         ranked = rankCandidates(reevaled);
         bestEver = {gen, ...compactSummary(ranked[0]), weights: ranked[0].weights};
@@ -425,7 +459,7 @@ async function main() {
   }
 }
 
-export {assertSameScaleFinalists, buildWarmStartPopulation, computePromotionCounts, getFunnelConfig, rankCandidates};
+export {assertSameScaleFinalists, buildWarmStartPopulation, computePromotionCounts, evalBatch, getFunnelConfig, rankCandidates, resolveKrebsSpawnCommand, runPool};
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch(err => {
