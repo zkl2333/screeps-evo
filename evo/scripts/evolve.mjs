@@ -32,6 +32,7 @@ import {
   loadCheckpoint,
   saveCheckpoint,
   seedPopulationFromWarmStart,
+  validateWeights,
   widenWeights,
 } from '../src/checkpoint.js';
 import {
@@ -417,15 +418,36 @@ async function main() {
     immigrants = Math.min(ckImm, Math.max(0, population - elites - 1));
     rngSeed = ckpt.config?.rngSeed ?? rngSeed;
     rng = createRng(rngSeed, ckpt.rngState ?? null);
-    pop = ckpt.population.map(w => w.slice());
+    const expectedGeneLen = netWeightCount(topology) + GENE_COUNT;
+    const oldLens = new Set();
+    let expandedCount = 0;
+    pop = ckpt.population.map((w, idx) => {
+      try {
+        validateWeights(w, topology);
+      } catch (err) {
+        throw new Error(`Invalid resume checkpoint population[${idx}]: ${err.message}`);
+      }
+      if (w.length < expectedGeneLen) {
+        oldLens.add(w.length);
+        expandedCount++;
+        const padded = w.slice();
+        while (padded.length < expectedGeneLen) padded.push(0);
+        return padded;
+      }
+      return w.slice();
+    });
+    if (expandedCount > 0) {
+      console.log(
+        `[evo] 续训种群策略基因扩维：${expandedCount}/${pop.length} 个个体由旧长度 [${[...oldLens].sort((a, b) => a - b).join(',')}] 尾部补 0 对齐至 ${expectedGeneLen}（MLP+${GENE_COUNT} 基因）`
+      );
+    }
     startGen = (ckpt.generation || 0) + 1;
     history = Array.isArray(ckpt.history) ? ckpt.history : [];
     gen1Typical = ckpt.gen1Typical ?? null;
     const ckWorld = ckpt.world ?? ckpt.config?.world ?? DEFAULT_WORLD;
     const ckMaxTicks = ckpt.maxTicks ?? MAX_TICKS;
     const ckTrainSeeds = extractTrainSeeds(ckpt, defaultTrainSeeds);
-    const expectedGeneLen = netWeightCount(topology) + GENE_COUNT;
-    const popLenChanged = ckpt.population.some(w => !Array.isArray(w) || w.length !== expectedGeneLen);
+    const popLenChanged = expandedCount > 0;
     const ckGeneMeta = ckpt.geneCount ?? ckpt.carriedMeta?.geneCount ?? ckpt.config?.geneCount ?? null;
     const sameGeneCount = !popLenChanged && (ckGeneMeta === null || ckGeneMeta === GENE_COUNT);
     const sameRunConfig = ckWorld === world && ckMaxTicks === maxTicks && Array.isArray(ckTrainSeeds)
@@ -494,9 +516,10 @@ async function main() {
   const mlpWeightCount = netWeightCount(topology);
   const wCount = mlpWeightCount + GENE_COUNT;
   pop = pop.map(w => {
+    validateWeights(w, topology);
     const tail = w.slice(mlpWeightCount);
     while (tail.length < GENE_COUNT) tail.push(0);
-    return w.slice(0, mlpWeightCount).concat(tail.slice(0, GENE_COUNT));
+    return w.slice(0, mlpWeightCount).concat(tail);
   });
 
   const useTwoStage = stage1Ticks > 0 && stage1Ticks < maxTicks && stage1Keep < population;

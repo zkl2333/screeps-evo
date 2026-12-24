@@ -265,14 +265,31 @@ describe('反例 3：27 基因旧权重（1106）--warm-start 与 --resume 无�
         '--out', outR, '--checkpoint-out', ckptOutR,
       ], {env: {...process.env, KREBS_BIN: mock}, encoding: 'utf8'});
       assert.equal(r1.status, 0, r1.stderr);
+      assert.match(r1.stdout, /续训种群策略基因扩维：2\/2 个个体由旧长度 \[1106\] 尾部补 0 对齐至 1108/);
       assert.match(r1.stdout, /基因长度\/版本变更/);
       const resCkpt = JSON.parse(readFileSync(ckptOutR, 'utf8'));
       assert.equal(resCkpt.generation, 4);
       assert.equal(resCkpt.geneCount, 29);
       assert.equal(resCkpt.history.length, 4, '保留历史曲线并追加第 4 代');
       assert.ok(resCkpt.population.every(w => w.length === MLP_COUNT + 29));
+      assert.deepEqual(resCkpt.population[0].slice(MLP_COUNT + 27), [0, 0], '续训后精英尾补的 28/29 基因初始化为 0');
       const resOut = JSON.parse(readFileSync(outR, 'utf8'));
+      assert.equal(resOut.best.weights.length, MLP_COUNT + 29);
+      assert.deepEqual(resOut.best.weights.slice(MLP_COUNT + 27), [0, 0]);
       assert.equal(resOut.best.meanScore, 12345, '旧 999999 分 globalBest 必须被失效重评');
+
+      // 非法长度（1102）和超长（1110）必须明确报错拒绝，不能静默截断或放行
+      for (const badLen of [MLP_COUNT + 23, MLP_COUNT + 31]) {
+        const badCkpt = {...ckpt27, population: [new Array(badLen).fill(0), new Array(badLen).fill(0)]};
+        const badPath = join(dir, `ckpt-bad-${badLen}.json`);
+        writeFileSync(badPath, JSON.stringify(badCkpt));
+        const rBad = spawnSync('node', [
+          EVOLVE_SCRIPT, '--resume', badPath, '--gens', '4', '--no-world-cache',
+          '--out', join(dir, `out-bad-${badLen}.json`), '--checkpoint-out', join(dir, `ck-bad-${badLen}.json`),
+        ], {env: {...process.env, KREBS_BIN: mock}, encoding: 'utf8'});
+        assert.notEqual(rBad.status, 0, `非法/超长断点 len=${badLen} 必须非零退出`);
+        assert.match(rBad.stderr, /Invalid resume checkpoint population\[0\].*mismatch/i);
+      }
 
       const wsPath = join(dir, 'champ27.json');
       const outW = join(dir, 'out-ws.json');
