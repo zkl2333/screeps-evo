@@ -50,6 +50,15 @@ export const SEEDS = {
 SEEDS.blinds = [SEEDS.blind, SEEDS.extraBlind];
 export const ALL_SEEDS = [...SEEDS.train, ...SEEDS.blinds];
 
+// 6 图扩展训练集：保留原 3 图 [3, 2, 7]，新增 5 / 10 / 13（地形与矿点经 krebs tick-0 快照全量导出实测，
+// 全程未触碰盲测种子 11 / 19；仅作多图推荐预设，默认 SEEDS.train 仍为 [3, 2, 7]）。
+export const EXTENDED_TRAIN_SEEDS = [
+  ...SEEDS.train.map(s => ({...s})),
+  {seed: 5, label: '训练图 4（Seed 5）', shortLabel: '训练图 4 · Seed 5', desc: '3x3 世界 · 单矿贴控极近（矿距控制器 4 格/距出生点 9 格）+ 0% 沼泽极开阔、低墙 26.6%、邻矿东 1/南 2'},
+  {seed: 10, label: '训练图 5（Seed 10）', shortLabel: '训练图 5 · Seed 10', desc: '3x3 世界 · 双矿贴出生点（距出生点 4/5 格）但远离控制器（21/24 格）+ 55.4% 超高墙迷宫、沼泽 5.96%、邻矿东 2/南 1'},
+  {seed: 13, label: '训练图 6（Seed 13）', shortLabel: '训练图 6 · Seed 13', desc: '3x3 世界 · 近控（出生点距控 9 格）高沼泽 19.8% 低墙 24.8% + 一近控矿（距控 5 格）一远控矿（距控 25 格）非对称双矿'},
+];
+
 // Official Screeps controller upgrade thresholds (progress needed to go from level L to L+1)
 export const RCL_UPGRADE_COST = {
   1: 200,

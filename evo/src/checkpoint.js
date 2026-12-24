@@ -315,3 +315,32 @@ export function loadCheckpoint(filePath) {
   const raw = readFileSync(filePath, 'utf8');
   return JSON.parse(raw);
 }
+
+/**
+ * Extract ordered trainSeeds metadata from a checkpoint / evolution archive, or fallback when absent.
+ */
+export function extractTrainSeeds(data, fallback = null) {
+  if (!data || typeof data !== 'object') return Array.isArray(fallback) ? fallback.slice() : fallback;
+  const candidates = [data.trainSeeds, data.meta?.trainSeeds, data.config?.trainSeeds, data.carriedMeta?.trainSeeds];
+  for (const c of candidates) {
+    if (Array.isArray(c) && c.length > 0 && c.every(s => Number.isInteger(s))) return c.slice();
+  }
+  return Array.isArray(fallback) ? fallback.slice() : fallback;
+}
+
+/**
+ * Describe why carried elite cache metadata cannot be reused on the current run (null when compatible).
+ */
+export function describeTrainMetaMismatch(prevMeta, currentMeta) {
+  if (!prevMeta || typeof prevMeta !== 'object') {
+    return '断点缺少 carriedMeta（无法证明旧精英分数来自当前图集/世界/tick），放弃直通并强制重评';
+  }
+  const diffs = [];
+  if (prevMeta.world !== currentMeta.world) diffs.push(`world ${prevMeta.world} -> ${currentMeta.world}`);
+  if (prevMeta.maxTicks !== currentMeta.maxTicks) diffs.push(`maxTicks ${prevMeta.maxTicks} -> ${currentMeta.maxTicks}`);
+  const a = Array.isArray(prevMeta.trainSeeds) ? prevMeta.trainSeeds : [];
+  const b = Array.isArray(currentMeta.trainSeeds) ? currentMeta.trainSeeds : [];
+  const sameSeeds = a.length === b.length && a.every((v, i) => v === b[i]);
+  if (!sameSeeds) diffs.push(`trainSeeds [${a.join(',')}] -> [${b.join(',')}]`);
+  return diffs.length ? diffs.join('；') : null;
+}

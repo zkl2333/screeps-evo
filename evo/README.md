@@ -45,7 +45,9 @@ evo/
 │   ├── commander-bot.js             # 双通道总指挥运行时（统一 trafficCtx 单 tick 末尾 flushTraffic）
 │   └── checkpoint.js                # 权重/断点读写、热启动、无损扩维（1079/1101/1104/1106 兼容）
 ├── scripts/
-│   ├── evolve.mjs                   # 两段式并行纯白板进化训练
+│   ├── evolve.mjs                   # 两段式并行进化训练（--seeds 多图、精英直通、世界快照缓存）
+│   ├── evo-options.mjs              # --seeds 正整数/去重/盲测隔离校验纯函数
+│   ├── world-cache.mjs              # krebs tick-0 快照预生成、users.code 段级替换与临时目录生命周期清理
 │   ├── run-v3-step3-benchmarks.mjs  # v3-step3 冠军归档、确定性核验与四代历史 git ref 原运行时只读交叉核验
 │   ├── record-replays.mjs           # 录制 6 场 2D 回放数据（逐场 errors=0 硬校验）
 │   └── build-report.mjs             # 构建离线单文件 report.html（<1.5MB）
@@ -56,7 +58,8 @@ evo/
 │   ├── evo.test.mjs                 # v1/v2 兼容、计分与不变量单测
 │   ├── v3-step1.test.mjs            # v3-step1 逆向反例单测
 │   ├── v3-step2.test.mjs            # v3-step2 死按钮/断代、蓄力锁、确定性与算子单测
-│   └── v3-step3.test.mjs            # v3-step3 槽位隔离/寻路换挡/对穿让道/双槽并发/续命回收护栏反例单测
+│   ├── v3-step3.test.mjs            # v3-step3 槽位隔离/寻路换挡/对穿让道/双槽并发/续命回收护栏反例单测
+│   └── multiseed-speedup.test.mjs   # --seeds 盲测隔离/参数校验/跨图续训重评/快照生命周期反例单测
 └── report.html                      # 离线交互式进化曲线与 2D 动画回放画布（内嵌回放隔帧抽样保 `<1.5MB`，磁盘回放仍为完整 50t）
 ```
 
@@ -83,6 +86,90 @@ npm run report
 ```
 
 所有 npm script 的默认输入/输出均只指向 `data/v3-step3-evolution.json`、`data/v3-step3-benchmarks.json` 与 `checkpoints/v3-step3-champion.json`；历史 `v2`、`v3-step1`、`v3-step2` 的权重、进化数据与 benchmark 文件仅作只读归档保留（不再保留任何会写入历史归档的 `evolve:v3-step2` / `benchmarks:v3-step2` 或 `run-v3-step2-benchmarks.mjs`），跨代原运行时复核统一由 `npm run benchmarks` 通过历史 git ref 执行。
+
+## 多图训练（`--seeds`）与世界快照缓存 / 纯执行提速准备包
+
+### 1. `--seeds` 多图训练与盲测隔离
+
+- 默认不传 `--seeds` 时，训练集仍严格为 `[3, 2, 7]`（`SEEDS.train` 不变），`elites` / `immigrants` 默认仍为 `EVO_CONFIG.elites` / `EVO_CONFIG.immigrants`。
+- `--seeds <s1,s2,...>` 支持任意有序正整数训练图列表（如 `--seeds 3,2,7,5,10,13`）。明确拒绝：非正整数（`0`、`-1`、小数、`abc`）、空列表、重复种子；**默认拒绝包含盲测种子 `11` 或 `19`**，报错说明盲测隔离，仅显式传 `--allow-blind-seed` 才放行（日常训练禁用）。
+- `checkpoint` 与进化输出 JSON（`meta.trainSeeds`、顶层 `trainSeeds` 及 `config.trainSeeds`）均记录有序 `trainSeeds` 数组。
+- **续训防混分契约**：`--resume` 未显式传 `--seeds` 时沿用断点 `trainSeeds`；若当前 `trainSeeds`（或 `world` / `maxTicks`）与断点 `carriedMeta` 不一致（或缺失 `carriedMeta`），`resolveCarriedElites` 自动拒绝旧直通缓存并打印明确提示，全部个体在新图集重新评测，绝不把旧 3 图均分与新 6 图均分混排。同配置续训仍可正常命中精英直通。
+- `--elites <n>`、`--immigrants <n>` 支持 CLI 覆盖（方便 `pop=40~48` 大种群调参）。
+- `EXTENDED_TRAIN_SEEDS`（`config.mjs` 导出）提供 6 图差异化预设 `[3, 2, 7, 5, 10, 13]`，全部特征来自 `krebs` tick-0 快照 + `export` 全量地形/矿点实测（探测全程未触碰 11 / 19）；`--help` 内附 6 图推荐命令与特征说明。
+
+### 2. krebs 世界快照复用的真实机制（源码核查 + 实测结论）
+
+直接核查 krebs `crates/server/src/bench.rs` 与实测发现两个关键事实：
+
+1. `bench --save <dir>` 保存的是**该次 bench 结束时刻**的世界（含已运行 tick 与 Bot Memory/code）；因此预生成世界快照必须用 `--ticks 0 --warmup 0` 生成初始世界（内部 `Game.time` 起始为 1，与正常从第 1 tick 起跑一致）。
+2. 当传入 `--load <dir>` 时，`bench` 分支直接加载快照内 `users.code` 运行，**会忽略 `--bot` 里的新代码**（若直接把多组个体 `--bot` 指向快照跑，所有个体都会执行造快照时的模板代码）。
+
+本仓库的安全复用方式（`scripts/world-cache.mjs`）：
+
+- 进程启动时按当前 `trainSeeds` 并发预生成一次 `--ticks 0` 快照到本次会话私有临时目录（`SCRATCH_ROOT/evo-session-*` 下），校验 `CHITINW\x01` 段结构与唯一占位 Bot 字符串槽位并预切片缓存。
+- krebs `persist::load` 对已有 `world.bin` 是纯只读（实测并发 4 进程同时 `--load` 同一目录后文件 SHA-256 与目录文件列表完全不变，无锁冲突、无脏写）。
+- 每次评估从共享只读模板 Buffer 生成该个体 `bundle` 源码的段级替换副本（仅更新该段 `len` 与 `crc32`，其余段字节原样保留），写入该次运行独立目录 `run-*/snap/world.bin` 后用 `--load` 运行；共享预生成模板目录永不写入。
+- 同一新个体同一阶段只 `buildBotBundle` 一次、落盘一个 `main-<i>.js` 文件供其所有 `trainSeeds` 复用；盲测终考图（非 `trainSeeds`）自动回退纯 `--world --seed` 造图。
+- 会话临时根目录在 `try/finally` 中彻底清理，并由 `guardTempDirCleanup` 兜底未捕获异常、`process.exit`、`SIGINT` / `SIGTERM`；目录中途被删或模板缺失时 `getTemplate` 返回 `null` 自动回退 fresh 模式。传 `--no-world-cache` 完全关闭预生成与 `--load`，用于 A/B 对照。
+
+### 3. 纯执行提速取舍（先亮实测占比，只做实测收益显著且干净的优化）
+
+本地真实 `krebs` 剖析（v3-step3 冠军权重，`3x3` Seed 3）实测占比：
+
+- 单局 `4,500t` 总墙钟约 `4.56s` vs `measured` 纯仿真 `4.37s`（进程启动 + 造图 + 收尾差值约 `0.19s/局`，占单局墙钟 ~4.2%）；单局 `10,000t` 总墙钟约 `10.28s` vs `measured` `10.10s`（差值约 `0.18s/局`，占 ~1.8%）。
+- `measured` 内部：P1 用户运行阶段约占 `80–82%`，P3 房间处理约 `15–16.5%`；其中 `JS tick` 约 `0.78 ms/tick`（`player loop` 约 `0.57 ms/tick`、`input parse` 约 `0.10 ms/tick`、`Game setup` 约 `0.08 ms/tick`）。但进一步用 `CHITIN_JS_PROFILE` 采样可见大头在 krebs 引擎侧原生/跨 realm 开销（`driver/path-finder.js` 的 `PathFinder.search` 与 `fromWorldPosition` 合计 ~25% 样本、引擎 `defineGameObjectProperties` 属性 getter ~12.6% 自耗时、宿主 `prelude` 的 `merge`/`pristine` ~11%），Bot 自有循环中的可消除分配占比有限。
+- 诚实取舍：曾验证 `CostMatrix` 底图克隆、减少 `store` getter 重复读取等 Bot JS 微调，4 轮交叉串行 `measured` 实测仅变化约 `0.9%`（落在 `10.00–10.19s` 正常波动内，非显著收益）。按「只做实测收益显著且干净简洁的提速」原则，**全部还原这些 Bot 运行时改动**（`traffic.js` / `commander-bot.js` / `worker-roles.js` / `energy-flow.js` 等保持基线原样），因此打包出的 Bot JS 与基线**字节级完全一致**，从根上保证策略/寻路/随机行为 0 变化。
+- 真正实测显著的纯执行提速来自 `evolve.mjs` 调度层：
+  1. **世界快照缓存（默认开，`--no-world-cache` 可关）**：把每局重复触发的全图造图（内部还会按 `logical_cores()` 起并行池）替换为预生成 tick-0 快照的单线程加载；本地 8 并发训练段实测显著缩短（数值见下方实测章节）。
+  2. **按个体单次 bundle 落盘**：每个个体每个阶段只组装一次 bundle 并只写一份 `main-<i>.js` 供其全部 `trainSeeds` 并发只读复用（消除原先每局重复 `mkdtempSync` + 写 ~135KB `main.js` 的磁盘写入）。
+  3. **保留 `--console` 与默认内存参数**：核查 krebs 源码确认 `EVO_END:` 是 Bot 通过 `console.log` 输出的，不传 `--console` 会丢失 `EVO_END:`（`lp.print_console` 控制），因此保留 `--console`；实测单次运行仅输出少量汇总行，序列化开销可忽略；`--max-memory-mb` 默认 4096MB 对单 bot 已充足且不改仿真行为，未做无收益改动。
+
+### 4. 本地真实环境实测记录（macOS · 10 逻辑核 / 16GB · krebs `aa23da4` 构建）
+
+#### 4.1 10,000 tick 行为等价铁律核验（真实 krebs）
+
+对象：现役 v3-step3 冠军权重 + 固定种子生成的随机个体（`rngSeed=20261225`），各跑 Seed `3 / 2 / 7` 满 `10,000 tick`，共 18 局（每组 6 局并发跑）。对比模式：`HEAD 原 bundle + 无快照`、`当前 bundle + --no-world-cache`、`当前 bundle + 世界快照缓存全开`。
+
+- 当前打包出的 Bot JS 与 `HEAD` 字节级完全一致（`bundleIdentical = true`）。
+- 6 组全部满足 `rcl / progress / cumProgress / score / rcl2Tick / rcl3Tick / rcl4Tick / rcl5Tick` 100% 精确一致，且 `EVO_END` **其余全部字段（除墙钟 `wallSec`）也 0 差异**（`otherFieldDiffs = []`）。
+- 共享预生成快照目录的 `world.bin` SHA-256 在所有并发跑完后与开跑前完全一致（只读无脏写）；结束后缓存目录与逐局临时目录 0 残留（`eqCacheDirCleaned = true`、`leftoverRunDirs = 0`）。
+
+| 个体 / 训练 Seed | 终态 RCL | progress | cumProgress | score | R2 tick | R3 tick | R4/R5 tick | 无快照与有快照一致性 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 冠军 / Seed 3 | 2 | 21,126 | 21,326 | 21,747.95 | 1,561 | — | — / — | 完全一致 |
+| 冠军 / Seed 2 | 3 | 4,067 | 49,267 | 57,760.8 | 1,404 | 9,328 | — / — | 完全一致 |
+| 冠军 / Seed 7 | 2 | 38,215 | 38,415 | 38,848.9 | 1,322 | — | — / — | 完全一致 |
+| 随机个体 / Seed 3 | 1 | 0 | 0 | 0 | — | — | — / — | 完全一致 |
+| 随机个体 / Seed 2 | 2 | 911 | 1,111 | 1,422.1 | 3,778 | — | — / — | 完全一致 |
+| 随机个体 / Seed 7 | 2 | 1,695 | 1,895 | 2,219.25 | 3,515 | — | — / — | 完全一致 |
+
+此外 3 组端到端 A/B 微缩进化（`pop=8, gens=1, ticks=10000, stage1-ticks=4500, stage1-keep=4, seeds=3,2,7, workers=8`）之间：`best.weights`、`best.trainRuns` 全字段、3 场盲测结果也 **100% 完全相同**，`totalErrors` 均为 `0`。
+
+#### 4.2 8 核真实提速对照（微缩负载：`pop=8, gens=1, ticks=10000, stage1-ticks=4500, stage1-keep=4, seeds=3,2,7, workers=8`）
+
+| 运行模式 | 训练循环墙钟（含各自预生成前到训练末 `wallToTrainEnd`） | 预生成一次性耗时 | `meta.trainWallSec`（纯训练循环） | `meta.totalWallSec`（含 3 场盲测尾部） | 训练段相对基线 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 改动前基线（`HEAD` 原代码） | 50.78s | 0s | —（原代码未记录） | 106.91s | — |
+| 新代码 `--no-world-cache`（关快照，单次 bundle 落盘） | 50.40s | 0s | 50.38s | 106.70s | 训练段 -0.75%（噪声级） |
+| 新代码全开优化（世界快照缓存 + 单次 bundle 落盘） | 46.02s | 0.48s（已含在左列） | 45.51s | 102.28s | 训练循环 **-9.64%**（对比 `--no-world-cache`），进程起到训练末 **-9.37%** |
+
+- 总微缩墙钟 `106.91s → 102.28s`（**-4.33%**）。总墙钟提升幅度小于训练段，原因是微缩负载末尾固定串行跑 3 场盲测（`10k + 10k + 15k`，约 56s）占了一半墙钟且盲测刻意不使用快照缓存；正式多代大进化中盲测尾部占比极小。
+- 纯 `krebs` 10,000t 8 进程并发批对照（默认 krebs 参数、不含 Node 进化器）：fresh 两批墙钟 `28.78s / 29.33s`（均 `29.06s`）vs `--load` 快照批 `27.71s / 27.66s`（均 `27.68s`，**-4.71%**）；批内单局平均 `measured` 纯仿真时间几乎不变（`18.31s → 18.28s`），证实省的确实是启动 + 造图而非改变了仿真。
+
+#### 4.3 换算成都 128 核 6 图大进化预估（透明模型与假设区间）
+
+参考大进化配置：`trainSeeds` 6 图、`pop=48, elites=8, immigrants=6, gens=16, stage1-ticks=4500, stage1-keep=8, maxTicks=10000, workers=128`：
+- 训练总局数 = Stage 1 `288 + 15×240 = 3,888` 局（4,500t）+ Stage 2 `16×48 = 768` 局（10,000t）= **4,656 局**，总训练仿真 **25,176,000 tick**（预生成 6 图快照一次性约 `1s` 可忽略）。
+- 换算方法：用本地 8 并发实测吞吐外推 128 核（128 × 并行利用率 × 单 worker 有效 tick/s 得基线聚合吞吐 `A`），基线训练墙钟 `T0 = 25,176,000 / A`；优化后按本地实测训练循环耗时比 `0.903`（-9.7%）及保守半收益（-4.85%）两档给出节省时间：
+
+| 单 worker 有效吞吐假设（对应负载密度）与并行利用率 | 基线聚合吞吐 | 基线训练墙钟预估 | 优化后训练墙钟（本地等比 -9.7%） | 节省时间（本地等比 / 保守半收益 -4.85%） |
+| --- | ---: | ---: | ---: | ---: |
+| 546 ticks/s（本地早期 8 并发实测均效），利用率 75% | 52,416 ticks/s | 480s（8.0 分钟） | 434s | **46.6s / 23.3s** |
+| 342.5 ticks/s（v3-step3 历史大混合负载单核均效），利用率 80% | 35,072 ticks/s | 718s（12.0 分钟） | 648s | **69.6s / 34.8s** |
+| 250 ticks/s（后期高密度兵力慢 tick 档），利用率 75% | 24,000 ticks/s | 1,049s（17.5 分钟） | 947s | **101.8s / 50.9s** |
+
+> 如实说明外推边界：以上假设成都 128 核每核速度与本机单核相近且 128 并发未受内存带宽限制（128 进程内存占用按 ~150–200MB/进程估约 20–26GB）。本地训练段 ~9.7% 收益高于单局串行 `wall-measured` 差值（~0.18s）的理论比例，推测来自消除了并发启动时 krebs 按 `logical_cores()` 创建的 mapgen 并行池争用；成都 CPU 型号/核数不同，实际收益可能落在 **4.8%–9.7% 训练段比例**之间，建议上 128 核前用 `--no-world-cache` 先跑 1 代 A/B 快速确认真实保留率。
 
 ## v3-step3 实测战报（纯物理执行底座 · 27 基因 · 精英直通两段式 · 双盲测）
 
