@@ -9,9 +9,7 @@
   },
   "scripts": {
     "evolve": "node scripts/evolve.mjs --world 3x3 --pop 20 --gens 16 --workers 8 --ticks 10000 --stage1-ticks 4500 --stage1-keep 6 --out data/v3-step3-evolution.json",
-    "evolve:v3-step2": "node scripts/evolve.mjs --world 3x3 --pop 20 --gens 16 --workers 8 --ticks 10000 --stage1-ticks 3800 --stage1-keep 6 --out data/v3-step2-evolution.json",
     "benchmarks": "node scripts/run-v3-step3-benchmarks.mjs --input data/v3-step3-evolution.json",
-    "benchmarks:v3-step2": "node scripts/run-v3-step2-benchmarks.mjs --input data/v3-step2-evolution.json",
     "replays": "node scripts/record-replays.mjs --input data/v3-step3-evolution.json --world 3x3 --ticks 10000 --sample-every 50",
     "replay": "npm run replays",
     "report": "node scripts/build-report.mjs",

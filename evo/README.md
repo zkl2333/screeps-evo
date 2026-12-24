@@ -31,7 +31,7 @@
 ```text
 evo/
 ├── config.mjs                       # 拓扑/动作单一真源、纯 computeScore（未改）、神经元交叉/变异与打包组装
-├── package.json                     # 标准 npm scripts（默认对齐 v3-step3，保留 :v3-step2 显式命令）
+├── package.json                     # 标准 npm scripts（默认对齐 v3-step3，历史轮次无独立写入脚本）
 ├── src/
 │   ├── action-mask.js               # 双通道物理合法集、主房矿坑容量过滤、续命候选护栏（纯函数）
 │   ├── traffic.js                   # 精确疲劳地形耗时、tierKey 路径缓存、双阶段交通解算、槽位锁与定向方向计算
@@ -46,8 +46,7 @@ evo/
 │   └── checkpoint.js                # 权重/断点读写、热启动、无损扩维（1079/1101/1104/1106 兼容）
 ├── scripts/
 │   ├── evolve.mjs                   # 两段式并行纯白板进化训练
-│   ├── run-v3-step3-benchmarks.mjs  # v3-step3 冠军归档、确定性核验、v2/step1/step2 原运行时同图对照
-│   ├── run-v3-step2-benchmarks.mjs  # v3-step2 历史基准脚本（保留归档）
+│   ├── run-v3-step3-benchmarks.mjs  # v3-step3 冠军归档、确定性核验与四代历史 git ref 原运行时只读交叉核验
 │   ├── record-replays.mjs           # 录制 6 场 2D 回放数据（逐场 errors=0 硬校验）
 │   └── build-report.mjs             # 构建离线单文件 report.html（<1.5MB）
 ├── checkpoints/                     # v1/v2/v3-step1/v3-step2 只读归档 + v3-step3-champion.json
@@ -83,7 +82,7 @@ npm run replays
 npm run report
 ```
 
-所有 npm script 的默认输入/输出均只指向 `data/v3-step3-evolution.json`、`data/v3-step3-benchmarks.json` 与 `checkpoints/v3-step3-champion.json`；历史 `v2`、`v3-step1`、`v3-step2` 的权重、进化数据与 benchmark 文件仅作只读归档保留。
+所有 npm script 的默认输入/输出均只指向 `data/v3-step3-evolution.json`、`data/v3-step3-benchmarks.json` 与 `checkpoints/v3-step3-champion.json`；历史 `v2`、`v3-step1`、`v3-step2` 的权重、进化数据与 benchmark 文件仅作只读归档保留（不再保留任何会写入历史归档的 `evolve:v3-step2` / `benchmarks:v3-step2` 或 `run-v3-step2-benchmarks.mjs`），跨代原运行时复核统一由 `npm run benchmarks` 通过历史 git ref 执行。
 
 ## v3-step3 实测战报（纯物理执行底座 · 27 基因 · 精英直通两段式 · 双盲测）
 
