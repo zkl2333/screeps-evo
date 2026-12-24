@@ -109,7 +109,8 @@ function getSpawnChannelInfo(info, deps) {
   const reachableCap = computeReachableCap(energyAvail, energyCap, info.localWorkers);
   const options = [];
   const pushBody = (action, role, budget, target = null) => {
-    const body = deps.buildBodyFromRecipe(role, budget, policy.recipes[role] || {});
+    const allowZeroMove = typeof deps.canSpawnZeroMove === 'function' ? deps.canSpawnZeroMove(role, policy, info) : false;
+    const body = deps.buildBodyFromRecipe(role, budget, policy.recipes[role] || {}, allowZeroMove ? {allowZeroMove: true} : undefined);
     if (!body) return;
     options.push({action, role, body, cost: deps.bodyCost(body), target});
   };

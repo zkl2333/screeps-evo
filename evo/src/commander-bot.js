@@ -81,6 +81,8 @@ function __initMemory(outSize) {
   if (mem.pendingSpawnAction === undefined) mem.pendingSpawnAction = null;
   if (mem.pendingSpawnUntil === undefined) mem.pendingSpawnUntil = 0;
   if (!mem.siteZeroSince || typeof mem.siteZeroSince !== 'object') mem.siteZeroSince = {};
+  if (mem.zeroMoveSpawned === undefined) mem.zeroMoveSpawned = 0;
+  if (mem.pullActions === undefined) mem.pullActions = 0;
   return mem;
 }
 
@@ -340,11 +342,14 @@ module.exports.loop = function () {
   if (!spawn.spawning) {
     const rStats = mem.remotes.length > 0 ? __remoteStats(mem, creeps, spawn) : [];
     const localWorkers = roleCounts.harvester + roleCounts.hauler + roleCounts.upgrader + roleCounts.builder;
+    const activeHaulerCount = creeps.filter(c => !c.spawning && c.memory.role === 'hauler' && __countCreepPart(c, MOVE) > 0 && (!c.room || c.room.name === room.name)).length;
+    const hasUpgradeSupply = Boolean(upgradeContainer || (policy.upgradeDeliveryBias > 0.15));
     const spawnChannel = getSpawnChannelInfo({
       energyAvail, energyCap, localWorkers, creepsCount: creeps.length, sitesCount: sites.length,
       repairTargetsCount: repairContainers.length + repairRoads.length, remotesCount: mem.remotes.length, rStats, policy,
       homeMinerSaturated: isHomeMinerSaturated(homeMinerStats),
-    }, {buildBodyFromRecipe, selectRemoteAssignment, bodyCost: geneBodyCost});
+      activeHaulerCount, isBootstrap: activeHaulerCount === 0 || localWorkers < 2, hasUpgradeSupply,
+    }, {buildBodyFromRecipe, canSpawnZeroMove, selectRemoteAssignment, bodyCost: geneBodyCost});
     const chosen = selectLockedSpawnAction({
       logits, options: spawnChannel.options, mem, gameTime: Game.time,
       patienceTicks: policy.spawnPatience, tau: policy.actionTemp, seed,
@@ -359,9 +364,10 @@ module.exports.loop = function () {
         const entry = mem.remotes.find(e => e.name === opt.target);
         if (entry) creepMem.si = __pickSourceSlotIndex(entry, creeps);
       }
-      if (opt.role === 'harvester') {
+      if (opt.role === 'harvester' || opt.role === 'upgrader') {
         const carrierCount = creeps.filter(c => c.store.getCapacity && c.store.getCapacity() > 0).length;
-        body = ensureBootstrapBody(body, energyAvail, {haulerCount: roleCounts.hauler, carrierCount, unfilledCount: unfilled.length});
+        const forceMove = opt.role === 'upgrader' ? !hasUpgradeSupply : false;
+        body = ensureBootstrapBody(body, energyAvail, {haulerCount: activeHaulerCount, carrierCount, unfilledCount: unfilled.length, forceMove});
       }
       const cost = bodyCost(body);
       if (cost > 0 && energyAvail >= cost) {
@@ -372,9 +378,10 @@ module.exports.loop = function () {
           spawnedThisTick = true;
           mem.seq++;
           mem.spawnsByAction[chosen.action]++;
+          if (genePartCount(body, MOVE) === 0) mem.zeroMoveSpawned++;
           mem.pendingSpawnAction = null;
           mem.pendingSpawnUntil = 0;
-          if (__CFG.record) console.log('R_EVT:' + JSON.stringify({t: Game.time, k: 'spawn', a: chosen.action, r: opt.role, b: body.length, cost, l: rcl, e: energyAvail, c: energyCap, name, rr: creepMem.rr || null}));
+          if (__CFG.record) console.log('R_EVT:' + JSON.stringify({t: Game.time, k: 'spawn', a: chosen.action, r: opt.role, b: body.length, m: genePartCount(body, MOVE), cost, l: rcl, e: energyAvail, c: energyCap, name, rr: creepMem.rr || null}));
         }
       }
     }
@@ -395,7 +402,8 @@ module.exports.loop = function () {
   };
   runWorkers(workerCtx);
   if (typeof runRemoteWorkers === 'function' && (mem.remotes.length > 0 || roleCounts.remoteHarvester > 0 || roleCounts.remoteHauler > 0 || roleCounts.reserver > 0)) runRemoteWorkers(workerCtx);
-  flushTraffic(workerCtx.trafficCtx);
+  const flushedMoves = flushTraffic(workerCtx.trafficCtx);
+  for (let i = 0; i < flushedMoves.length; i++) if (flushedMoves[i].pull) mem.pullActions++;
 
   if (__CFG.record && (Game.time === 1 || Game.time === __CFG.maxTicks || Game.time % __CFG.sampleEvery === 0)) {
     const frame = {
@@ -431,12 +439,14 @@ module.exports.loop = function () {
       remotesActive: mem.remotes.length, remoteEnergyDelivered: mem.remoteEnergyDelivered || 0,
       damagedRatio: Number(damagedRatio.toFixed(4)), sites: sites.length, creeps: creeps.length,
       roleCounts, spawnsByAction: mem.spawnsByAction, actionTicks: mem.actionTicks, totalSpawned: mem.seq,
+      zeroMoveSpawned: mem.zeroMoveSpawned || 0, pullActions: mem.pullActions || 0,
       policyInfo: {
         recipes: policy.recipes, placement: policy.placement, maxExtCap: policy.maxExtCap, maxExtRatio: Number(policy.maxExtRatio.toFixed(4)),
         remoteContainerEnabled: policy.remoteContainerEnabled, homeContainerEnabled: policy.homeContainerEnabled,
         trunkRoadEnabled: policy.trunkRoadEnabled, upgradeDeliveryBias: Number(policy.upgradeDeliveryBias.toFixed(4)),
         actionTemp: Number(policy.actionTemp.toFixed(4)), spawnPatience: policy.spawnPatience, spawnReserveRatio: Number(policy.spawnReserveRatio.toFixed(4)),
         renewTriggerTTL: policy.renewTriggerTTL, recycleEnabled: policy.recycleEnabled,
+        minerZeroMove: policy.minerZeroMove, upgraderZeroMove: policy.upgraderZeroMove,
       },
     }));
   }

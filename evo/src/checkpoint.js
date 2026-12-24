@@ -26,7 +26,7 @@ export function validateNetSpec(net) {
 
 export function validateWeights(weights, net) {
   const expected = weightCountForNet(net);
-  const validLengths = [expected, expected + 22, expected + 25, expected + GENE_COUNT];
+  const validLengths = [expected, expected + 22, expected + 25, expected + 27, expected + GENE_COUNT];
   if (!Array.isArray(weights) || !validLengths.includes(weights.length)) {
     throw new Error(
       `Weights length mismatch: expected ${validLengths.join(' or ')} for ${net.inSize}->${net.hiddenSize}->${net.outSize}, got ${Array.isArray(weights) ? weights.length : typeof weights}`
@@ -342,5 +342,8 @@ export function describeTrainMetaMismatch(prevMeta, currentMeta) {
   const b = Array.isArray(currentMeta.trainSeeds) ? currentMeta.trainSeeds : [];
   const sameSeeds = a.length === b.length && a.every((v, i) => v === b[i]);
   if (!sameSeeds) diffs.push(`trainSeeds [${a.join(',')}] -> [${b.join(',')}]`);
+  if (prevMeta.geneCount !== undefined && currentMeta.geneCount !== undefined && prevMeta.geneCount !== currentMeta.geneCount) {
+    diffs.push(`geneCount ${prevMeta.geneCount} -> ${currentMeta.geneCount}`);
+  }
   return diffs.length ? diffs.join('；') : null;
 }

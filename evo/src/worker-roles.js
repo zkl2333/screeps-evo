@@ -242,10 +242,12 @@ function runWorkers(ctx) {
   ctx._tc = tc;
   ctx.haulerCount = ctx.creeps.filter(c => !c.spawning && c.memory.role === 'hauler').length;
   ctx._upgraderCount = ctx.creeps.filter(c => !c.spawning && c.memory.role === 'upgrader').length;
+  const pullHandled = typeof runPullCoordination === 'function' ? runPullCoordination(ctx, tc) : null;
   for (const creep of ctx.creeps) {
     if (creep.spawning) continue;
     const role = creep.memory.role;
     if (role !== 'harvester' && role !== 'hauler' && role !== 'upgrader' && role !== 'builder') continue;
+    if (pullHandled && pullHandled.tugs && pullHandled.tugs.has(ptCreepKey(creep))) continue;
     registerWorkAnchor(creep, null, 50, false, tc);
     const cRoomName = (creep.room && creep.room.name) || (creep.pos && creep.pos.roomName);
     if (cRoomName !== ctx.homeRoomName) {

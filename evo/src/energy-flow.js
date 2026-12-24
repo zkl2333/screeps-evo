@@ -141,6 +141,11 @@ function deliverToUpgradeZone(creep, ctx) {
   }
   if (ctx.ctrl) {
     const cp = ctx.ctrl.pos || ctx.ctrl;
+    const immobileUpgrader = (ctx.creeps || []).find(u => !u.spawning && u.memory.role === 'upgrader' && wrFree(u) > 0 && posRange(u.pos, cp) <= 3 && !computeMovePhysics(u).mobile);
+    if (immobileUpgrader && posRange(creep.pos, immobileUpgrader.pos) > 1) {
+      if (tc) requestMoveTo(creep, immobileUpgrader.pos, 1, tc);
+      return true;
+    }
     if (posRange(creep.pos, cp) > 3) { if (tc) requestMoveTo(creep, cp, 3, tc); }
     else if (wrCapacity(creep) > 0 && creepEnergy(creep) > 0) creep.drop(RESOURCE_ENERGY);
     return true;

@@ -1,8 +1,8 @@
 /**
- * v3-step3 连续策略基因组：MLP 权重尾部追加 27 个 [-6, 6] 连续基因（兼容 22/25 基因尾部补零）。
- * 纯函数、零 Screeps 全局依赖；基因值 0 一律映射到无偏中性中心。
+ * v3-step4 连续策略基因组：MLP 权重尾部追加 29 个 [-6, 6] 连续基因（兼容 22/25/27 基因尾部补零）。
+ * 纯函数、零 Screeps 全局依赖；基因值 0 一律映射到无偏中性中心（0-MOVE 开关严格 false）。
  */
-const GENE_COUNT = 27;
+const GENE_COUNT = 29;
 const GENE_NAMES = [
   'minerWorkBias', 'minerCarryBias', 'minerMoveBias',
   'upgraderWorkBias', 'upgraderCarryBias', 'upgraderMoveBias',
@@ -13,6 +13,7 @@ const GENE_NAMES = [
   'maxExtRatio', 'remoteContainer', 'homeContainer', 'trunkRoad',
   'actionTemp', 'spawnPatience', 'spawnReserveBias',
   'renewTriggerTTL', 'recycleEnabled',
+  'minerZeroMove', 'upgraderZeroMove',
 ];
 const GENE_PART_COST = {work: 100, carry: 50, move: 50, claim: 600};
 const DEFAULT_GENE_NET = {inSize: 22, hiddenSize: 28, outSize: 15};
@@ -63,9 +64,9 @@ function recipeFromGenes(g, wi, ci, mi, bi) {
 function decodeGenome(weights, netSpec = DEFAULT_GENE_NET) {
   if (!Array.isArray(weights)) throw new Error('decodeGenome expects a weight array');
   const mlpCount = geneNetWeightCount(netSpec);
-  const validLengths = [mlpCount, mlpCount + 22, mlpCount + 25, mlpCount + GENE_COUNT];
+  const validLengths = [mlpCount, mlpCount + 22, mlpCount + 25, mlpCount + 27, mlpCount + GENE_COUNT];
   if (!validLengths.includes(weights.length)) {
-    throw new Error(`weights length mismatch: expected ${validLengths.join(' or ')} for MLP/22/25/27-gene genome, got ${weights.length}`);
+    throw new Error(`weights length mismatch: expected ${validLengths.join(' or ')} for MLP/22/25/27/29-gene genome, got ${weights.length}`);
   }
   const mlpWeights = weights.slice(0, mlpCount);
   const strategyGenes = weights.slice(mlpCount);
@@ -106,7 +107,19 @@ function decodeGenome(weights, netSpec = DEFAULT_GENE_NET) {
     spawnReserveRatio: geneSigmoid(strategyGenes[24]),
     renewTriggerTTL: Math.round(900 * Math.pow(geneSigmoid(strategyGenes[25]), 1.8)),
     recycleEnabled: geneSigmoid(strategyGenes[26]) > 0.5,
+    minerZeroMove: geneSigmoid(strategyGenes[27]) > 0.55,
+    upgraderZeroMove: geneSigmoid(strategyGenes[28]) > 0.55,
   };
+}
+
+function canSpawnZeroMove(role, policy, ctx = {}) {
+  if (!policy) return false;
+  const haulers = ctx.activeHaulerCount !== undefined ? ctx.activeHaulerCount : (ctx.haulerCount || 0);
+  if (haulers < 1 || ctx.isBootstrap) return false;
+  if (ctx.localWorkers !== undefined && ctx.localWorkers < 2) return false;
+  if (role === 'harvester') return Boolean(policy.minerZeroMove);
+  if (role === 'upgrader') return Boolean(policy.upgraderZeroMove && ctx.hasUpgradeSupply);
+  return false;
 }
 
 function assembleBody(w, c, m) {
@@ -117,18 +130,19 @@ function assembleBody(w, c, m) {
   return body;
 }
 
-function buildMinerBody(avail, recipe, minCostOut) {
+function buildMinerBody(avail, recipe, minCostOut, opts = {}) {
   const bw = geneClamp(Number(recipe.workBias) || 0, -1, 1);
   const bc = geneClamp(Number(recipe.carryBias) || 0, -1, 1);
   const bm = geneClamp(Number(recipe.moveBias) || 0, -1, 1);
+  const zeroMove = Boolean(opts && opts.allowZeroMove);
   const tw = 1 + Math.round((bw + 1) * 2.5);
   const tc = bc < -0.2 ? 0 : geneClamp(1 + Math.round(((bc + 0.2) / 1.2) * 5), 1, 6);
   const moveRatio = 0.18 + ((bm + 1) / 2) * 1.02;
-  const tm = geneClamp(Math.ceil((tw + tc) * moveRatio), 1, 20);
-  const minCost = tc === 0 ? 150 : 200;
+  const tm = zeroMove ? 0 : geneClamp(Math.ceil((tw + tc) * moveRatio), 1, 20);
+  const minCost = zeroMove ? (tc === 0 ? 100 : 150) : (tc === 0 ? 150 : 200);
   minCostOut.cost = minCost;
   const cap = Math.min(avail, Math.max(minCost, Math.round(avail * geneClamp(recipe.spawnBudgetRatio ?? 1, 0.35, 1))));
-  let cur = {work: Math.min(1, tw), carry: 0, move: 1};
+  let cur = {work: Math.min(1, tw), carry: 0, move: zeroMove ? 0 : 1};
   const target = {work: tw, carry: tc, move: tm};
   let guard = 0;
   while (guard++ < 50) {
@@ -149,19 +163,20 @@ function buildMinerBody(avail, recipe, minCostOut) {
   return assembleBody(cur.work, cur.carry, cur.move);
 }
 
-function buildWorkerBody(role, avail, recipe) {
+function buildWorkerBody(role, avail, recipe, opts = {}) {
   const bw = geneClamp(Number(recipe.workBias) || 0, -1, 1);
   const bc = geneClamp(Number(recipe.carryBias) || 0, -1, 1);
   const bm = geneClamp(Number(recipe.moveBias) || 0, -1, 1);
   const isUp = role === 'upgrader';
+  const zeroMove = isUp && Boolean(opts && opts.allowZeroMove);
   const tw = isUp ? 1 + Math.round((bw + 1) * 9.5) : 1 + Math.round((bw + 1) * 7.5);
   const tc = isUp ? 1 + Math.round((bc + 1) * 1.5) : 1 + Math.round((bc + 1) * 2.5);
   const loRatio = isUp ? 0.08 : 0.2;
   const moveRatio = loRatio + ((bm + 1) / 2) * (1.2 - loRatio);
-  const tm = geneClamp(Math.ceil((tw + tc) * moveRatio), 1, 30);
-  const minCost = 200;
+  const tm = zeroMove ? 0 : geneClamp(Math.ceil((tw + tc) * moveRatio), 1, 30);
+  const minCost = zeroMove ? 150 : 200;
   const cap = Math.min(avail, Math.max(minCost, Math.round(avail * geneClamp(recipe.spawnBudgetRatio ?? 1, 0.35, 1))));
-  const cur = {work: 1, carry: 1, move: 1};
+  const cur = {work: 1, carry: 1, move: zeroMove ? 0 : 1};
   const target = {work: tw, carry: tc, move: tm};
   let guard = 0;
   while (guard++ < 50) {
@@ -210,7 +225,7 @@ function buildHaulerBody(avail, recipe) {
 /**
  * 通用连续身体构造器：任何 >=200 能量预算下保证物理合法。
  */
-function buildBodyFromRecipe(role, availableBudget, recipe = {}) {
+function buildBodyFromRecipe(role, availableBudget, recipe = {}, opts = {}) {
   const avail = Math.floor(Math.min(Number(availableBudget) || 0, 1800));
   if (role === 'reserver') {
     return buildReserverBodyFromBudget(availableBudget);
@@ -220,16 +235,18 @@ function buildBodyFromRecipe(role, availableBudget, recipe = {}) {
     return buildHaulerBody(avail, recipe);
   }
   if (role === 'harvester' || role === 'remoteHarvester') {
-    if (avail < 150) return null;
-    const minCostBox = {cost: 200};
-    const body = buildMinerBody(avail, recipe, minCostBox);
+    const zeroMove = role === 'harvester' && Boolean(opts && opts.allowZeroMove);
+    if (avail < (zeroMove ? 100 : 150)) return null;
+    const minCostBox = {cost: zeroMove ? 150 : 200};
+    const body = buildMinerBody(avail, recipe, minCostBox, {allowZeroMove: zeroMove});
     if (geneBodyCost(body) <= avail) return body;
-    return assembleBody(1, avail >= 200 ? 1 : 0, 1);
+    return zeroMove ? assembleBody(1, 0, 0) : assembleBody(1, avail >= 200 ? 1 : 0, 1);
   }
   if (role === 'upgrader' || role === 'builder') {
-    if (avail < 200) return null;
-    const body = buildWorkerBody(role, avail, recipe);
-    return geneBodyCost(body) <= avail ? body : assembleBody(1, 1, 1);
+    const zeroMove = role === 'upgrader' && Boolean(opts && opts.allowZeroMove);
+    if (avail < (zeroMove ? 150 : 200)) return null;
+    const body = buildWorkerBody(role, avail, recipe, {allowZeroMove: zeroMove});
+    return geneBodyCost(body) <= avail ? body : (zeroMove ? assembleBody(1, 1, 0) : assembleBody(1, 1, 1));
   }
   return null;
 }
@@ -245,14 +262,34 @@ function buildReserverBodyFromBudget(availableBudget) {
 }
 
 /**
- * 开局防断代护栏：场上无搬运兵且无其他带 CARRY 载体、母巢/扩展未满时，给唯一 0-CARRY 采矿兵补 1 CARRY。
+ * 开局防断代护栏：无活跃搬运兵（或强制自走）时确保至少 1 MOVE；无其他带 CARRY 载体且母巢/扩展未满时补 1 CARRY。
  */
 function ensureBootstrapBody(body, availableBudget, info = {}) {
   const out = Array.isArray(body) ? body.slice() : [];
-  const unfilled = info.unfilledCount ?? 1;
-  if ((info.haulerCount ?? 1) === 0 && (info.carrierCount ?? 1) === 0 && unfilled > 0 && genePartCount(out, 'carry') === 0) {
-    const maxBudget = Math.min(1800, Number(availableBudget) || 0);
+  const maxBudget = Math.min(1800, Number(availableBudget) || 0);
+  const noHauler = (info.haulerCount ?? 1) === 0;
+  if ((noHauler || info.forceMove) && genePartCount(out, 'move') === 0) {
     if (geneBodyCost(out) + 50 <= maxBudget && out.length < 50) {
+      out.push('move');
+    } else if (out.length > 0) {
+      const workCount = genePartCount(out, 'work');
+      const carryCount = genePartCount(out, 'carry');
+      const replacePart = workCount > 1 ? 'work' : (carryCount > 0 ? 'carry' : null);
+      if (replacePart) {
+        const idx = out.lastIndexOf(replacePart);
+        if (idx !== -1) out[idx] = 'move';
+      }
+    }
+  }
+  const unfilled = info.unfilledCount ?? 1;
+  if (noHauler && (info.carrierCount ?? 1) === 0 && unfilled > 0 && genePartCount(out, 'carry') === 0) {
+    if (geneBodyCost(out) + 50 <= maxBudget && out.length < 50) {
+      let insertAt = 0;
+      while (insertAt < out.length && out[insertAt] === 'work') insertAt++;
+      out.splice(insertAt, 0, 'carry');
+    } else if (genePartCount(out, 'work') > 1) {
+      const idx = out.lastIndexOf('work');
+      if (idx !== -1) out.splice(idx, 1);
       let insertAt = 0;
       while (insertAt < out.length && out[insertAt] === 'work') insertAt++;
       out.splice(insertAt, 0, 'carry');
@@ -277,6 +314,7 @@ export {
   geneBodyCost,
   genePartCount,
   decodeGenome,
+  canSpawnZeroMove,
   buildBodyFromRecipe,
   buildReserverBodyFromBudget,
   ensureBootstrapBody,

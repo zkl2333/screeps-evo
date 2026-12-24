@@ -60,7 +60,21 @@ function computeMovePhysics(creep, usedStoreOverride) {
 }
 
 function createTrafficContext(creeps) {
-  return {moves: new Map(), anchors: new Map(), slots: new Map(), remainingNeed: new Map(), creeps: Array.isArray(creeps) ? creeps : [], rooms: {}, roadTiles: null, recycleUsed: {}, flushed: false};
+  return {moves: new Map(), pulls: new Map(), pullLocked: new Set(), anchors: new Map(), slots: new Map(), remainingNeed: new Map(), creeps: Array.isArray(creeps) ? creeps : [], rooms: {}, roadTiles: null, recycleUsed: {}, flushed: false};
+}
+
+function lockPullPair(tug, passenger, trafficCtx) {
+  const tc = trCtx(trafficCtx);
+  for (const c of [tug, passenger]) { if (c) { const k = trKeyCreep(c); tc.pullLocked.add(k); tc.moves.delete(k); } }
+}
+
+function registerPullPair(tug, passenger, nextPos, trafficCtx) {
+  if (!tug || !passenger || !nextPos || tug.spawning || passenger.spawning || (tug.fatigue || 0) > 0) return false;
+  if (!tug.pos || !passenger.pos || trCheb(tug.pos, passenger.pos) !== 1) return false;
+  const tc = trCtx(trafficCtx);
+  lockPullPair(tug, passenger, tc);
+  tc.pulls.set(trKeyCreep(tug), {tug, passenger, nextPos});
+  return true;
 }
 
 function trCtx(trafficCtx) {
@@ -255,12 +269,14 @@ function requestMoveTo(creep, targetPos, range = 1, trafficCtx, opts = {}) {
   const phys = computeMovePhysics(creep, opts.usedStore);
   if (!phys.mobile) return false;
   const k = trKeyCreep(creep), now = trNow(), pk = trRKey(cRoom, creep.pos.x, creep.pos.y);
+  const tcCur = trCtx(trafficCtx);
+  if (tcCur.pullLocked && tcCur.pullLocked.has(k)) return false;
   const prev = TR_STUCK.get(k);
   const stuck = prev && prev.tick === now - 1 && prev.wanted && prev.posKey === pk && (creep.fatigue || 0) === 0 ? (prev.stuck || 0) + 1 : 0;
   TR_STUCK.set(k, {tick: now, posKey: pk, wanted: true, stuck});
   const nextPos = trNextStep(creep, norm, r, phys.tierKey, stuck >= 3);
   if (!nextPos || (nextPos.x === creep.pos.x && nextPos.y === creep.pos.y)) return false;
-  trCtx(trafficCtx).moves.set(k, {creep, nextPos, targetPos: norm, range: r, tierKey: phys.tierKey});
+  tcCur.moves.set(k, {creep, nextPos, targetPos: norm, range: r, tierKey: phys.tierKey});
   return true;
 }
 
@@ -359,12 +375,14 @@ function flushTraffic(trafficCtx) {
   for (const c of tc.creeps) addC(c);
   if (typeof Game !== 'undefined' && Game && Game.creeps) for (const k of Object.keys(Game.creeps)) addC(Game.creeps[k]);
   for (const m of tc.moves.values()) addC(m.creep);
+  for (const p of (tc.pulls ? tc.pulls.values() : [])) { addC(p.tug); addC(p.passenger); }
   for (const a of tc.anchors.values()) addC(a.creep);
 
   const occ = new Map(), out = [];
   for (const c of all) occ.set(trRKey(trCreepRoom(c), c.pos.x, c.pos.y), c);
   const movePlan = new Map();
   for (const [k, m] of tc.moves) {
+    if (tc.pullLocked && tc.pullLocked.has(k)) continue;
     if (!m.creep.spawning && (m.creep.fatigue || 0) === 0 && m.nextPos && (m.nextPos.x !== m.creep.pos.x || m.nextPos.y !== m.creep.pos.y)) movePlan.set(k, m.nextPos);
   }
   const reserved = new Set(), decided = new Set(), failed = new Set(), wantedTiles = new Set();
@@ -387,7 +405,7 @@ function flushTraffic(trafficCtx) {
 
   const tryYield = (B, A, depth, visited, forbid) => {
     const kb = trKeyCreep(B);
-    if (decided.has(kb) || movePlan.has(kb) || visited.has(kb)) return false;
+    if (decided.has(kb) || movePlan.has(kb) || visited.has(kb) || (tc.pullLocked && tc.pullLocked.has(kb))) return false;
     if (B.spawning || (B.fatigue || 0) > 0) return false;
     const anchor = tc.anchors.get(kb);
     if (anchor && anchor.pinned) return false;
@@ -443,25 +461,32 @@ function flushTraffic(trafficCtx) {
     return ok;
   };
 
+  for (const p of (tc.pulls ? tc.pulls.values() : [])) {
+    const tk = trKeyCreep(p.tug), pk = trKeyCreep(p.passenger);
+    if (decided.has(tk) || decided.has(pk) || p.tug.spawning || p.passenger.spawning || (p.tug.fatigue || 0) > 0) continue;
+    const tRoom = trCreepRoom(p.tug), dRoom = trRoomOf(p.nextPos, tRoom);
+    const destKey = trRKey(dRoom, p.nextPos.x, p.nextPos.y), oldTugKey = trRKey(tRoom, p.tug.pos.x, p.tug.pos.y), oldPassKey = trRKey(trCreepRoom(p.passenger), p.passenger.pos.x, p.passenger.pos.y);
+    const isSwap = destKey === oldPassKey;
+    if (reserved.has(destKey)) continue;
+    const blocker = !isSwap ? occ.get(destKey) : null;
+    if (blocker && !movePlan.has(trKeyCreep(blocker)) && !tryYield(blocker, p.tug, 0, new Set(), new Set())) continue;
+    occ.delete(oldTugKey); occ.delete(oldPassKey);
+    occ.set(destKey, p.tug); occ.set(oldTugKey, p.passenger);
+    reserved.add(destKey); reserved.add(oldTugKey);
+    decided.add(tk); decided.add(pk);
+    const tugDir = trDirBetween(p.tug.pos, p.nextPos);
+    if (typeof p.tug.move === 'function') p.tug.move(tugDir);
+    if (typeof p.tug.pull === 'function') p.tug.pull(p.passenger);
+    if (typeof p.passenger.move === 'function') p.passenger.move(p.tug);
+    out.push({name: p.tug.name || p.tug.id, dir: tugDir, to: p.nextPos, pull: p.passenger.name || p.passenger.id});
+  }
   for (const k of movePlan.keys()) if (!decided.has(k)) resolveMover(tc.moves.get(k).creep, []);
   return out;
 }
 
 export {
-  canRecycleCreep,
-  computeMovePhysics,
-  computeSpawnDirections,
-  createTrafficContext,
-  flushTraffic,
-  getEstCarry,
-  getRemainingNeed,
-  registerWorkAnchor,
-  requestMoveTo,
-  setEstCarry,
-  setRemainingNeed,
-  spawnWithDirections,
-  tryRecycleCreep,
-  trySlotTake,
-  trySlotTransfer,
-  trySlotWork,
+  canRecycleCreep, computeMovePhysics, computeSpawnDirections, createTrafficContext, flushTraffic,
+  getEstCarry, getRemainingNeed, lockPullPair, registerPullPair, registerWorkAnchor, requestMoveTo,
+  setEstCarry, setRemainingNeed, spawnWithDirections, trNextStep, trRoomNavData, trWallMask,
+  tryRecycleCreep, trySlotTake, trySlotTransfer, trySlotWork,
 };

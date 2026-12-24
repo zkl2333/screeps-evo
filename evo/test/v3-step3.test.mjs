@@ -544,32 +544,41 @@ describe('v3-step3 逆向反例 3：手脚双槽并发、防重复充能、墓�
     assert.equal(calls, 2);
   });
 
-  it('权重 1079/1101/1104/1106 四种长度在四处接口全部无损兼容，27 基因映射正确', () => {
-    assert.equal(GENE_COUNT, 27);
-    assert.equal(CFG_GENE_COUNT, 27);
-    for (const len of [1079, 1101, 1104, 1106]) {
+  it('权重 1079/1101/1104/1106/1108 五种长度在四处接口全部无损兼容，29 基因映射正确', () => {
+    assert.equal(GENE_COUNT, 29);
+    assert.equal(CFG_GENE_COUNT, 29);
+    for (const len of [1079, 1101, 1104, 1106, 1108]) {
       const w = new Array(len).fill(0).map((_, i) => (i < 10 ? 0.01 : 0));
       assert.ok(validateWeights(w, NET), `validateWeights ${len}`);
       assert.doesNotThrow(() => decodeGenome(w, NET), `decodeGenome ${len}`);
       assert.doesNotThrow(() => buildBotBundle(w, {maxTicks: 10}, NET), `buildBotBundle ${len}`);
       const wid = widenWeights(w, NET, NET);
-      assert.equal(wid.length, len === 1079 ? 1079 : 1106, `widenWeights ${len} 无损兼容`);
+      assert.equal(wid.length, len === 1079 ? 1079 : 1108, `widenWeights ${len} 无损兼容`);
       assert.deepEqual(wid.slice(0, len), w, '同拓扑扩维原权重无损保留');
       const d = decodeGenome(w, NET);
-      assert.equal(d.strategyGenes.length, 27);
+      assert.equal(d.strategyGenes.length, 29);
+      if (len <= 1106) {
+        assert.equal(d.minerZeroMove, false);
+        assert.equal(d.upgraderZeroMove, false);
+      }
     }
     assert.throws(() => validateWeights(new Array(1102).fill(0), NET), /mismatch/);
     const w22 = new Array(1101).fill(0).map((_, i) => (i >= 1079 ? i - 1090 : 0));
     const wid = widenWeights(w22, NET, NET);
-    assert.equal(wid.length, 1106);
-    assert.deepEqual(wid.slice(1079), [...w22.slice(1079), 0, 0, 0, 0, 0]);
+    assert.equal(wid.length, 1108);
+    assert.deepEqual(wid.slice(1079), [...w22.slice(1079), 0, 0, 0, 0, 0, 0, 0]);
 
     const neu = decodeGenome(new Array(1079).fill(0), NET);
     assert.equal(neu.renewTriggerTTL, Math.round(900 * Math.pow(0.5, 1.8)));
     assert.equal(neu.renewTriggerTTL, 258);
     assert.equal(neu.recycleEnabled, false, 'sigmoid(0)=0.5 不满足严格 >0.5');
-    const wOn = new Array(1106).fill(0); wOn[1079 + 26] = 3;
-    assert.equal(decodeGenome(wOn, NET).recycleEnabled, true);
+    assert.equal(neu.minerZeroMove, false, 'sigmoid(0)=0.5 不满足严格 >0.55');
+    assert.equal(neu.upgraderZeroMove, false, 'sigmoid(0)=0.5 不满足严格 >0.55');
+    const wOn = new Array(1108).fill(0); wOn[1079 + 26] = 3; wOn[1079 + 27] = 6; wOn[1079 + 28] = 6;
+    const dOn = decodeGenome(wOn, NET);
+    assert.equal(dOn.recycleEnabled, true);
+    assert.equal(dOn.minerZeroMove, true);
+    assert.equal(dOn.upgraderZeroMove, true);
   });
 
   it('续命护栏：不给 CLAIM、迷你淘汰兵、retired 兵续命，遵守 TTL<80 关闭与能量底线', () => {

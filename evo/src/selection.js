@@ -9,6 +9,7 @@ function sameMeta(a, b) {
   const ta = a.trainSeeds || [], tb = b.trainSeeds || [];
   if (ta.length !== tb.length) return false;
   for (let i = 0; i < ta.length; i++) if (ta[i] !== tb[i]) return false;
+  if (a.geneCount !== undefined && b.geneCount !== undefined && a.geneCount !== b.geneCount) return false;
   return true;
 }
 

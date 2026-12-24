@@ -424,9 +424,13 @@ async function main() {
     const ckWorld = ckpt.world ?? ckpt.config?.world ?? DEFAULT_WORLD;
     const ckMaxTicks = ckpt.maxTicks ?? MAX_TICKS;
     const ckTrainSeeds = extractTrainSeeds(ckpt, defaultTrainSeeds);
+    const expectedGeneLen = netWeightCount(topology) + GENE_COUNT;
+    const popLenChanged = ckpt.population.some(w => !Array.isArray(w) || w.length !== expectedGeneLen);
+    const ckGeneMeta = ckpt.geneCount ?? ckpt.carriedMeta?.geneCount ?? ckpt.config?.geneCount ?? null;
+    const sameGeneCount = !popLenChanged && (ckGeneMeta === null || ckGeneMeta === GENE_COUNT);
     const sameRunConfig = ckWorld === world && ckMaxTicks === maxTicks && Array.isArray(ckTrainSeeds)
       && ckTrainSeeds.length === trainSeeds.length && ckTrainSeeds.every((s, i) => s === trainSeeds[i]);
-    if (sameRunConfig) {
+    if (sameRunConfig && sameGeneCount) {
       globalBest = ckpt.globalBest ?? null;
       stagnantGens = ckpt.stagnantGens ?? 0;
       lastBestScore = ckpt.lastBestScore ?? -Infinity;
@@ -434,9 +438,11 @@ async function main() {
       globalBest = null;
       stagnantGens = 0;
       lastBestScore = -Infinity;
+      const reason = !sameGeneCount
+        ? `基因长度/版本变更（旧 len=${ckpt.population[0]?.length ?? '?'}, geneMeta=${ckGeneMeta ?? 'none'} -> 新 len=${expectedGeneLen}, geneCount=${GENE_COUNT}）`
+        : `续训配置不一致或无法确认一致（断点 world/maxTicks/trainSeeds = ${ckWorld}/${ckMaxTicks}/[${(ckTrainSeeds || []).join(',')}] -> 当前 ${world}/${maxTicks}/[${trainSeeds.join(',')}]）`;
       console.log(
-        `[evo] 精英直通缓存失效重评：续训配置不一致或无法确认一致（断点 world/maxTicks/trainSeeds = ${ckWorld}/${ckMaxTicks}/[${(ckTrainSeeds || []).join(',')}] -> ` +
-        `当前 ${world}/${maxTicks}/[${trainSeeds.join(',')}]）：已清空 carriedElites 并清零重置 globalBest/lastBestScore，全局最强在新配置重评产生。`
+        `[evo] 精英直通缓存失效重评：${reason}：已清空 carriedElites 并清零重置 globalBest/lastBestScore，全局最强在新配置重评产生。`
       );
     }
     totalRuns = ckpt.totalRuns ?? 0;
@@ -444,7 +450,7 @@ async function main() {
     priorElapsedSec = ckpt.elapsedSec ?? 0;
     warmStartLabel = ckpt.warmStartFrom ?? null;
     resumedFromLabel = basename(resumeFile);
-    if (sameRunConfig && Array.isArray(ckpt.carriedElites)) {
+    if (sameRunConfig && sameGeneCount && Array.isArray(ckpt.carriedElites)) {
       carriedState = {elites: ckpt.carriedElites, meta: ckpt.carriedMeta || null};
     }
     console.log(
@@ -466,6 +472,14 @@ async function main() {
         `=> ${topology.inSize}->${topology.hiddenSize}->${topology.outSize}，执行无损零初始化扩维...`
       );
       seedWeights = widenWeights(champ.weights, champ.topology, topology);
+    }
+    const wsMlp = netWeightCount(topology);
+    if (seedWeights.length < wsMlp + GENE_COUNT) {
+      const wsTail = seedWeights.slice(wsMlp);
+      const oldGeneLen = wsTail.length;
+      while (wsTail.length < GENE_COUNT) wsTail.push(0);
+      seedWeights = seedWeights.slice(0, wsMlp).concat(wsTail);
+      console.log(`检测到策略基因扩维 ${oldGeneLen} -> ${GENE_COUNT}，已尾部补 0 无损对齐`);
     }
     pop = seedPopulationFromWarmStart(seedWeights, population, rng, {
       immigrants: Math.min(immigrants, Math.max(0, population - 2)),
@@ -489,6 +503,7 @@ async function main() {
   const effectiveKeep = useTwoStage ? Math.min(stage1Keep, population) : population;
   const evoConfig = {
     world,
+    geneCount: GENE_COUNT,
     generations,
     population,
     elites,
@@ -542,7 +557,7 @@ async function main() {
     const tStart = Date.now();
     for (let gen = startGen; gen <= generations; gen++) {
       const gStart = Date.now();
-      const currentMeta = {world, maxTicks, trainSeeds};
+      const currentMeta = {world, maxTicks, trainSeeds, geneCount: GENE_COUNT};
       const carriedResolved = resolveCarriedElites({
         pop, elites, carriedElites: carriedState && carriedState.elites,
         carriedMeta: carriedState && carriedState.meta, currentMeta,
@@ -681,7 +696,7 @@ async function main() {
 
       // Breed next population (lossless resume safe): carriedElites 与 nextPop 精英前缀严格一一对应
       const nextCarried = pickNextCarriedElites(ranked, elites);
-      carriedState = {elites: nextCarried.map(e => ({...e})), meta: {world, maxTicks, trainSeeds: trainSeeds.slice()}};
+      carriedState = {elites: nextCarried.map(e => ({...e})), meta: {world, maxTicks, trainSeeds: trainSeeds.slice(), geneCount: GENE_COUNT}};
       const nextPop = [];
       for (let i = 0; i < elites; i++) nextPop.push((nextCarried[i] || ranked[i]).weights.slice());
       for (let i = 0; i < immigrants; i++) nextPop.push(randomWeights(rng, 0.7, wCount));
@@ -699,6 +714,7 @@ async function main() {
         kind: 'population-checkpoint',
         updatedAt: new Date().toISOString(),
         generation: gen,
+        geneCount: GENE_COUNT,
         topology,
         world,
         maxTicks,
