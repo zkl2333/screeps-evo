@@ -9,11 +9,12 @@ import {cpus, tmpdir} from 'node:os';
 import {dirname, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {
-  BOOTSTRAP_FUNNEL, buildBotBundle, createRng, crossoverV4, DEFAULT_WORLD,
+  BOOTSTRAP_FUNNEL, buildBotBundle, createRng, DEFAULT_WORLD,
   KREBS_BIN, LEGACY_V4_WEIGHTS, LONG_FUNNEL, MAX_TICKS, mutateV4,
   PROJECT_ROOT, randomWeights, SEEDS, TOTAL_WEIGHTS, upgradeLegacyWeightsV4,
 } from '../config.mjs';
 import {decodeGenomeV4} from '../src/genome-v4.js';
+import {crossoverWithDiscreteGatesV4, injectBoostPopulationV4, mutateWithGateWakeupV4, unlockEliteOrgansV4} from '../src/seed-v4.js';
 import {selectInitialSpawnPos} from '../src/supply-v4.js';
 import {prepareWorldCache, writePatchedSnapshot} from './world-cache.mjs';
 
@@ -327,6 +328,11 @@ async function main() {
     currentFinalTicks = ckpt.currentFinalTicks || getFunnelConfig(horizonMode, fixedTicks, autoHorizon).rung3;
     totalErrors = ckpt.totalErrors || 0;
     console.log(`[evo-v4] resumed ${args.resume} at gen ${startGen} (mode=${horizonMode}, finalTicks=${currentFinalTicks}, upgraded=${up.upgraded})`);
+    if (args['boost-priors']) {
+      const b = injectBoostPopulationV4(pop, eliteCache, elites, rng);
+      pop = b.population;
+      console.log(`[evo-v4] boost-priors injected: priors=${b.priorCount}+${b.siblingCount}, unlocked=${b.unlockedCount}, preservedElites=${b.preservedElites}`);
+    }
   } else if (args['warm-start']) {
     const wsPath = resolve(process.cwd(), String(args['warm-start']));
     if (!existsSync(wsPath)) throw new Error(`Warm-start file not found: ${wsPath}`);
@@ -428,13 +434,16 @@ async function main() {
       for (let i = 0; i < elites && i < ranked.length; i++) {
         nextPop.push(ranked[i].weights.slice()); nextEliteCache.push({...ranked[i]});
       }
-      for (let i = 0; i < immigrants; i++) nextPop.push(randomWeights(rng, 0.7, TOTAL_WEIGHTS));
+      const useUnlockedImm = ranked.length > 0 && ranked[0].meanFitness > 1000;
+      const unlockedImm = useUnlockedImm ? Math.ceil(immigrants * 0.67) : 0;
+      const donorPool = Math.min(4, elites, ranked.length);
+      for (let i = 0; i < unlockedImm; i++) nextPop.push(unlockEliteOrgansV4(ranked[Math.floor(rng() * donorPool)].weights, rng, 'auto'));
+      for (let i = unlockedImm; i < immigrants; i++) nextPop.push(randomWeights(rng, 0.7, TOTAL_WEIGHTS));
       const rate = Math.min(0.22, 0.08 + stagnant * 0.03);
       const sigma = Math.min(0.85, 0.35 + stagnant * 0.12);
       while (nextPop.length < popSize) {
-        const p1 = tournamentPick(ranked, rng, 3).weights;
-        const p2 = tournamentPick(ranked, rng, 3).weights;
-        nextPop.push(mutateV4(rng() < 0.75 ? crossoverV4(p1, p2, rng) : p1.slice(), rng, rate, sigma));
+        const p1 = tournamentPick(ranked, rng, 3).weights, p2 = tournamentPick(ranked, rng, 3).weights;
+        nextPop.push(mutateWithGateWakeupV4(rng() < 0.75 ? crossoverWithDiscreteGatesV4(p1, p2, rng) : p1.slice(), rng, rate, sigma));
       }
       saveJson(ckptPath, {generation: gen, rngSeed, rngState: rng.getState(), horizonMode, currentFinalTicks, population: nextPop, eliteCache: nextEliteCache, history, bestEver, totalErrors});
       pop = nextPop; eliteCache = nextEliteCache;
