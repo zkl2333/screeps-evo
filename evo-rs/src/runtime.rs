@@ -17,7 +17,7 @@ use crate::supply::{pick_renew_candidate, spawn_with_directions, FieldContext};
 use crate::world::SimWorld;
 use engine::world::RoomIdx;
 use pathfinder::PathFinder;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
 pub use crate::runtime_io::{EvalRunMetrics, V4Memory};
@@ -81,9 +81,50 @@ impl SimRunner {
             + std::mem::size_of::<NavCache>()
     }
 
-    pub fn run_ticks(&mut self, n: u64) {
-        for _ in 0..n { self.step_one_tick(); }
+    fn home_ctrl_status(&self) -> Option<(u32, bool)> {
+        let uid = self.sim.user_id.as_str();
+        self.sim.world.rooms[self.sim.room_idx as usize]
+            .objects
+            .iter()
+            .find(|d| d.obj.get(engine::atom!("type")).and_then(engine::doc::Val::as_str) == Some("controller"))
+            .map(|d| {
+                let lvl = d.obj.get(engine::atom!("level")).and_then(engine::doc::Val::as_f64).unwrap_or(0.0) as u32;
+                let mine = d.obj.get(engine::atom!("user")).and_then(engine::doc::Val::as_str) == Some(uid);
+                (lvl, mine)
+            })
+    }
+
+    /// True once home controller reaches RCL 5 (finish line) or permanently drops to RCL 0 / unowned (`time > 2`).
+    pub fn is_terminal(&self) -> bool {
+        if self.mem.rcl5_tick.is_some() {
+            return true;
+        }
+        if self.sim.world.time > 2 {
+            return match self.home_ctrl_status() {
+                Some((lvl, mine)) => lvl == 0 || !mine,
+                None => true,
+            };
+        }
+        false
+    }
+
+    /// Advance up to `n` ticks, stopping early on RCL 5 finish or `RCL 0` loss; returns ticks actually stepped.
+    pub fn run_ticks(&mut self, n: u64) -> u64 {
+        let mut executed = 0u64;
+        for _ in 0..n {
+            if self.is_terminal() {
+                break;
+            }
+            if !self.step_one_tick() {
+                break;
+            }
+            executed += 1;
+            if self.is_terminal() {
+                break;
+            }
+        }
         self.refresh_metrics();
+        executed
     }
 
     fn maybe_relocate_spawn(&mut self) {
@@ -98,19 +139,23 @@ impl SimRunner {
         }
     }
 
-    fn step_one_tick(&mut self) {
+    fn step_one_tick(&mut self) -> bool {
         self.maybe_relocate_spawn();
         let now = self.sim.world.time;
         let t_sense = Instant::now();
         let home = read_room(&self.sim, self.sim.room_idx);
         let Some(ctrl) = home.ctrl.clone() else {
             self.sim.step_tick(IntentBuilder::new().build_intents());
-            return;
+            return true;
         };
         if ctrl.level >= 2 && self.mem.rcl2_tick.is_none() { self.mem.rcl2_tick = Some(now); }
         if ctrl.level >= 3 && self.mem.rcl3_tick.is_none() { self.mem.rcl3_tick = Some(now); }
         if ctrl.level >= 4 && self.mem.rcl4_tick.is_none() { self.mem.rcl4_tick = Some(now); }
         if ctrl.level >= 5 && self.mem.rcl5_tick.is_none() { self.mem.rcl5_tick = Some(now); }
+        if self.mem.rcl5_tick.is_some() {
+            self.metrics.ns_sense += t_sense.elapsed().as_nanos() as u64;
+            return false;
+        }
 
         let mut vis_adj: BTreeSet<RoomIdx> = BTreeSet::new();
         for &adj in &self.sim.adj_rooms {
@@ -207,35 +252,38 @@ impl SimRunner {
         self.metrics.ns_infra += t_inf.elapsed().as_nanos() as u64;
 
         let t_nn2 = Instant::now();
-        let (mut src_open, mut src_room) = (BTreeMap::new(), BTreeMap::new());
+        let mut src_open = Vec::with_capacity(sources.len());
+        let mut src_room: HashMap<&str, RoomIdx> = HashMap::with_capacity(sources.len());
         for s in &sources {
-            src_open.insert(s.id.clone(), open_adj_count(&self.sim, s.room, s.x, s.y));
-            src_room.insert(s.id.clone(), s.room);
+            src_open.push(open_adj_count(&self.sim, s.room, s.x, s.y));
+            src_room.insert(s.id.as_str(), s.room);
         }
-        let mut cont_occ: BTreeMap<(RoomIdx, u8, u8), String> = BTreeMap::new();
+        let mut cont_occ: HashMap<(RoomIdx, u8, u8), usize> = HashMap::with_capacity(living.len());
         let mut active_remote: BTreeSet<RoomIdx> = BTreeSet::new();
-        for c in &living {
-            cont_occ.insert((c.room, c.x, c.y), c.id.clone());
+        for (i, c) in living.iter().enumerate() {
+            cont_occ.insert((c.room, c.x, c.y), i);
             if c.room != self.sim.room_idx { active_remote.insert(c.room); }
-            if let Some(&sr) = self.mem.lt_map.get(&c.id).and_then(|lt| src_room.get(lt)) {
+            if let Some(&sr) = self.mem.lt_map.get(&c.id).and_then(|lt| src_room.get(lt.as_str())) {
                 if sr != self.sim.room_idx { active_remote.insert(sr); }
             }
         }
         let field_ctx = FieldContext::build(self.sim.room_idx, Some(&ctrl), &sources, &sites, &drops, &structs, &living);
-        let mut cands = build_base_candidates(
+        let (mut cands, num_src_slots) = build_base_candidates(
             self.sim.room_idx, &self.genome, &sources, &drops, &tombs, &ruins, &structs, &sites,
             Some(&ctrl), &living, &self.mem.intel, &wi.visible_room_set, &active_remote,
             &src_open, &field_ctx, home.energy_avail, home.energy_cap, now,
         );
         let mut hand_cnt = HandCounters { foot_candidates_built: cands.len() as u64, ..Default::default() };
-        let mut sat = SatInfo { seated_work: BTreeMap::new(), seated_count: BTreeMap::new(), claimed_work: BTreeMap::new(), enroute_counts: BTreeMap::new() };
-        let (mut claimed_counts, mut claimed_energy) = (BTreeMap::<String, f64>::new(), BTreeMap::<String, f64>::new());
+        let mut sat = SatInfo::with_slots(num_src_slots);
+        let (mut claimed_counts, mut claimed_energy) = (vec![0.0f64; cands.len()], vec![0.0f64; cands.len()]);
+        let mut renew_claimed = 0.0f64;
+        let renew_id = spawn.map(|sp| format!("renew:{}", sp.id));
         let (mut imm_idx, mut mob_idx) = (Vec::new(), Vec::new());
         for (i, c) in living.iter().enumerate() {
             if c.work > 0 {
-                if let Some(s) = sources.iter().find(|s| s.room == c.room && cheb(c.x, c.y, s.x, s.y) <= 1) {
-                    *sat.seated_work.entry(s.id.clone()).or_insert(0) += c.work;
-                    *sat.seated_count.entry(s.id.clone()).or_insert(0) += 1;
+                if let Some((si, _)) = sources.iter().enumerate().find(|(_, s)| s.room == c.room && cheb(c.x, c.y, s.x, s.y) <= 1) {
+                    sat.seated_work[si] += c.work;
+                    sat.seated_count[si] += 1;
                 }
             }
             if c.is_immobile() { imm_idx.push(i); } else { mob_idx.push(i); }
@@ -244,60 +292,84 @@ impl SimRunner {
         room_nav.insert(self.sim.room_idx, RoomNav::build(&sources, &structs, self.sim.room_idx));
         for ro in &remote_snaps { room_nav.insert(ro.room, RoomNav::build(&sources, &structs, ro.room)); }
         let mut tc = TrafficCtx::default();
-        let mut tug_claimed = BTreeSet::new();
+        let mut tug_claimed = vec![false; cands.len()];
         let mut new_tugs = Vec::new();
-        for &i in &imm_idx {
-            let c = &living[i];
-            let prev = self.mem.lt_map.get(&c.id).map(String::as_str);
-            let pick = score_and_pick_foot(&self.sim, c, &cands, spawn, &self.genome, prev, &claimed_counts, &claimed_energy, &cont_occ, &sat, true, home.energy_avail, home.energy_cap, &tug_claimed, &mut hand_cnt);
-            if let Some((ci, gr, gx, gy, grng)) = pick {
-                let cid = if ci == usize::MAX { format!("renew:{}", spawn.unwrap().id) } else { cands[ci].id.clone() };
-                self.mem.lt_map.insert(c.id.clone(), cid.clone());
-                *claimed_counts.entry(cid.clone()).or_insert(0.0) += 1.0;
-                if ci != usize::MAX {
-                    let pc = &cands[ci];
-                    if pc.ctype == 0 && world_cheb(&self.sim, c.room, c.x, c.y, pc.room, pc.src_x, pc.src_y) > 1 {
-                        *sat.claimed_work.entry(cid.clone()).or_insert(0) += c.work;
-                        *sat.enroute_counts.entry(cid.clone()).or_insert(0) += 1;
+        if !imm_idx.is_empty() {
+            let imm_id_map: HashMap<&str, usize> = cands.iter().enumerate().map(|(idx, c)| (c.id.as_str(), idx)).collect();
+            for &i in &imm_idx {
+                let c = &living[i];
+                let prev = self.mem.lt_map.get(&c.id).map(String::as_str);
+                let locked_idx = prev.and_then(|plt| imm_id_map.get(plt).copied());
+                let locked_renew = prev.is_some() && prev == renew_id.as_deref();
+                let pick = score_and_pick_foot(
+                    &self.sim, c, i, &cands, spawn, &self.genome, locked_idx, locked_renew,
+                    &claimed_counts, &claimed_energy, renew_claimed, &cont_occ, &sat, true,
+                    home.energy_avail, home.energy_cap, &tug_claimed, &mut hand_cnt,
+                );
+                if let Some((ci, gr, gx, gy, grng)) = pick {
+                    if ci == usize::MAX {
+                        self.mem.lt_map.insert(c.id.clone(), renew_id.as_ref().unwrap().clone());
+                        renew_claimed += 1.0;
+                    } else {
+                        let pc = &cands[ci];
+                        self.mem.lt_map.insert(c.id.clone(), pc.id.clone());
+                        claimed_counts[ci] += 1.0;
+                        if pc.ctype == 0 && world_cheb(&self.sim, c.room, c.x, c.y, pc.room, pc.src_x, pc.src_y) > 1 {
+                            let sl = pc.source_slot as usize;
+                            sat.claimed_work[sl] += c.work;
+                            sat.enroute_counts[sl] += 1;
+                        }
+                        if pc.ctype == 1 { claimed_energy[ci] += c.energy_free(); }
+                        else if pc.ctype == 2 || pc.ctype == 8 { claimed_energy[ci] += c.energy; }
                     }
-                    if pc.ctype == 1 { *claimed_energy.entry(cid).or_insert(0.0) += c.energy_free(); }
-                    else if pc.ctype == 2 || pc.ctype == 8 { *claimed_energy.entry(cid).or_insert(0.0) += c.energy; }
-                }
-                let at_goal = c.room == gr && cheb(c.x, c.y, gx, gy) as u32 <= grng;
-                self.mem.at_goal_map.insert(c.id.clone(), at_goal);
-                if !at_goal {
-                    let near_sp = spawn.is_some_and(|sp| c.room == sp.room && cheb(c.x, c.y, sp.x, sp.y) <= 2);
-                    new_tugs.push(make_tug_candidate(&self.genome, c, i, (gr, gx, gy, grng), near_sp));
-                }
-            } else { self.mem.lt_map.remove(&c.id); self.mem.at_goal_map.insert(c.id.clone(), false); }
+                    let at_goal = c.room == gr && cheb(c.x, c.y, gx, gy) as u32 <= grng;
+                    self.mem.at_goal_map.insert(c.id.clone(), at_goal);
+                    if !at_goal {
+                        let near_sp = spawn.is_some_and(|sp| c.room == sp.room && cheb(c.x, c.y, sp.x, sp.y) <= 2);
+                        new_tugs.push(make_tug_candidate(&self.genome, c, i, (gr, gx, gy, grng), near_sp));
+                    }
+                } else { self.mem.lt_map.remove(&c.id); self.mem.at_goal_map.insert(c.id.clone(), false); }
+            }
         }
         cands.extend(new_tugs);
+        claimed_counts.resize(cands.len(), 0.0);
+        claimed_energy.resize(cands.len(), 0.0);
+        tug_claimed.resize(cands.len(), false);
         let mut moves_to_do = Vec::with_capacity(mob_idx.len());
-        for &i in &mob_idx {
-            let c = &living[i];
-            let near_ce = structs.iter().any(|s| matches!(s.struct_type.as_str(), "container" | "storage") && s.room == c.room && cheb(c.x, c.y, s.x, s.y) <= 1 && s.energy >= 20.0);
-            let prev = self.mem.lt_map.get(&c.id).map(String::as_str);
-            let pick = score_and_pick_foot(&self.sim, c, &cands, spawn, &self.genome, prev, &claimed_counts, &claimed_energy, &cont_occ, &sat, near_ce, home.energy_avail, home.energy_cap, &tug_claimed, &mut hand_cnt);
-            if let Some((ci, _, _, _, _)) = pick {
-                if ci == usize::MAX {
-                    let rid = format!("renew:{}", spawn.unwrap().id);
-                    self.mem.lt_map.insert(c.id.clone(), rid.clone());
-                    *claimed_counts.entry(rid).or_insert(0.0) += 1.0;
-                } else {
-                    let pc = &cands[ci];
-                    self.mem.lt_map.insert(c.id.clone(), pc.id.clone());
-                    if pc.ctype == 5 { tug_claimed.insert(pc.id.clone()); } else {
-                        *claimed_counts.entry(pc.id.clone()).or_insert(0.0) += 1.0;
-                        if pc.ctype == 0 && world_cheb(&self.sim, c.room, c.x, c.y, pc.room, pc.src_x, pc.src_y) > 1 {
-                            *sat.claimed_work.entry(pc.id.clone()).or_insert(0) += c.work;
-                            *sat.enroute_counts.entry(pc.id.clone()).or_insert(0) += 1;
+        if !mob_idx.is_empty() {
+            let mob_id_map: HashMap<&str, usize> = cands.iter().enumerate().map(|(idx, c)| (c.id.as_str(), idx)).collect();
+            for &i in &mob_idx {
+                let c = &living[i];
+                let near_ce = structs.iter().any(|s| matches!(s.struct_type.as_str(), "container" | "storage") && s.room == c.room && cheb(c.x, c.y, s.x, s.y) <= 1 && s.energy >= 20.0);
+                let prev = self.mem.lt_map.get(&c.id).map(String::as_str);
+                let locked_idx = prev.and_then(|plt| mob_id_map.get(plt).copied());
+                let locked_renew = prev.is_some() && prev == renew_id.as_deref();
+                let pick = score_and_pick_foot(
+                    &self.sim, c, i, &cands, spawn, &self.genome, locked_idx, locked_renew,
+                    &claimed_counts, &claimed_energy, renew_claimed, &cont_occ, &sat, near_ce,
+                    home.energy_avail, home.energy_cap, &tug_claimed, &mut hand_cnt,
+                );
+                if let Some((ci, _, _, _, _)) = pick {
+                    if ci == usize::MAX {
+                        self.mem.lt_map.insert(c.id.clone(), renew_id.as_ref().unwrap().clone());
+                        renew_claimed += 1.0;
+                    } else {
+                        let pc = &cands[ci];
+                        self.mem.lt_map.insert(c.id.clone(), pc.id.clone());
+                        if pc.ctype == 5 { tug_claimed[ci] = true; } else {
+                            claimed_counts[ci] += 1.0;
+                            if pc.ctype == 0 && world_cheb(&self.sim, c.room, c.x, c.y, pc.room, pc.src_x, pc.src_y) > 1 {
+                                let sl = pc.source_slot as usize;
+                                sat.claimed_work[sl] += c.work;
+                                sat.enroute_counts[sl] += 1;
+                            }
+                            if pc.ctype == 1 { claimed_energy[ci] += c.energy_free(); }
+                            else if pc.ctype == 2 || pc.ctype == 8 { claimed_energy[ci] += c.energy; }
                         }
-                        if pc.ctype == 1 { *claimed_energy.entry(pc.id.clone()).or_insert(0.0) += c.energy_free(); }
-                        else if pc.ctype == 2 || pc.ctype == 8 { *claimed_energy.entry(pc.id.clone()).or_insert(0.0) += c.energy; }
                     }
-                }
-            } else { self.mem.lt_map.remove(&c.id); }
-            moves_to_do.push((i, pick));
+                } else { self.mem.lt_map.remove(&c.id); }
+                moves_to_do.push((i, pick));
+            }
         }
         self.metrics.ns_nn += t_nn2.elapsed().as_nanos() as u64;
 
@@ -316,23 +388,25 @@ impl SimRunner {
         self.metrics.ns_pf += t_pf.elapsed().as_nanos() as u64;
 
         let t_nn3 = Instant::now();
-        let (mut slots, mut rem_need) = (BTreeMap::<String, HandSlotState>::new(), BTreeMap::<String, f64>::new());
-        let (mut xfers, mut hres) = (BTreeSet::<(String, String)>::new(), BTreeMap::<String, u32>::new());
-        for c in &living {
+        let mut slots: Vec<Option<HandSlotState>> = (0..living.len()).map(|_| None).collect();
+        let mut rem_need: Vec<f64> = structs.iter().map(ObjInfo::energy_free).collect();
+        let mut xfers: Vec<(u16, u16)> = Vec::new();
+        let mut hres: Vec<u32> = vec![0; living.len()];
+        for i in 0..living.len() {
             let (dual, hcnt) = run_creep_hand_slots(
-                &self.sim, c, &self.genome, self.sim.room_idx, &sources, &drops, &tombs, &ruins,
+                &self.sim, i, &self.genome, self.sim.room_idx, &sources, &drops, &tombs, &ruins,
                 &structs, &sites, Some(&ctrl), &remote_ctrls, &living, &mut slots, &mut rem_need,
                 &mut xfers, &field_ctx, &mut ib, &mut hand_cnt,
             );
             if dual { self.mem.dual_hand_ticks += 1; }
-            hres.insert(c.id.clone(), hcnt);
+            hres[i] = hcnt;
         }
         self.metrics.ns_nn += t_nn3.elapsed().as_nanos() as u64;
 
         let (moved, pulls) = tc.flush(&self.sim, &living, &room_nav, &mut ib);
         self.mem.pull_actions += pulls;
-        for c in &living {
-            let hc = hres.get(&c.id).copied().unwrap_or(0);
+        for (i, c) in living.iter().enumerate() {
+            let hc = hres[i];
             if (moved.contains(&c.id) && hc >= 1) || hc >= 2 { self.mem.concurrent_hf_ticks += 1; }
         }
         self.mem.harvested_energy += hand_cnt.harvested_energy;
@@ -346,6 +420,12 @@ impl SimRunner {
         let t_eng = Instant::now();
         self.sim.step_tick(ib.build_intents());
         self.metrics.ns_engine += t_eng.elapsed().as_nanos() as u64;
+        if let Some((lvl, mine)) = self.home_ctrl_status() {
+            if mine && lvl >= 5 && self.mem.rcl5_tick.is_none() {
+                self.mem.rcl5_tick = Some(self.sim.world.time);
+            }
+        }
+        true
     }
 
     fn issue_spawn(&mut self, ib: &mut IntentBuilder, sp: &ObjInfo, home: &RoomSnap, ctrl: &ObjInfo, dec: &BodyDecision) {

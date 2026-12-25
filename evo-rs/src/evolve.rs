@@ -1,8 +1,9 @@
-//! Zero-copy 3-rung in-memory funnel evolution, optional mid-game mother-fork screening,
-//! parallel multi-seed evaluation, and JSON report/checkpoint persistence.
+//! Zero-copy 3-rung in-memory funnel evolution with deterministic cached elite passthrough,
+//! optional mid-game mother-fork screening, and parallel multi-seed evaluation.
 
 use crate::body::Rng;
 use crate::cma_es::{generate_offspring, SepCmaEs};
+use crate::evolve_io::{cand_to_json, jnum, jopt_u64, write_json};
 use crate::genome::{load_warm_start_entries, load_weights_from_json, GenomeV4};
 use crate::runtime::{EvalRunMetrics, SimRunner};
 use crate::scoring::{
@@ -11,9 +12,7 @@ use crate::scoring::{
 };
 use crate::world::{setup_world, WorldMode};
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 use util::json::Json;
@@ -36,75 +35,13 @@ pub struct EvolveConfig {
     pub checkpoint_path: Option<String>,
 }
 
-fn jnum(v: f64) -> Json { Json::Num(if v.is_finite() { v } else { 0.0 }) }
-fn jopt_u64(v: Option<u64>) -> Json { v.map_or(Json::Null, |x| Json::Num(x as f64)) }
-
-fn eval_metrics_to_json(sr: &SeedEvalResult) -> Json {
-    let m = &sr.metrics;
-    let s = &sr.score;
-    Json::Obj(vec![
-        ("seed".into(), Json::Num(sr.seed as f64)),
-        ("rcl".into(), Json::Num(m.rcl as f64)),
-        ("progress".into(), jnum(m.progress)),
-        ("cumProgress".into(), Json::Num(m.cum_progress as f64)),
-        ("fitness".into(), jnum(s.fitness)),
-        ("rcl2Tick".into(), jopt_u64(m.rcl2_tick)),
-        ("rcl3Tick".into(), jopt_u64(m.rcl3_tick)),
-        ("rcl4Tick".into(), jopt_u64(m.rcl4_tick)),
-        ("rcl5Tick".into(), jopt_u64(m.rcl5_tick)),
-        ("aliveCreeps".into(), Json::Num(m.alive_creeps as f64)),
-        ("totalSpawned".into(), Json::Num(m.total_spawned as f64)),
-        ("zeroMoveSpawned".into(), Json::Num(m.zero_move_spawned as f64)),
-        ("pullActions".into(), Json::Num(m.pull_actions as f64)),
-        ("renewActions".into(), Json::Num(m.renew_actions as f64)),
-        ("dropActions".into(), Json::Num(m.drop_actions as f64)),
-        ("extBuilt".into(), Json::Num(m.ext_built as f64)),
-        ("contBuilt".into(), Json::Num(m.cont_built as f64)),
-        ("storageBuilt".into(), Json::Num(m.storage_built as f64)),
-        ("roadsBuilt".into(), Json::Num(m.roads_built as f64)),
-        ("energyCap".into(), Json::Num(m.energy_cap as f64)),
-        ("remotesSeen".into(), Json::Num(m.remotes_seen as f64)),
-        ("remotesReserved".into(), Json::Num(m.remotes_reserved as f64)),
-        ("reserveActions".into(), Json::Num(m.reserve_actions as f64)),
-        ("remoteHarvestedEnergy".into(), jnum(m.remote_harvested_energy)),
-        ("harvestedEnergy".into(), jnum(m.harvested_energy)),
-        ("deliveredSpawnEnergy".into(), jnum(m.delivered_spawn_energy)),
-        ("concurrentHFTicks".into(), Json::Num(m.concurrent_hf_ticks as f64)),
-        ("dualHandTicks".into(), Json::Num(m.dual_hand_ticks as f64)),
-        ("spawnPos".into(), Json::Arr(vec![Json::Num(m.spawn_pos.0 as f64), Json::Num(m.spawn_pos.1 as f64)])),
-        ("defaultSpawnPos".into(), Json::Arr(vec![Json::Num(m.default_spawn_pos.0 as f64), Json::Num(m.default_spawn_pos.1 as f64)])),
-        ("errors".into(), Json::Num(m.errors as f64)),
-    ])
-}
-
-fn cand_to_json(c: &CandidateEval, include_weights: bool) -> Json {
-    let mut fields = vec![
-        ("origin".into(), Json::Str(c.origin.clone())),
-        ("meanFitness".into(), jnum(c.mean_fitness)),
-        ("minSeedFitness".into(), jnum(c.min_seed_fitness)),
-        ("meanCumProgress".into(), jnum(c.mean_cum_progress)),
-        ("maxRcl".into(), Json::Num(c.max_rcl as f64)),
-        ("maxEnergyCap".into(), Json::Num(c.max_energy_cap as f64)),
-        ("meanEnergyCap".into(), jnum(c.mean_energy_cap)),
-        ("totalExtBuilt".into(), Json::Num(c.total_ext_built as f64)),
-        ("totalReserveActions".into(), Json::Num(c.total_reserve_actions as f64)),
-        ("totalRemoteEnergy".into(), jnum(c.total_remote_energy)),
-        ("totalErrors".into(), Json::Num(c.total_errors as f64)),
-        ("seeds".into(), Json::Arr(c.seeds.iter().map(eval_metrics_to_json).collect())),
-    ];
-    if include_weights {
-        fields.push(("weights".into(), Json::Arr(c.weights.iter().map(|&w| jnum((w * 100_000.0).round() / 100_000.0)).collect())));
-    }
-    Json::Obj(fields)
-}
-
-fn write_json(path: &str, val: &Json) -> Result<(), String> {
-    if let Some(parent) = Path::new(path).parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-        }
-    }
-    fs::write(path, val.stringify_pretty(2)).map_err(|e| format!("write {path}: {e}"))
+#[allow(dead_code)]
+pub struct EvolveSummary {
+    pub gen_best_fitness: Vec<f64>,
+    pub gen_ticks: Vec<u64>,
+    pub total_ticks: u64,
+    pub total_errors: u64,
+    pub champion: CandidateEval,
 }
 
 fn summarize_runners(
@@ -155,21 +92,22 @@ pub fn eval_weights_parallel(
     ticks: u64,
     threads: usize,
     score_mode: ScoreMode,
-) -> Result<CandidateEval, String> {
+) -> Result<(CandidateEval, u64), String> {
     let g = GenomeV4::decode(weights)?;
+    let ran_ticks = AtomicU64::new(0);
     let results: Mutex<Vec<(usize, SeedEvalResult)>> = Mutex::new(Vec::with_capacity(seeds.len()));
     run_batch_parallel(seeds.len(), threads, |si, pool| {
         let seed = seeds[si];
         let sim = setup_world(seed, mode, None, pool).expect("setup_world");
         let mut r = SimRunner::new(sim, g.clone());
-        r.run_ticks(ticks);
+        ran_ticks.fetch_add(r.run_ticks(ticks), Ordering::Relaxed);
         let sc = compute_score(&r.metrics, ticks, score_mode);
         results.lock().unwrap().push((si, SeedEvalResult { seed, metrics: r.metrics, score: sc }));
     });
     let mut rows = results.into_inner().unwrap();
     rows.sort_by_key(|(i, _)| *i);
     let srs = rows.into_iter().map(|(_, s)| s).collect();
-    Ok(CandidateEval::summarize(0, origin, weights.to_vec(), srs))
+    Ok((CandidateEval::summarize(0, origin, weights.to_vec(), srs), ran_ticks.load(Ordering::Relaxed)))
 }
 
 pub fn run_eval_cli(
@@ -187,12 +125,11 @@ pub fn run_eval_cli(
     for p in paths {
         let w = load_weights_from_json(p)?;
         let t0 = Instant::now();
-        let ev = eval_weights_parallel(&w, p.clone(), mode, seeds, ticks, threads, score_mode)?;
+        let (ev, tot_ticks) = eval_weights_parallel(&w, p.clone(), mode, seeds, ticks, threads, score_mode)?;
         let dt = t0.elapsed().as_secs_f64();
-        let tot_ticks = seeds.len() as u64 * ticks;
         println!(
-            "[eval] world={} score={} ticks={} elapsed={:.2}s agg_tps={:.1} meanFit={:.1} minFit={:.1} meanCum={:.0} maxRcl={} maxCap={} meanCap={:.0} ext={} res={} remE={:.0} errs={} weights={}",
-            mode.as_str(), score_mode.as_str(), ticks, dt, tot_ticks as f64 / dt.max(1e-6),
+            "[eval] world={} score={} ticks={} simTicks={} elapsed={:.2}s agg_tps={:.1} meanFit={:.1} minFit={:.1} meanCum={:.0} maxRcl={} maxCap={} meanCap={:.0} ext={} res={} remE={:.0} errs={} weights={}",
+            mode.as_str(), score_mode.as_str(), ticks, tot_ticks, dt, tot_ticks as f64 / dt.max(1e-6),
             ev.mean_fitness, ev.min_seed_fitness, ev.mean_cum_progress, ev.max_rcl, ev.max_energy_cap,
             ev.mean_energy_cap, ev.total_ext_built, ev.total_reserve_actions, ev.total_remote_energy, ev.total_errors, p
         );
@@ -200,8 +137,8 @@ pub fn run_eval_cli(
             let m = &sr.metrics;
             let reloc = m.spawn_pos != m.default_spawn_pos;
             println!(
-                "  seed={:<2} rcl={} cum={:<7} fit={:<9.1} r2={:?} r3={:?} r4={:?} cap={:<4} ext={}/{} cont={} rd={} sp={} reloc={} alive={} spawned={} 0M={} pull={} renew={} drop={} res={} remE={:.0} err={}",
-                sr.seed, m.rcl, m.cum_progress, sr.score.fitness, m.rcl2_tick, m.rcl3_tick, m.rcl4_tick,
+                "  seed={:<2} rcl={} cum={:<7} fit={:<9.1} r2={:?} r3={:?} r4={:?} r5={:?} cap={:<4} ext={}/{} cont={} rd={} sp={} reloc={} alive={} spawned={} 0M={} pull={} renew={} drop={} res={} remE={:.0} err={}",
+                sr.seed, m.rcl, m.cum_progress, sr.score.fitness, m.rcl2_tick, m.rcl3_tick, m.rcl4_tick, m.rcl5_tick,
                 m.energy_cap, m.ext_built, m.ext_placed, m.cont_built, m.roads_built,
                 format!("{},{}", m.spawn_pos.0, m.spawn_pos.1), reloc, m.alive_creeps, m.total_spawned,
                 m.zero_move_spawned, m.pull_actions, m.renew_actions, m.drop_actions,
@@ -223,12 +160,13 @@ fn eval_slice_then_full(
     let r2 = cfg.rungs[1];
     let r3 = cfg.rungs[2];
     let tail_r2 = r2.saturating_sub(slice_t);
+    let ran_ticks = AtomicU64::new(0);
     let mothers_m: Mutex<Vec<(usize, SimRunner)>> = Mutex::new(Vec::with_capacity(ns));
     let rg = GenomeV4::decode(ref_weights).expect("ref genome");
     run_batch_parallel(ns, cfg.threads, |si, pool| {
         let sim = setup_world(cfg.seeds[si], cfg.mode, None, pool).expect("setup mother");
         let mut r = SimRunner::new(sim, rg.clone());
-        r.run_ticks(slice_t);
+        ran_ticks.fetch_add(r.run_ticks(slice_t), Ordering::Relaxed);
         mothers_m.lock().unwrap().push((si, r));
     });
     let mut mothers_v = mothers_m.into_inner().unwrap();
@@ -241,7 +179,7 @@ fn eval_slice_then_full(
         let (ci, si) = (job / ns, job % ns);
         let g = GenomeV4::decode(&items[ci].1).expect("decode");
         let mut child = mothers[si].fork_with_genome(g);
-        child.run_ticks(tail_r2);
+        ran_ticks.fetch_add(child.run_ticks(tail_r2), Ordering::Relaxed);
         *screen_slots[job].lock().unwrap() = Some(child);
     });
     let mut runners: Vec<Option<SimRunner>> = screen_slots.into_iter().map(|m| m.into_inner().unwrap()).collect();
@@ -260,21 +198,22 @@ fn eval_slice_then_full(
         let g = GenomeV4::decode(&items[ci].1).expect("decode");
         let sim = setup_world(cfg.seeds[si], cfg.mode, None, pool).expect("setup_world");
         let mut r = SimRunner::new(sim, g);
-        r.run_ticks(r3);
+        ran_ticks.fetch_add(r.run_ticks(r3), Ordering::Relaxed);
         *full_slots[job].lock().unwrap() = Some(r);
     });
     let mut full_r: Vec<Option<SimRunner>> = full_slots.into_iter().map(|m| m.into_inner().unwrap()).collect();
     let fin_items: Vec<(String, Vec<f64>)> = fin_ids.iter().map(|&ci| items[ci].clone()).collect();
     let fidx: Vec<usize> = (0..fin_items.len()).collect();
     let finals = summarize_runners(&fin_items, &mut full_r, &cfg.seeds, &fidx, r3, cfg.score_mode);
-    let total_ticks = ns as u64 * slice_t + (n * ns) as u64 * tail_r2 + (fin_ids.len() * ns) as u64 * r3;
-    (finals, total_ticks)
+    (finals, ran_ticks.load(Ordering::Relaxed))
 }
 
 fn eval_funnel_in_memory(items: &[(String, Vec<f64>)], cfg: &EvolveConfig, keep1: usize, keep2: usize) -> (Vec<CandidateEval>, u64) {
     let [r1, r2, r3] = cfg.rungs;
     let n = items.len();
+    if n == 0 { return (Vec::new(), 0); }
     let ns = cfg.seeds.len();
+    let ran_ticks = AtomicU64::new(0);
     let slots: Vec<Mutex<Option<SimRunner>>> = (0..n * ns).map(|_| Mutex::new(None)).collect();
 
     // Stage 1: 0 -> r1
@@ -283,7 +222,7 @@ fn eval_funnel_in_memory(items: &[(String, Vec<f64>)], cfg: &EvolveConfig, keep1
         let g = GenomeV4::decode(&items[ci].1).expect("decode");
         let sim = setup_world(cfg.seeds[si], cfg.mode, None, pool).expect("setup_world");
         let mut r = SimRunner::new(sim, g);
-        r.run_ticks(r1);
+        ran_ticks.fetch_add(r.run_ticks(r1), Ordering::Relaxed);
         *slots[job].lock().unwrap() = Some(r);
     });
     let mut runners: Vec<Option<SimRunner>> = slots.into_iter().map(|m| m.into_inner().unwrap()).collect();
@@ -293,25 +232,21 @@ fn eval_funnel_in_memory(items: &[(String, Vec<f64>)], cfg: &EvolveConfig, keep1
         .into_iter()
         .map(|p| s1[p.index].id)
         .collect();
-    let mut total_ticks = (n * ns) as u64 * r1;
 
     // Stage 2: resume in memory r1 -> r2 (zero replay!)
     if r2 > r1 {
         let d2 = r2 - r1;
         let mut s2_slots: Vec<Mutex<Option<SimRunner>>> = Vec::with_capacity(surv1.len() * ns);
         for &ci in &surv1 {
-            for si in 0..ns {
-                s2_slots.push(Mutex::new(runners[ci * ns + si].take()));
-            }
+            for si in 0..ns { s2_slots.push(Mutex::new(runners[ci * ns + si].take())); }
         }
         run_batch_parallel(s2_slots.len(), cfg.threads, |job, _| {
             let mut opt = s2_slots[job].lock().unwrap();
-            if let Some(r) = opt.as_mut() { r.run_ticks(d2); }
+            if let Some(r) = opt.as_mut() { ran_ticks.fetch_add(r.run_ticks(d2), Ordering::Relaxed); }
         });
         for (k, &ci) in surv1.iter().enumerate() {
             for si in 0..ns { runners[ci * ns + si] = s2_slots[k * ns + si].lock().unwrap().take(); }
         }
-        total_ticks += (surv1.len() * ns) as u64 * d2;
     }
     let s2 = summarize_runners(items, &mut runners, &cfg.seeds, &surv1, r2, cfg.score_mode);
     let surv2: Vec<usize> = select_ecological_elites(&s2, keep2.min(surv1.len()))
@@ -324,24 +259,42 @@ fn eval_funnel_in_memory(items: &[(String, Vec<f64>)], cfg: &EvolveConfig, keep1
         let d3 = r3 - r2;
         let mut s3_slots: Vec<Mutex<Option<SimRunner>>> = Vec::with_capacity(surv2.len() * ns);
         for &ci in &surv2 {
-            for si in 0..ns {
-                s3_slots.push(Mutex::new(runners[ci * ns + si].take()));
-            }
+            for si in 0..ns { s3_slots.push(Mutex::new(runners[ci * ns + si].take())); }
         }
         run_batch_parallel(s3_slots.len(), cfg.threads, |job, _| {
             let mut opt = s3_slots[job].lock().unwrap();
-            if let Some(r) = opt.as_mut() { r.run_ticks(d3); }
+            if let Some(r) = opt.as_mut() { ran_ticks.fetch_add(r.run_ticks(d3), Ordering::Relaxed); }
         });
         for (k, &ci) in surv2.iter().enumerate() {
             for si in 0..ns { runners[ci * ns + si] = s3_slots[k * ns + si].lock().unwrap().take(); }
         }
-        total_ticks += (surv2.len() * ns) as u64 * d3;
     }
     let finals = summarize_runners(items, &mut runners, &cfg.seeds, &surv2, r3, cfg.score_mode);
-    (finals, total_ticks)
+    (finals, ran_ticks.load(Ordering::Relaxed))
+}
+
+fn merge_cached_and_new_finals(cached_elites: &[CandidateEval], new_finals: Vec<CandidateEval>) -> Vec<CandidateEval> {
+    let mut merged = Vec::with_capacity(cached_elites.len() + new_finals.len());
+    for (k, elite) in cached_elites.iter().enumerate() {
+        let mut c = elite.clone();
+        c.id = k;
+        c.origin = format!("elite#{k}");
+        merged.push(c);
+    }
+    for mut cand in new_finals {
+        if merged.iter().all(|e| e.weights != cand.weights) {
+            cand.id = merged.len();
+            merged.push(cand);
+        }
+    }
+    merged
 }
 
 pub fn run_evolve(cfg: EvolveConfig) -> Result<(), String> {
+    run_evolve_summary(cfg).map(|_| ())
+}
+
+pub fn run_evolve_summary(cfg: EvolveConfig) -> Result<EvolveSummary, String> {
     check_training_seeds(&cfg.seeds)?;
     if !(cfg.rungs[0] <= cfg.rungs[1] && cfg.rungs[1] <= cfg.rungs[2] && cfg.rungs[2] > 0) {
         return Err(format!("invalid rungs {:?}; expected 0 < r1 <= r2 <= r3", cfg.rungs));
@@ -366,6 +319,8 @@ pub fn run_evolve(cfg: EvolveConfig) -> Result<(), String> {
     let keep2 = (cfg.elites + 2).max((cfg.elites as f64 * 1.6).ceil() as usize).min(keep1);
 
     let mut history_json = Vec::new();
+    let mut gen_best_fitness = Vec::with_capacity(cfg.gens);
+    let mut gen_ticks_hist = Vec::with_capacity(cfg.gens);
     let mut champion: Option<CandidateEval> = None;
     let mut last_elites: Vec<CandidateEval> = Vec::new();
     let mut grand_ticks = 0u64;
@@ -374,21 +329,35 @@ pub fn run_evolve(cfg: EvolveConfig) -> Result<(), String> {
 
     for gen in 1..=cfg.gens {
         let t_gen = Instant::now();
-        let mut items: Vec<(String, Vec<f64>)> = Vec::with_capacity(cfg.pop);
-        if gen == 1 {
-            for (p, w) in &warm { items.push((format!("warm:{p}"), w.clone())); }
+        let (finals, gen_ticks, gen_errs) = if cfg.slice_ticks.is_none() && gen >= 2 && !last_elites.is_empty() {
+            // Deterministic cached elite passthrough: evaluate only fresh offspring through the 3-rung funnel.
+            let new_count = cfg.pop.saturating_sub(last_elites.len());
+            let new_items = generate_offspring(&cma, &elite_weights, new_count, &mut rng);
+            let keep1_new = cfg.elites.max((new_count as f64 * 0.45).ceil() as usize).min(new_count);
+            let keep2_new = cfg.elites.max((new_count as f64 * 0.22).ceil() as usize).min(keep1_new);
+            let (new_finals, ticks) = eval_funnel_in_memory(&new_items, &cfg, keep1_new, keep2_new);
+            let errs: u64 = new_finals.iter().map(|c| c.total_errors).sum();
+            let merged = merge_cached_and_new_finals(&last_elites, new_finals);
+            (merged, ticks, errs)
         } else {
-            for (k, w) in elite_weights.iter().enumerate() {
-                if items.len() < cfg.pop { items.push((format!("elite#{k}"), w.clone())); }
+            let mut items: Vec<(String, Vec<f64>)> = Vec::with_capacity(cfg.pop);
+            if gen == 1 {
+                for (p, w) in &warm { items.push((format!("warm:{p}"), w.clone())); }
+            } else {
+                for (k, w) in elite_weights.iter().enumerate() {
+                    if items.len() < cfg.pop { items.push((format!("elite#{k}"), w.clone())); }
+                }
             }
-        }
-        let need = cfg.pop.saturating_sub(items.len());
-        items.extend(generate_offspring(&cma, &elite_weights, need, &mut rng));
-
-        let (finals, gen_ticks) = match cfg.slice_ticks {
-            Some(st) => eval_slice_then_full(&items, &elite_weights[0], &cfg, st, keep2),
-            None => eval_funnel_in_memory(&items, &cfg, keep1, keep2),
+            let need = cfg.pop.saturating_sub(items.len());
+            items.extend(generate_offspring(&cma, &elite_weights, need, &mut rng));
+            let (finals, ticks) = match cfg.slice_ticks {
+                Some(st) => eval_slice_then_full(&items, &elite_weights[0], &cfg, st, keep2),
+                None => eval_funnel_in_memory(&items, &cfg, keep1, keep2),
+            };
+            let errs: u64 = finals.iter().map(|c| c.total_errors).sum();
+            (finals, ticks, errs)
         };
+
         let picks = select_ecological_elites(&finals, cfg.elites);
         let mut bucket_counts: BTreeMap<&str, usize> = BTreeMap::new();
         let mut new_elites = Vec::with_capacity(picks.len());
@@ -407,9 +376,10 @@ pub fn run_evolve(cfg: EvolveConfig) -> Result<(), String> {
 
         let best = finals.iter().max_by(|a, b| a.mean_fitness.total_cmp(&b.mean_fitness)).expect("non-empty finals").clone();
         if champion.as_ref().is_none_or(|c| best.mean_fitness > c.mean_fitness) { champion = Some(best.clone()); }
-        let gen_errs: u64 = finals.iter().map(|c| c.total_errors).sum();
         grand_ticks += gen_ticks;
         grand_errors += gen_errs;
+        gen_best_fitness.push(best.mean_fitness);
+        gen_ticks_hist.push(gen_ticks);
         let dt = t_gen.elapsed().as_secs_f64();
         println!(
             "[gen {gen}/{}] elapsed={dt:.2}s agg_tps={:.1} best_fit={:.1} best_rcl={} best_cum={:.0} max_cap={} res={} remE={:.0} errs={gen_errs} sigma={:.4} mean_std={:.4} buckets=[top={},infra={},remote={},floor={}]",
@@ -441,12 +411,11 @@ pub fn run_evolve(cfg: EvolveConfig) -> Result<(), String> {
     }
 
     let total_dt = t_all.elapsed().as_secs_f64();
+    let champ = champion.expect("at least one generation");
     println!(
         "[evolve-done] gens={} total_ticks={} total_elapsed={:.2}s agg_tps={:.1} total_errors={} champ_fit={:.1} champ_rcl={} champ_cum={:.0}",
         cfg.gens, grand_ticks, total_dt, grand_ticks as f64 / total_dt.max(1e-6), grand_errors,
-        champion.as_ref().map_or(0.0, |c| c.mean_fitness),
-        champion.as_ref().map_or(0, |c| c.max_rcl),
-        champion.as_ref().map_or(0.0, |c| c.mean_cum_progress)
+        champ.mean_fitness, champ.max_rcl, champ.mean_cum_progress
     );
     if let Some(ref op) = cfg.out_path {
         let report = Json::Obj(vec![
@@ -465,11 +434,11 @@ pub fn run_evolve(cfg: EvolveConfig) -> Result<(), String> {
             ("totalElapsedSec".into(), jnum(total_dt)),
             ("aggTps".into(), jnum(grand_ticks as f64 / total_dt.max(1e-6))),
             ("totalErrors".into(), Json::Num(grand_errors as f64)),
-            ("champion".into(), cand_to_json(champion.as_ref().unwrap(), true)),
+            ("champion".into(), cand_to_json(&champ, true)),
             ("elites".into(), Json::Arr(last_elites.iter().map(|e| cand_to_json(e, true)).collect())),
             ("history".into(), Json::Arr(history_json)),
         ]);
         write_json(op, &report)?;
     }
-    Ok(())
+    Ok(EvolveSummary { gen_best_fitness, gen_ticks: gen_ticks_hist, total_ticks: grand_ticks, total_errors: grand_errors, champion: champ })
 }

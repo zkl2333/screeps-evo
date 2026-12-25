@@ -4,6 +4,7 @@ mod bench;
 mod body;
 mod cma_es;
 mod evolve;
+mod evolve_io;
 mod genome;
 mod hands;
 mod hands_slots;
@@ -19,6 +20,8 @@ mod world;
 mod world_init;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_speedup;
 
 use evolve::EvolveConfig;
 use genome::{default_warm_start_paths, default_weights_path, load_weights_from_json};

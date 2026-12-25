@@ -8,6 +8,10 @@ Full 1,404-dim `evo-v4` pure-Rust, V8-free direct-to-`krebs` simulation and `Sep
 - **Bit-exact in-memory clone resume**: forks `krebs::engine::world::World` via COW `Arc` snapshots and clones deterministic driver state.
 - **Exact 3-part factored foot scoring**: precomputes candidate (16-dim) and creep (8-dim) projections once per tick; inner loop evaluates only 4 pair-dependent weights (`< 1e-11` error vs full `28x16`).
 - **Pure cyber-Mendel zero-crutch evolution**: zero hand-coded spawn emergencies, zero infra-head overrides, zero organ-unlock biases or `-5.5` gate wakeups, and neutral progress-only construction-site urgency; offspring come purely from 60% `Sep-CMA-ES` + 40% 8-organ block crossover with symmetric Gaussian mutation.
+- **Zero-loss 3-cut speedup & 50,000-tick RCL 5 finish-line stop**:
+  - **Cached elite passthrough**: from generation 2 onward (in 3-rung funnel mode), previous-generation elites carry their deterministic full-horizon (`r3`) evaluations straight into the final pool without re-simulation, guaranteeing monotonic `best.mean_fitness` and ~35% fewer ticks per generation.
+  - **Early finish & dead-state stop**: `SimRunner::run_ticks` stops immediately upon reaching RCL 5 (preserving the `(max_ticks - rcl5_tick) * 120.0` speed bonus) or permanent `RCL 0` / unowned controller loss (`time > 2`), while never stopping early at `RCL >= 1` so passive spawn energy regen remains intact.
+  - **Local 3x3 sandbox pruning & O(1) hot loops**: freezes distant non-3x3 rooms (plus diagonal `keeperLair` rooms) to `"out of borders"`, disables 8 unrelated global MMO cronjobs (keeping `roomsForceUpdate` and `genInvaders`), and replaces per-tick hot-loop `BTreeMap<String>` / `BTreeSet` lookups with dense indexed arrays.
 - **Multi-elite checkpoint warm-start**: `--warm-start data/ckpt.json` automatically expands `champion` (first, as initial `Sep-CMA-ES` mean) plus all unique `elites` into generation 1, while remaining compatible with single-genome JSON files.
 
 ## Setup
@@ -22,9 +26,14 @@ The script checks `KREBS_ROOT` first, then falls back to relative paths `../../k
 
 ## Commands
 
+For maximum native CPU throughput (with `[profile.release]` fat LTO + single codegen unit), prefix builds/runs with `RUSTFLAGS="-C target-cpu=native"`:
+
 ```bash
 # Run unit & invariant tests (incl. factorization, resume/fork isolation, eco elites, blind firewall, <500-line gate)
-cargo test --release
+RUSTFLAGS="-C target-cpu=native" cargo test --release
+
+# 50,000-tick RCL 5 finish-line evolution with cached elite passthrough
+RUSTFLAGS="-C target-cpu=native" cargo run --release -- evolve --world 1x1 --seeds 3,2,7,5,10,13 --warm-start data/v5-mendel-6seeds-g25.json --pop 64 --elites 12 --gens 20 --rungs 5000,15000,50000 --score-mode v5 --threads 10 --out data/v5-50k.json --checkpoint-out data/v5-50k-ckpt.json
 
 # Evaluate one or more weight JSON files across seeds (blind seeds 11/19 require --allow-blind-seed)
 cargo run --release -- eval --world 3x3 --seeds 3,2,7 --ticks 25000 --score-mode v5

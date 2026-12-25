@@ -33,7 +33,18 @@ fn default_engine_config() -> EngineConfig {
         history_chunk_size: 20,
         socket_update_throttle_ms: 200,
         history: false,
-        disabled_cronjobs: Vec::new(),
+        // Disable global MMO cronjobs unrelated to single-room + adjacent-remote racing;
+        // keep `roomsForceUpdate` (refreshes local sources after creep withdrawal) and `genInvaders`.
+        disabled_cronjobs: vec![
+            "genPowerBanks".into(),
+            "purgeTransactions".into(),
+            "recreateNpcOrders".into(),
+            "calcMarketStats".into(),
+            "deletePowerCreeps".into(),
+            "genDeposits".into(),
+            "genStrongholds".into(),
+            "expandStrongholds".into(),
+        ],
     }
 }
 
@@ -101,6 +112,47 @@ fn adjacent_normal_rooms(w: &World, home: RoomIdx) -> Vec<RoomIdx> {
     out
 }
 
+fn freeze_distant_rooms(w: &mut World, home: RoomIdx, adj_rooms: &[RoomIdx]) -> Result<(), String> {
+    let home_xy = w.meta.rooms[home as usize].xy;
+    let n = w.rooms.len();
+    let mut frozen = vec![false; n];
+    let mut to_close: Vec<String> = Vec::new();
+    let mut removes: Vec<Write> = Vec::new();
+
+    for ri in 0..n as RoomIdx {
+        if w.meta.rooms[ri as usize].removed || ri == home || adj_rooms.contains(&ri) {
+            continue;
+        }
+        let xy = w.meta.rooms[ri as usize].xy;
+        let outside_3x3 = (xy.x - home_xy.x).abs() > 1 || (xy.y - home_xy.y).abs() > 1;
+        let diag_keeper = !outside_3x3
+            && w.rooms[ri as usize]
+                .objects
+                .iter()
+                .any(|d| d.obj.get(atom!("type")).and_then(Val::as_str) == Some("keeperLair"));
+        if outside_3x3 || diag_keeper {
+            frozen[ri as usize] = true;
+            to_close.push(w.meta.rooms[ri as usize].name.to_string());
+            for d in w.rooms[ri as usize].objects.iter() {
+                removes.push(Write::Remove(d.id().as_str().into()));
+            }
+        }
+    }
+    for name in &to_close {
+        mapgen::close_room(w, name);
+    }
+    if !removes.is_empty() {
+        coll::write(w, "rooms.objects", removes).map_err(|e| format!("clear frozen room objects: {e}"))?;
+    }
+    let prev_active = w.active.take();
+    for ar in prev_active {
+        if !frozen[ar as usize] {
+            w.active.insert(ar);
+        }
+    }
+    Ok(())
+}
+
 pub fn setup_world(
     seed: u64,
     mode: WorldMode,
@@ -123,6 +175,7 @@ pub fn setup_world(
     };
     let room_name = w.meta.rooms[r as usize].name.to_string();
     let adj_rooms = adjacent_normal_rooms(&w, r);
+    freeze_distant_rooms(&mut w, r, &adj_rooms)?;
 
     let user_doc = json_obj(Json::Obj(vec![
         ("username".into(), Json::Str(BOT_NAME.into())),

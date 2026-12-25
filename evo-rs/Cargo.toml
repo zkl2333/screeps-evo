@@ -11,6 +11,6 @@ engine = { path = ".krebs/crates/engine" }
 
 [profile.release]
 debug = 0
-codegen-units = 4
-lto = "thin"
-panic = "unwind"
+codegen-units = 1
+lto = "fat"
+panic = "abort"

@@ -5,7 +5,7 @@ use crate::sense::{cheb, world_cheb, ObjInfo, RoomIntel};
 use crate::supply::{can_physically_renew, FieldContext};
 use crate::world::SimWorld;
 use engine::world::RoomIdx;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub use crate::hands_slots::{run_creep_hand_slots, HandCounters, HandSlotState};
 
@@ -21,22 +21,34 @@ pub struct FootCandidate {
     pub src_y: u8,
     pub range: u32,
     pub open_adj: u32,
+    pub source_slot: u16,
     pub snap_conts: Vec<(u8, u8)>,
     pub has_free_adj_cont: bool,
     pub is_container: bool,
     pub supply_field: [f64; 5],
     pub cand_h: [f64; V4_FOOT_HID],
     pub claimed_denom: f64,
-    pub feed_target_id: Option<String>,
+    pub feed_creep_idx: Option<usize>,
     pub tug_passenger_idx: Option<usize>,
     pub tug_goal: Option<(RoomIdx, u8, u8, u32)>,
 }
 
 pub struct SatInfo {
-    pub seated_work: BTreeMap<String, usize>,
-    pub seated_count: BTreeMap<String, usize>,
-    pub claimed_work: BTreeMap<String, usize>,
-    pub enroute_counts: BTreeMap<String, usize>,
+    pub seated_work: Vec<usize>,
+    pub seated_count: Vec<usize>,
+    pub claimed_work: Vec<usize>,
+    pub enroute_counts: Vec<usize>,
+}
+
+impl SatInfo {
+    pub fn with_slots(n: usize) -> Self {
+        Self {
+            seated_work: vec![0; n],
+            seated_count: vec![0; n],
+            claimed_work: vec![0; n],
+            enroute_counts: vec![0; n],
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -54,12 +66,12 @@ pub fn build_base_candidates(
     intel: &BTreeMap<RoomIdx, RoomIntel>,
     visible_rooms: &BTreeSet<RoomIdx>,
     active_remote_rooms: &BTreeSet<RoomIdx>,
-    src_open_adj: &BTreeMap<String, u32>,
+    src_open_adj: &[u32],
     field_ctx: &FieldContext<'_>,
     e_avail: i64,
     e_cap: i64,
     now: u64,
-) -> Vec<FootCandidate> {
+) -> (Vec<FootCandidate>, usize) {
     let e_cap_f = e_cap.max(1) as f64;
     let e_urg = clamp01((e_cap - e_avail).max(0) as f64 / e_cap_f);
     let conts: Vec<&ObjInfo> = structs.iter().filter(|s| s.struct_type == "container").collect();
@@ -67,13 +79,13 @@ pub fn build_base_candidates(
     let mk = |id: String, ctype: u8, sub_kind: u8, room: RoomIdx, x: u8, y: u8, range: u32, val: f64, urg: f64, denom: f64, sf: [f64; 5]| -> FootCandidate {
         FootCandidate {
             id, ctype, sub_kind, room, x, y, src_x: x, src_y: y, range, open_adj: 1,
-            snap_conts: Vec::new(), has_free_adj_cont: false, is_container: false,
+            source_slot: u16::MAX, snap_conts: Vec::new(), has_free_adj_cont: false, is_container: false,
             supply_field: sf, cand_h: genome.precompute_foot_cand(ctype, val, urg, &sf),
-            claimed_denom: denom.max(1.0), feed_target_id: None, tug_passenger_idx: None, tug_goal: None,
+            claimed_denom: denom.max(1.0), feed_creep_idx: None, tug_passenger_idx: None, tug_goal: None,
         }
     };
 
-    for s in sources {
+    for (si, s) in sources.iter().enumerate() {
         if s.energy <= 0.0 && s.regen_ticks > 30.0 { continue; }
         let mut snap_conts = Vec::new();
         let mut has_free = false;
@@ -83,11 +95,11 @@ pub fn build_base_candidates(
                 if ct.energy_free() > 0.0 { has_free = true; }
             }
         }
-        let open_adj = *src_open_adj.get(&s.id).unwrap_or(&1);
+        let open_adj = src_open_adj.get(si).copied().unwrap_or(1);
         let val = if s.energy > 0.0 { clamp01(s.energy / 3000.0) } else { 0.2 };
         let sf = field_ctx.sample(s.room, s.x, s.y, None);
         let mut c = mk(s.id.clone(), 0, 0, s.room, s.x, s.y, 1, val, 0.0, open_adj as f64, sf);
-        c.open_adj = open_adj; c.snap_conts = snap_conts; c.has_free_adj_cont = has_free;
+        c.open_adj = open_adj; c.source_slot = si as u16; c.snap_conts = snap_conts; c.has_free_adj_cont = has_free;
         out.push(c);
     }
     for d in drops {
@@ -137,16 +149,17 @@ pub fn build_base_candidates(
         let urg = if c.downgrade_ticks < 3000.0 { 1.0 } else { 0.0 };
         out.push(mk(c.id.clone(), 4, 0, c.room, c.x, c.y, 3, 1.0, urg, 6.0, field_ctx.sample(c.room, c.x, c.y, None)));
     }
-    for other in living {
+    for (oi, other) in living.iter().enumerate() {
         if other.spawning || other.work == 0 { continue; }
         let val = clamp01((other.work as f64 * (1.0 - other.energy_ratio())) / 4.0);
         let urg = clamp01(other.work as f64 / 4.0);
         let sf = field_ctx.sample(other.room, other.x, other.y, Some(&other.id));
         let mut fc = mk(format!("feed:{}", other.id), 8, 0, other.room, other.x, other.y, 1, val, urg, 200.0, sf);
-        fc.feed_target_id = Some(other.id.clone());
+        fc.feed_creep_idx = Some(oi);
         out.push(fc);
     }
     let def_sf = [1.0, 1.0, 1.0, 0.0, 0.0];
+    let mut next_src_slot = sources.len();
     for (&adj_room, e) in intel {
         if !e.seen {
             out.push(mk(format!("exp:{}", e.name), 6, 1, adj_room, 25, 25, 20, 1.0, 0.6, 1.0, def_sf));
@@ -159,6 +172,8 @@ pub fn build_base_candidates(
                 let (px, py, rng) = match sc { Some((cx, cy)) => (cx, cy, 0), None => (rs.x, rs.y, 1) };
                 let mut c = mk(rs.id.clone(), 0, 0, adj_room, px, py, rng, 0.9, 0.0, rs.open_adj.max(1) as f64, def_sf);
                 c.src_x = rs.x; c.src_y = rs.y; c.open_adj = rs.open_adj.max(1);
+                c.source_slot = next_src_slot as u16;
+                next_src_slot += 1;
                 out.push(c);
                 if sc.is_some() || active_remote_rooms.contains(&adj_room) {
                     out.push(mk(format!("remtake:{}", rs.id), 1, 0, adj_room, rs.x, rs.y, 2, if sc.is_some() { 0.75 } else { 0.55 }, 0.45, 500.0, def_sf));
@@ -174,7 +189,7 @@ pub fn build_base_candidates(
             }
         }
     }
-    out
+    (out, next_src_slot)
 }
 
 pub fn make_tug_candidate(genome: &GenomeV4, pass: &ObjInfo, pass_idx: usize, goal: (RoomIdx, u8, u8, u32), near_spawn: bool) -> FootCandidate {
@@ -183,9 +198,10 @@ pub fn make_tug_candidate(genome: &GenomeV4, pass: &ObjInfo, pass_idx: usize, go
     let sf = [1.0, 1.0, 1.0, 0.0, 0.0];
     FootCandidate {
         id: format!("tug:{}", pass.id), ctype: 5, sub_kind: 0, room: pass.room, x: pass.x, y: pass.y,
-        src_x: pass.x, src_y: pass.y, range: 1, open_adj: 1, snap_conts: Vec::new(), has_free_adj_cont: false,
-        is_container: false, supply_field: sf, cand_h: genome.precompute_foot_cand(5, val, urg, &sf),
-        claimed_denom: 1.0, feed_target_id: None, tug_passenger_idx: Some(pass_idx), tug_goal: Some(goal),
+        src_x: pass.x, src_y: pass.y, range: 1, open_adj: 1, source_slot: u16::MAX,
+        snap_conts: Vec::new(), has_free_adj_cont: false, is_container: false, supply_field: sf,
+        cand_h: genome.precompute_foot_cand(5, val, urg, &sf), claimed_denom: 1.0,
+        feed_creep_idx: None, tug_passenger_idx: Some(pass_idx), tug_goal: Some(goal),
     }
 }
 
@@ -193,21 +209,28 @@ pub fn make_tug_candidate(genome: &GenomeV4, pass: &ObjInfo, pass_idx: usize, go
 pub fn score_and_pick_foot(
     sim: &SimWorld,
     creep: &ObjInfo,
+    creep_idx: usize,
     cands: &[FootCandidate],
     spawn: Option<&ObjInfo>,
     genome: &GenomeV4,
-    prev_lt: Option<&str>,
-    claimed_counts: &BTreeMap<String, f64>,
-    claimed_energy: &BTreeMap<String, f64>,
-    cont_occ: &BTreeMap<(RoomIdx, u8, u8), String>,
+    locked_cand_idx: Option<usize>,
+    locked_renew: bool,
+    claimed_counts: &[f64],
+    claimed_energy: &[f64],
+    renew_claimed: f64,
+    cont_occ: &HashMap<(RoomIdx, u8, u8), usize>,
     sat: &SatInfo,
     near_cont_energy: bool,
     e_avail: i64,
     e_cap: i64,
-    tug_claimed: &BTreeSet<String>,
+    tug_claimed: &[bool],
     counters: &mut HandCounters,
 ) -> Option<(usize, RoomIdx, u8, u8, u32)> {
-    let self_vec = [clamp01(creep.work as f64 / 10.0), clamp01(creep.carry as f64 / 16.0), clamp01(creep.move_p as f64 / 16.0), clamp01(creep.claim as f64 / 4.0), creep.energy_ratio(), if creep.is_immobile() { 1.0 } else { 0.0 }];
+    let self_vec = [
+        clamp01(creep.work as f64 / 10.0), clamp01(creep.carry as f64 / 16.0),
+        clamp01(creep.move_p as f64 / 16.0), clamp01(creep.claim as f64 / 4.0),
+        creep.energy_ratio(), if creep.is_immobile() { 1.0 } else { 0.0 },
+    ];
     let creep_h = genome.precompute_foot_creep(&self_vec, clamp01(creep.ttl / 1500.0), clamp01(creep.body_cost() as f64 / e_cap.max(300) as f64));
     let claim_scale = genome.scalars.claim_scale;
     let pure_claim = creep.pure_claim();
@@ -216,7 +239,7 @@ pub fn score_and_pick_foot(
     for (idx, c) in cands.iter().enumerate() {
         let (mut tx, mut ty, mut trng) = (c.x, c.y, c.range);
         if c.ctype == 0 && !c.snap_conts.is_empty() {
-            if let Some(&(cx, cy)) = c.snap_conts.iter().find(|&&(cx, cy)| cont_occ.get(&(c.room, cx, cy)).is_none_or(|occ_id| occ_id == &creep.id)) {
+            if let Some(&(cx, cy)) = c.snap_conts.iter().find(|&&(cx, cy)| cont_occ.get(&(c.room, cx, cy)).is_none_or(|&occ_idx| occ_idx == creep_idx)) {
                 tx = cx; ty = cy; trng = 0;
             }
         }
@@ -227,18 +250,19 @@ pub fn score_and_pick_foot(
                 0 => {
                     if creep.work == 0 { true } else {
                         let at_src = creep.room == c.room && cheb(creep.x, creep.y, c.src_x, c.src_y) <= 1;
-                        let sat_bad = !at_src && (sat.seated_work.get(&c.id).copied().unwrap_or(0) + sat.claimed_work.get(&c.id).copied().unwrap_or(0) >= 6
-                            || sat.seated_count.get(&c.id).copied().unwrap_or(0) + sat.enroute_counts.get(&c.id).copied().unwrap_or(0) >= c.open_adj as usize);
+                        let sl = c.source_slot as usize;
+                        let sat_bad = !at_src && (sat.seated_work[sl] + sat.claimed_work[sl] >= 6
+                            || sat.seated_count[sl] + sat.enroute_counts[sl] >= c.open_adj as usize);
                         sat_bad || (creep.move_p > 0 && creep.carry > 0 && creep.energy_free() <= 0.0 && !(c.has_free_adj_cont && at_src))
                     }
                 }
                 1 => creep.energy_free() <= 0.0 || (c.is_container && creep.work > 0 && c.supply_field[0] <= 1.0 / 25.0 + 1e-9 && creep.room == c.room && cheb(creep.x, creep.y, c.x, c.y) <= 1),
                 2 => creep.energy <= 0.0,
                 3 | 4 => creep.work == 0 || (creep.energy <= 0.0 && creep.carry == 0) || (creep.move_p > 0 && creep.energy <= 0.0 && !near_cont_energy),
-                5 => creep.move_p == 0 || tug_claimed.contains(&c.id),
+                5 => creep.move_p == 0 || tug_claimed[idx],
                 6 if c.sub_kind == 1 => !(creep.move_p > 0 && creep.energy <= 0.0 && creep.claim == 0 && !creep.is_immobile()),
                 6 if c.sub_kind == 2 => creep.claim < 1,
-                8 => genome.scalars.feed_foot_bias <= -20.0 || creep.energy <= 0.0 || c.feed_target_id.as_deref() == Some(creep.id.as_str()),
+                8 => genome.scalars.feed_foot_bias <= -20.0 || creep.energy <= 0.0 || c.feed_creep_idx == Some(creep_idx),
                 _ => false,
             };
             if skip { continue; }
@@ -246,11 +270,11 @@ pub fn score_and_pick_foot(
         let d_norm = clamp01(world_cheb(sim, creep.room, creep.x, creep.y, c.room, tx, ty) as f64 / 100.0);
         let cross = if creep.room != c.room { 1.0 } else { 0.0 };
         let raw_claimed = if c.ctype == 1 || c.ctype == 2 || c.ctype == 8 {
-            claimed_energy.get(&c.id).copied().unwrap_or(0.0) / c.claimed_denom
+            claimed_energy[idx] / c.claimed_denom
         } else {
-            claimed_counts.get(&c.id).copied().unwrap_or(0.0) / c.claimed_denom
+            claimed_counts[idx] / c.claimed_denom
         };
-        let is_locked = if prev_lt == Some(c.id.as_str()) { 1.0 } else { 0.0 };
+        let is_locked = if locked_cand_idx == Some(idx) { 1.0 } else { 0.0 };
         let mut s = genome.score_foot_factored(&creep_h, &c.cand_h, d_norm, cross, clamp01(raw_claimed * claim_scale), is_locked);
         counters.foot_evals += 1;
         if is_locked > 0.0 { s += genome.scalars.foot_stickiness; }
@@ -262,13 +286,12 @@ pub fn score_and_pick_foot(
     if !pure_claim && genome.scalars.renew_foot_bias > -20.0 {
         if let Some(sp) = spawn {
             if can_physically_renew(sp, creep, e_avail) {
-                let rid = format!("renew:{}", sp.id);
                 let need = clamp01(1.0 - creep.ttl / 1500.0);
                 let ch = genome.precompute_foot_cand(7, need, need, &[1.0, 1.0, 1.0, 0.0, 0.0]);
                 let d_norm = clamp01(world_cheb(sim, creep.room, creep.x, creep.y, sp.room, sp.x, sp.y) as f64 / 100.0);
                 let cross = if creep.room != sp.room { 1.0 } else { 0.0 };
-                let cl = claimed_counts.get(&rid).copied().unwrap_or(0.0) / 2.0;
-                let locked = if prev_lt == Some(rid.as_str()) { 1.0 } else { 0.0 };
+                let cl = renew_claimed / 2.0;
+                let locked = if locked_renew { 1.0 } else { 0.0 };
                 let mut s = genome.score_foot_factored(&creep_h, &ch, d_norm, cross, clamp01(cl * claim_scale), locked) + genome.scalars.renew_foot_bias;
                 if locked > 0.0 { s += genome.scalars.foot_stickiness; }
                 counters.foot_evals += 1;

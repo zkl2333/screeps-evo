@@ -21,19 +21,19 @@ pub fn run_single_bench(weights: &[f64], seed: u64, mode: WorldMode, ticks: u64)
     let mut runner = SimRunner::new(sim, genome);
 
     let t0 = Instant::now();
-    runner.run_ticks(ticks);
+    let executed = runner.run_ticks(ticks);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let tps = (ticks as f64) / (elapsed_ms / 1000.0);
+    let tps = (executed as f64) / (elapsed_ms / 1000.0);
     let speedup = tps / V8_BASELINE_TICKS_PER_SEC;
     let m = &runner.metrics;
 
     println!(
-        "[bench-single] world={} ({} rooms, {} adj) seed={} ticks={} init={:.1}ms elapsed={:.1}ms throughput={:.1} ticks/s speedup_vs_v8={:.2}x",
-        mode.as_str(), room_count, adj_count, seed, ticks, init_ms, elapsed_ms, tps, speedup
+        "[bench-single] world={} ({} rooms, {} adj) seed={} ticks={}/{} init={:.1}ms elapsed={:.1}ms throughput={:.1} ticks/s speedup_vs_v8={:.2}x",
+        mode.as_str(), room_count, adj_count, seed, executed, ticks, init_ms, elapsed_ms, tps, speedup
     );
     println!(
-        "  metrics: rcl={} cumProgress={} rcl2={:?} rcl3={:?} rcl4={:?} alive={} spawned={} extBuilt={}/{} cont={} rd={} energyCap={} reloc={} renew={} pull={} res={} remE={:.0} errors={}",
-        m.rcl, m.cum_progress, m.rcl2_tick, m.rcl3_tick, m.rcl4_tick, m.alive_creeps, m.total_spawned,
+        "  metrics: rcl={} cumProgress={} rcl2={:?} rcl3={:?} rcl4={:?} rcl5={:?} alive={} spawned={} extBuilt={}/{} cont={} rd={} energyCap={} reloc={} renew={} pull={} res={} remE={:.0} errors={}",
+        m.rcl, m.cum_progress, m.rcl2_tick, m.rcl3_tick, m.rcl4_tick, m.rcl5_tick, m.alive_creeps, m.total_spawned,
         m.ext_built, m.ext_placed, m.cont_built, m.roads_built, m.energy_cap,
         m.spawn_pos != m.default_spawn_pos, m.renew_actions, m.pull_actions,
         m.reserve_actions, m.remote_harvested_energy, m.errors
@@ -43,7 +43,7 @@ pub fn run_single_bench(weights: &[f64], seed: u64, mode: WorldMode, ticks: u64)
         m.spawn_infra_calls, m.foot_evals, m.foot_candidates_built, m.pf_calls, m.pf_cache_hits,
         m.remotes_seen, m.state_hash
     );
-    let tf = ticks as f64;
+    let tf = executed.max(1) as f64;
     println!(
         "  breakdown (ms/tick): sense={:.4} nn={:.4} infra={:.4} pf={:.4} engine={:.4}",
         m.ns_sense as f64 / 1e6 / tf,
@@ -71,7 +71,7 @@ pub fn run_pool_bench(
         }
     }
     let total_jobs = jobs.len();
-    let total_ticks = total_jobs as u64 * ticks;
+    let total_ticks = std::sync::atomic::AtomicU64::new(0);
     let next_idx = AtomicUsize::new(0);
     let results_mutex = std::sync::Mutex::new(Vec::with_capacity(total_jobs));
 
@@ -87,13 +87,15 @@ pub fn run_pool_bench(
                     let g = GenomeV4::decode(w).expect("decode perturbed genome");
                     let sim = setup_world(seed, mode, None, &pool).expect("setup_world");
                     let mut runner = SimRunner::new(sim, g);
-                    runner.run_ticks(ticks);
+                    let ran = runner.run_ticks(ticks);
+                    total_ticks.fetch_add(ran, Ordering::Relaxed);
                     results_mutex.lock().unwrap().push((seed, variant, runner.metrics));
                 }
             });
         }
     });
     let elapsed_s = t0.elapsed().as_secs_f64();
+    let total_ticks = total_ticks.load(Ordering::Relaxed);
     let agg_tps = total_ticks as f64 / elapsed_s;
     let results = results_mutex.into_inner().unwrap();
 

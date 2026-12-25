@@ -352,9 +352,9 @@ fn counterexample_zero_crutch_pure_mendel_invariants() {
     s_cont.id = "site_cont".into(); s_cont.struct_type = "container".into();
     let sites = vec![s_ext, s_cont];
     let fctx = FieldContext::build(sim.room_idx, Some(&ctrl), &home.sources, &sites, &[], &home.structs, &[]);
-    let cands = build_base_candidates(
+    let (cands, _) = build_base_candidates(
         sim.room_idx, &g, &[], &[], &[], &[], &[], &sites, None, &[], &BTreeMap::new(),
-        &BTreeSet::new(), &BTreeSet::new(), &BTreeMap::new(), &fctx, 300, 300, 10,
+        &BTreeSet::new(), &BTreeSet::new(), &[], &fctx, 300, 300, 10,
     );
     let ce = cands.iter().find(|c| c.id == "site_ext").expect("ext site cand");
     let cc = cands.iter().find(|c| c.id == "site_cont").expect("cont site cand");
