@@ -17,6 +17,7 @@ pub use crate::world_init::setup_world;
 pub enum WorldMode {
     OneByOne,
     ThreeByThree,
+    Speedrun,
 }
 
 impl WorldMode {
@@ -24,6 +25,7 @@ impl WorldMode {
         match self {
             WorldMode::OneByOne => "1x1",
             WorldMode::ThreeByThree => "3x3",
+            WorldMode::Speedrun => "speedrun",
         }
     }
 
@@ -31,13 +33,14 @@ impl WorldMode {
         match s {
             "1x1" => Ok(WorldMode::OneByOne),
             "3x3" => Ok(WorldMode::ThreeByThree),
-            other => Err(format!("invalid world mode '{other}' (expected 1x1 or 3x3)")),
+            "speedrun" => Ok(WorldMode::Speedrun),
+            other => Err(format!("invalid world mode '{other}' (expected 1x1, 3x3, or speedrun)")),
         }
     }
 
     pub(crate) fn world_spec(self, seed: u64) -> WorldSpec {
         match self {
-            WorldMode::OneByOne => WorldSpec {
+            WorldMode::OneByOne | WorldMode::Speedrun => WorldSpec {
                 sectors_x: 0..1,
                 sectors_y: 0..1,
                 seed,

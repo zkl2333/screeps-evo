@@ -70,12 +70,12 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         eprintln!("Usage:");
-        eprintln!("  evo-rs eval         [--weights p1,p2,...] [--world 1x1|3x3] [--seeds 3,2,7] [--ticks N] [--score-mode v5|v4] [--threads N] [--allow-blind-seed]");
-        eprintln!("  evo-rs evolve       [--world 1x1|3x3] [--seeds 3,2,7] [--warm-start p1,p2,p3] [--pop N] [--elites E] [--gens G] [--rungs 4000,10000,25000] [--slice-ticks T] [--score-mode v5|v4] [--sigma S] [--rng-seed N] [--threads N] [--out JSON] [--checkpoint-out JSON]");
-        eprintln!("  evo-rs bench-single [--world 1x1|3x3|both] [--seed N] [--ticks N] [--weights PATH]");
-        eprintln!("  evo-rs bench-pool   [--world 1x1|3x3] [--seeds 3,2,7,5,10,13] [--variants 8] [--ticks N] [--threads N] [--weights PATH]");
-        eprintln!("  evo-rs bench-clone  [--world 1x1|3x3] [--seed N] [--split N] [--ticks N] [--weights PATH]");
-        eprintln!("  evo-rs replay       [--world 1x1|3x3] [--seed N] [--ticks N] [--sample-every N] [--weights PATH] [--allow-blind-seed] --out JSON");
+        eprintln!("  evo-rs eval         [--weights p1,p2,...] [--world 1x1|3x3|speedrun] [--seeds 3,2,7] [--ticks N] [--score-mode v5|v4] [--threads N] [--allow-blind-seed]");
+        eprintln!("  evo-rs evolve       [--world 1x1|3x3|speedrun] [--seeds 3,2,7] [--warm-start p1,p2,p3] [--pop N] [--elites E] [--gens G] [--rungs 4000,10000,25000] [--slice-ticks T] [--score-mode v5|v4] [--sigma S] [--rng-seed N] [--threads N] [--out JSON] [--checkpoint-out JSON]");
+        eprintln!("  evo-rs bench-single [--world 1x1|3x3|speedrun|both] [--seed N] [--ticks N] [--weights PATH]");
+        eprintln!("  evo-rs bench-pool   [--world 1x1|3x3|speedrun] [--seeds 3,2,7,5,10,13] [--variants 8] [--ticks N] [--threads N] [--weights PATH]");
+        eprintln!("  evo-rs bench-clone  [--world 1x1|3x3|speedrun] [--seed N] [--split N] [--ticks N] [--weights PATH]");
+        eprintln!("  evo-rs replay       [--world 1x1|3x3|speedrun] [--seed N] [--ticks N] [--sample-every N] [--weights PATH] [--allow-blind-seed] --out JSON");
         return;
     }
 

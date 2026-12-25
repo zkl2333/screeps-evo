@@ -2,7 +2,7 @@
 
 use crate::intents::{direction_between, IntentBuilder, DIRS8};
 use crate::sense::{cheb, world_cheb, ObjInfo};
-use crate::world::SimWorld;
+use crate::world::{SimWorld, WorldMode};
 use engine::room_name::RoomXY as EngRoomXY;
 use engine::world::RoomIdx;
 use pathfinder::{Goal, PathFinder, Pos, RoomCost, RoomXY as PfRoomXY, SearchOpts};
@@ -115,7 +115,8 @@ impl NavCache {
             }
         }
         let cross = goal.0 != creep.room;
-        let opts = SearchOpts::from_js(tier.pt as i32, tier.st as i32, None, if cross { 3000 } else { 1500 }, 0, if cross { 8 } else { 1 }, false);
+        let (max_ops, max_rooms) = if !cross { (1500, 1) } else if sim.mode == WorldMode::Speedrun { (8000, 16) } else { (3000, 8) };
+        let opts = SearchOpts::from_js(tier.pt as i32, tier.st as i32, None, max_ops, 0, max_rooms, false);
         let rxy = sim.world.meta.rooms[creep.room as usize].xy;
         let gxy = sim.world.meta.rooms[goal.0 as usize].xy;
         let origin = Pos { room: PfRoomXY { x: rxy.x, y: rxy.y }, x: creep.x, y: creep.y };
@@ -155,6 +156,7 @@ impl NavCache {
             |p| {
                 let Some(idx) = world.meta.idx(EngRoomXY::new(p.x, p.y)) else { return RoomCost::Blocked };
                 if !cross && idx != creep.room { return RoomCost::Blocked; }
+                if sim.mode == WorldMode::Speedrun && idx != sim.room_idx && !sim.adj_rooms.contains(&idx) { return RoomCost::Blocked; }
                 match matrices.get(&idx) {
                     Some(v) => RoomCost::Matrix(v.as_slice()),
                     None => RoomCost::Terrain,

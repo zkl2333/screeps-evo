@@ -2,11 +2,21 @@
 //! and real `krebs` 1x1 multi-room replay recording & blind-seed firewall.
 
 use crate::evolve_io::cand_to_json;
-use crate::genome::default_weights_path;
+use crate::genome::{default_weights_path, load_weights_from_json, GenomeV4, TOTAL_WEIGHTS};
+use crate::hands::norm_world_dist;
+use crate::nav::{compute_move_physics, NavCache, RoomNav};
 use crate::replay::{record_replay_json, ReplayConfig};
-use crate::runtime::EvalRunMetrics;
+use crate::runtime::{EvalRunMetrics, SimRunner};
 use crate::scoring::{compute_score, select_ecological_elites, CandidateEval, ScoreMode, SeedEvalResult};
-use crate::world::WorldMode;
+use crate::sense::{cheb, ObjInfo};
+use crate::world::{setup_world, WorldMode};
+use crate::world_init::{has_open_exit, spawn_spot};
+use engine::atom;
+use engine::doc::Val;
+use engine::room_name::RoomXY;
+use engine::world::RoomIdx;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use util::pool::Pool;
 
 #[allow(clippy::too_many_arguments)]
 fn make_eval(
@@ -166,4 +176,165 @@ fn replay_records_multiroom_frames_and_enforces_blind_firewall() {
     }
     let summary = doc.get("summary").expect("summary");
     assert_eq!(summary.get("errors").and_then(|v| v.as_f64()), Some(0.0));
+}
+
+#[test]
+fn counterexample_speedrun_arena_fairness_and_connectivity() {
+    let pool = Pool::new(1);
+    for seed in [3u64, 2, 7, 5, 10, 13] {
+        let sim = setup_world(seed, WorldMode::Speedrun, None, &pool).expect("setup speedrun");
+        let w = &sim.world;
+        let count_type = |r: RoomIdx, ty: &str| {
+            w.rooms[r as usize].objects.iter().filter(|d| d.obj.get(atom!("type")).and_then(Val::as_str) == Some(ty)).count()
+        };
+        let home_src = count_type(sim.room_idx, "source");
+        assert!(home_src >= 2, "seed {seed} home {} has only {home_src} source(s)", sim.room_name);
+        assert!((9..=12).contains(&sim.adj_rooms.len()), "seed {seed} adj_rooms={} out of 9..=12", sim.adj_rooms.len());
+
+        let mut open_set: BTreeSet<RoomIdx> = BTreeSet::new();
+        open_set.insert(sim.room_idx);
+        let mut total_src = home_src;
+        for &adj in &sim.adj_rooms {
+            assert_eq!(w.rooms[adj as usize].info.get(atom!("status")).and_then(Val::as_str), Some("normal"));
+            assert_eq!(count_type(adj, "keeperLair"), 0, "seed {seed} adj room has keeperLair");
+            assert_eq!(count_type(adj, "invaderCore"), 0, "seed {seed} adj room has invaderCore");
+            let s = count_type(adj, "source");
+            assert!(s >= 1, "seed {seed} adj room {} has 0 sources (highway leak)", w.meta.rooms[adj as usize].name);
+            total_src += s;
+            open_set.insert(adj);
+        }
+        assert!(total_src >= 17, "seed {seed} total sources {total_src} < 17");
+
+        // Independent BFS through real non-wall border tiles within open_set must reach every adj_room.
+        let mut reached = BTreeSet::new();
+        let mut q = VecDeque::new();
+        reached.insert(sim.room_idx);
+        q.push_back(sim.room_idx);
+        while let Some(cur) = q.pop_front() {
+            let xy = w.meta.rooms[cur as usize].xy;
+            for (dx, dy) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
+                if let Some(nb) = w.meta.idx(RoomXY::new(xy.x + dx, xy.y + dy)) {
+                    if open_set.contains(&nb) && !reached.contains(&nb) && has_open_exit(w, cur, nb, dx, dy) {
+                        reached.insert(nb);
+                        q.push_back(nb);
+                    }
+                }
+            }
+        }
+        assert_eq!(reached, open_set, "seed {seed} open_set not connected via real exits");
+
+        for ri in 0..w.rooms.len() as RoomIdx {
+            if w.meta.rooms[ri as usize].removed || open_set.contains(&ri) {
+                continue;
+            }
+            assert_eq!(w.rooms[ri as usize].info.get(atom!("status")).and_then(Val::as_str), Some("out of borders"));
+            assert!(w.rooms[ri as usize].objects.is_empty(), "seed {seed} closed room {ri} still has objects");
+            assert!(!w.active.contains(ri), "seed {seed} closed room {ri} still active");
+        }
+        assert!(w.config.disabled_cronjobs.iter().any(|c| c == "genInvaders"));
+        assert!(!w.config.disabled_cronjobs.iter().any(|c| c == "roomsForceUpdate"));
+    }
+}
+
+#[test]
+fn counterexample_speedrun_nav_avoids_keeper_forbidden_rooms() {
+    let pool = Pool::new(1);
+    let sim = setup_world(7, WorldMode::Speedrun, None, &pool).expect("setup speedrun seed 7");
+    let w = &sim.world;
+    let open_set: BTreeSet<RoomIdx> = std::iter::once(sim.room_idx).chain(sim.adj_rooms.iter().copied()).collect();
+
+    // Find a diagonal pair of open rooms separated by a forbidden room (e.g. keeperLair E6S4 between E6S3 and E7S4).
+    let mut pair: Option<(RoomIdx, RoomIdx)> = None;
+    for &a in &open_set {
+        let axy = w.meta.rooms[a as usize].xy;
+        for (dx, dy) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
+            let Some(b) = w.meta.idx(RoomXY::new(axy.x + dx, axy.y + dy)) else { continue };
+            if !open_set.contains(&b) { continue; }
+            let c1 = w.meta.idx(RoomXY::new(axy.x + dx, axy.y));
+            let c2 = w.meta.idx(RoomXY::new(axy.x, axy.y + dy));
+            let has_forb = c1.is_some_and(|r| !open_set.contains(&r)) || c2.is_some_and(|r| !open_set.contains(&r));
+            let has_open_turn = c1.is_some_and(|r| open_set.contains(&r)) || c2.is_some_and(|r| open_set.contains(&r));
+            if has_forb && has_open_turn {
+                pair = Some((a, b));
+                break;
+            }
+        }
+        if pair.is_some() { break; }
+    }
+    let (r_a, r_b) = pair.expect("expected diagonal open pair flanking a forbidden room in speedrun seed 7");
+    let (ax, ay) = spawn_spot(w, r_a).expect("walkable tile in r_a");
+    let (bx, by) = spawn_spot(w, r_b).expect("walkable tile in r_b");
+
+    let mut creep = ObjInfo {
+        id: "scout1".into(), room: r_a, room_name: w.meta.rooms[r_a as usize].name.to_string(),
+        kind: "creep".into(), x: ax, y: ay, energy: 0.0, cap: 50.0, hits: 100.0, hits_max: 100.0,
+        progress: 0.0, progress_total: 0.0, level: 0, ttl: 1500.0, regen_ticks: 0.0, downgrade_ticks: 0.0,
+        fatigue: 0.0, spawning: false, mine: true, owned_by_other: false, res_mine: false, res_other: false,
+        res_ticks: 0.0, struct_type: String::new(), work: 0, carry: 1, move_p: 1, claim: 0,
+        has_attack: false, owner_name: None,
+    };
+    let tier = compute_move_physics(&creep);
+    let room_nav: BTreeMap<RoomIdx, RoomNav> = BTreeMap::new();
+    let mut nav = NavCache::default();
+    let mut pf = None;
+    let mut steps = 0usize;
+    let mut reached = false;
+    for _ in 0..350 {
+        if creep.room == r_b && cheb(creep.x, creep.y, bx, by) <= 1 {
+            reached = true;
+            break;
+        }
+        let Some((nr, nx, ny)) = nav.next_step(&sim, &mut pf, &creep, (r_b, bx, by), 1, tier, false, &room_nav, &[]) else {
+            break;
+        };
+        assert!(
+            open_set.contains(&nr),
+            "path entered forbidden room {} at ({nx},{ny}) on step {steps}",
+            w.meta.rooms[nr as usize].name
+        );
+        creep.room = nr;
+        creep.x = nx;
+        creep.y = ny;
+        steps += 1;
+    }
+    assert!(steps > 0 && reached, "failed to reach goal across 2-hop bypass (steps={steps}, reached={reached})");
+    assert!(nav.pf_cache_hits > 0, "expected cached cross-room path reuse");
+}
+
+#[test]
+fn counterexample_speedrun_dist_norm_and_determinism_fork() {
+    for d in [0u32, 1, 40, 80] {
+        assert_eq!(norm_world_dist(d, WorldMode::Speedrun).to_bits(), norm_world_dist(d, WorldMode::OneByOne).to_bits());
+    }
+    assert!(norm_world_dist(80, WorldMode::Speedrun) < norm_world_dist(100, WorldMode::Speedrun));
+    assert!(norm_world_dist(100, WorldMode::Speedrun) < norm_world_dist(200, WorldMode::Speedrun));
+    assert!(norm_world_dist(200, WorldMode::Speedrun) < norm_world_dist(250, WorldMode::Speedrun));
+    assert_eq!(norm_world_dist(100, WorldMode::OneByOne), 1.0);
+    assert_eq!(norm_world_dist(200, WorldMode::OneByOne), 1.0);
+
+    let weights = load_weights_from_json("data/v5-pure-rcl5-50k-6seeds-g30-elite9-rcl5.json")
+        .or_else(|_| load_weights_from_json(default_weights_path()))
+        .unwrap_or_else(|_| (0..TOTAL_WEIGHTS).map(|i| (((i.wrapping_mul(2_654_435_761)) & 0xff) as f64 / 128.0 - 1.0) * 0.1).collect());
+    let g = GenomeV4::decode(&weights).expect("decode weights");
+    let pool = Pool::new(1);
+
+    let mut o1 = SimRunner::new(setup_world(3, WorldMode::OneByOne, None, &pool).unwrap(), g.clone());
+    let mut o2 = SimRunner::new(setup_world(3, WorldMode::OneByOne, None, &pool).unwrap(), g.clone());
+    o1.run_ticks(300);
+    o2.run_ticks(300);
+    assert_eq!(o1.metrics.state_hash, o2.metrics.state_hash);
+    assert_eq!(o1.metrics.errors, 0);
+
+    let mut sp_full = SimRunner::new(setup_world(7, WorldMode::Speedrun, None, &pool).unwrap(), g.clone());
+    let mut sp_base = SimRunner::new(setup_world(7, WorldMode::Speedrun, None, &pool).unwrap(), g);
+    let ran_full = sp_full.run_ticks(600);
+    let ran1 = sp_base.run_ticks(300);
+    let mut sp_fork = sp_base.clone_state();
+    let ran2 = sp_fork.run_ticks(300);
+    assert_eq!(ran_full, 600);
+    assert_eq!(ran1 + ran2, 600);
+    assert_eq!(sp_full.metrics.tick, sp_fork.metrics.tick);
+    assert_eq!(sp_full.metrics.state_hash, sp_fork.metrics.state_hash);
+    assert_eq!(sp_full.metrics.errors, 0);
+    assert_eq!(sp_fork.metrics.errors, 0);
 }

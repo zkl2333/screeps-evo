@@ -24,7 +24,20 @@ fn default_hooks() -> &'static EngineHooks {
     HOOKS.get_or_init(EngineHooks::default)
 }
 
-fn default_engine_config() -> EngineConfig {
+fn engine_config_for_mode(mode: WorldMode) -> EngineConfig {
+    let mut disabled = vec![
+        "genPowerBanks".into(),
+        "purgeTransactions".into(),
+        "recreateNpcOrders".into(),
+        "calcMarketStats".into(),
+        "deletePowerCreeps".into(),
+        "genDeposits".into(),
+        "genStrongholds".into(),
+        "expandStrongholds".into(),
+    ];
+    if mode == WorldMode::Speedrun {
+        disabled.push("genInvaders".into());
+    }
     EngineConfig {
         main_loop_min_duration_ms: 0,
         main_loop_reset_interval_ms: 5000,
@@ -33,18 +46,8 @@ fn default_engine_config() -> EngineConfig {
         history_chunk_size: 20,
         socket_update_throttle_ms: 200,
         history: false,
-        // Disable global MMO cronjobs unrelated to single-room + adjacent-remote racing;
-        // keep `roomsForceUpdate` (refreshes local sources after creep withdrawal) and `genInvaders`.
-        disabled_cronjobs: vec![
-            "genPowerBanks".into(),
-            "purgeTransactions".into(),
-            "recreateNpcOrders".into(),
-            "calcMarketStats".into(),
-            "deletePowerCreeps".into(),
-            "genDeposits".into(),
-            "genStrongholds".into(),
-            "expandStrongholds".into(),
-        ],
+        // Keep `roomsForceUpdate` active in all modes; disable `genInvaders` in `speedrun` mode per official rules.
+        disabled_cronjobs: disabled,
     }
 }
 
@@ -76,20 +79,36 @@ pub fn spawn_spot(w: &World, r: RoomIdx) -> Option<(u8, u8)> {
     best.map(|(_, x, y)| (x, y))
 }
 
+const SPEEDRUN_HOME_CANDS: [&str; 12] = [
+    "E7S3", "E3S7", "E7S7", "E3S3", "E7S2", "E2S7", "E8S3", "E3S8", "E3S2", "E2S3", "E7S8", "E8S7",
+];
+
+fn is_valid_home_room(w: &World, r: RoomIdx) -> bool {
+    if w.meta.rooms[r as usize].removed {
+        return false;
+    }
+    if w.rooms[r as usize].info.get(atom!("status")).and_then(Val::as_str) != Some("normal") {
+        return false;
+    }
+    let objs = &w.rooms[r as usize].objects;
+    let has_unowned_ctrl = objs.iter().any(|d| {
+        d.obj.get(atom!("type")).and_then(Val::as_str) == Some("controller")
+            && d.obj.get(atom!("user")).is_none_or(|u| matches!(u, Val::Null))
+    });
+    has_unowned_ctrl && !objs.iter().any(|d| d.obj.get(atom!("type")).and_then(Val::as_str) == Some("keeperLair"))
+}
+
+fn room_source_count(w: &World, r: RoomIdx) -> usize {
+    w.rooms[r as usize]
+        .objects
+        .iter()
+        .filter(|d| d.obj.get(atom!("type")).and_then(Val::as_str) == Some("source"))
+        .count()
+}
+
 fn find_home_room(w: &World) -> Option<(RoomIdx, (u8, u8))> {
     for r in 0..w.rooms.len() as RoomIdx {
-        if w.meta.rooms[r as usize].removed {
-            continue;
-        }
-        if w.rooms[r as usize].info.get(atom!("status")).and_then(Val::as_str) != Some("normal") {
-            continue;
-        }
-        let objs = &w.rooms[r as usize].objects;
-        let has_unowned_ctrl = objs.iter().any(|d| {
-            d.obj.get(atom!("type")).and_then(Val::as_str) == Some("controller")
-                && d.obj.get(atom!("user")).is_none_or(|u| matches!(u, Val::Null))
-        });
-        if !has_unowned_ctrl || objs.iter().any(|d| d.obj.get(atom!("type")).and_then(Val::as_str) == Some("keeperLair")) {
+        if !is_valid_home_room(w, r) {
             continue;
         }
         if let Some(xy) = spawn_spot(w, r) {
@@ -97,6 +116,22 @@ fn find_home_room(w: &World) -> Option<(RoomIdx, (u8, u8))> {
         }
     }
     None
+}
+
+fn find_speedrun_home_room(w: &World) -> Option<(RoomIdx, (u8, u8))> {
+    for min_sources in [2usize, 1] {
+        for cand in SPEEDRUN_HOME_CANDS {
+            let Some(r) = w.meta.rooms.iter().position(|m| &*m.name == cand).map(|i| i as RoomIdx) else {
+                continue;
+            };
+            if is_valid_home_room(w, r) && room_source_count(w, r) >= min_sources {
+                if let Some(xy) = spawn_spot(w, r) {
+                    return Some((r, xy));
+                }
+            }
+        }
+    }
+    find_home_room(w)
 }
 
 fn adjacent_normal_rooms(w: &World, home: RoomIdx) -> Vec<RoomIdx> {
@@ -112,7 +147,71 @@ fn adjacent_normal_rooms(w: &World, home: RoomIdx) -> Vec<RoomIdx> {
     out
 }
 
-fn freeze_distant_rooms(w: &mut World, home: RoomIdx, adj_rooms: &[RoomIdx]) -> Result<(), String> {
+pub(crate) fn has_open_exit(w: &World, a: RoomIdx, b: RoomIdx, dx: i32, dy: i32) -> bool {
+    let (ta, tb) = (w.terrain.get(a), w.terrain.get(b));
+    match (dx, dy) {
+        (0, -1) => (1..49u8).any(|k| !ta.is_wall(k, 0) && !tb.is_wall(k, 49)),
+        (1, 0) => (1..49u8).any(|k| !ta.is_wall(49, k) && !tb.is_wall(0, k)),
+        (0, 1) => (1..49u8).any(|k| !ta.is_wall(k, 49) && !tb.is_wall(k, 0)),
+        (-1, 0) => (1..49u8).any(|k| !ta.is_wall(0, k) && !tb.is_wall(49, k)),
+        _ => false,
+    }
+}
+
+fn is_safe_speedrun_remote(w: &World, r: RoomIdx) -> bool {
+    if w.meta.rooms[r as usize].removed {
+        return false;
+    }
+    if w.rooms[r as usize].info.get(atom!("status")).and_then(Val::as_str) != Some("normal") {
+        return false;
+    }
+    let mut sources = 0usize;
+    for d in w.rooms[r as usize].objects.iter() {
+        match d.obj.get(atom!("type")).and_then(Val::as_str) {
+            Some("keeperLair") | Some("invaderCore") => return false,
+            Some("source") => sources += 1,
+            _ => {}
+        }
+    }
+    sources >= 1
+}
+
+fn speedrun_remote_rooms(w: &World, home: RoomIdx) -> Vec<RoomIdx> {
+    let mut visited = vec![false; w.rooms.len()];
+    visited[home as usize] = true;
+    let mut out = Vec::new();
+    let mut frontier = vec![home];
+    for depth in 1..=3u8 {
+        if depth == 3 && out.len() >= 9 {
+            break;
+        }
+        let limit = if depth == 3 { 10 } else { 12 };
+        let mut next_frontier = Vec::new();
+        for &cur in &frontier {
+            let xy = w.meta.rooms[cur as usize].xy;
+            for (dx, dy) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
+                let Some(nb) = w.meta.idx(engine::room_name::RoomXY::new(xy.x + dx, xy.y + dy)) else {
+                    continue;
+                };
+                if visited[nb as usize] || !has_open_exit(w, cur, nb, dx, dy) || !is_safe_speedrun_remote(w, nb) {
+                    continue;
+                }
+                visited[nb as usize] = true;
+                if out.len() < limit {
+                    out.push(nb);
+                    next_frontier.push(nb);
+                }
+            }
+        }
+        frontier = next_frontier;
+        if frontier.is_empty() || out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+fn freeze_distant_rooms(w: &mut World, mode: WorldMode, home: RoomIdx, adj_rooms: &[RoomIdx]) -> Result<(), String> {
     let home_xy = w.meta.rooms[home as usize].xy;
     let n = w.rooms.len();
     let mut frozen = vec![false; n];
@@ -123,14 +222,19 @@ fn freeze_distant_rooms(w: &mut World, home: RoomIdx, adj_rooms: &[RoomIdx]) -> 
         if w.meta.rooms[ri as usize].removed || ri == home || adj_rooms.contains(&ri) {
             continue;
         }
-        let xy = w.meta.rooms[ri as usize].xy;
-        let outside_3x3 = (xy.x - home_xy.x).abs() > 1 || (xy.y - home_xy.y).abs() > 1;
-        let diag_keeper = !outside_3x3
-            && w.rooms[ri as usize]
-                .objects
-                .iter()
-                .any(|d| d.obj.get(atom!("type")).and_then(Val::as_str) == Some("keeperLair"));
-        if outside_3x3 || diag_keeper {
+        let should_freeze = if mode == WorldMode::Speedrun {
+            true
+        } else {
+            let xy = w.meta.rooms[ri as usize].xy;
+            let outside_3x3 = (xy.x - home_xy.x).abs() > 1 || (xy.y - home_xy.y).abs() > 1;
+            let diag_keeper = !outside_3x3
+                && w.rooms[ri as usize]
+                    .objects
+                    .iter()
+                    .any(|d| d.obj.get(atom!("type")).and_then(Val::as_str) == Some("keeperLair"));
+            outside_3x3 || diag_keeper
+        };
+        if should_freeze {
             frozen[ri as usize] = true;
             to_close.push(w.meta.rooms[ri as usize].name.to_string());
             for d in w.rooms[ri as usize].objects.iter() {
@@ -163,19 +267,25 @@ pub fn setup_world(
     let mut w = mapgen::generate_world(&mode.world_spec(seed), pool, hooks);
     coll::add_default_users(&mut w);
     w.compat = Arc::new(Compat::new(Profile::Private));
-    w.config = Arc::new(default_engine_config());
+    w.config = Arc::new(engine_config_for_mode(mode));
     w.clock = VClock { base_ms: FIXED_BASE_MS, base_tick: 0, nominal_tick_ms: NOMINAL_TICK_MS };
     w.env = Arc::new(EnvState { paused: false, tick_rate_ms: 0, last_accessible_update: 0, status_dirty: true });
 
-    let (r, default_spawn) = find_home_room(&w)
-        .ok_or_else(|| format!("no valid home room for seed {seed} ({})", mode.as_str()))?;
+    let (r, default_spawn) = match mode {
+        WorldMode::Speedrun => find_speedrun_home_room(&w),
+        _ => find_home_room(&w),
+    }
+    .ok_or_else(|| format!("no valid home room for seed {seed} ({})", mode.as_str()))?;
     let (sx, sy) = match spawn_override {
         Some((ox, oy)) if (1..49).contains(&ox) && (1..49).contains(&oy) && !w.terrain.get(r).is_wall(ox, oy) => (ox, oy),
         _ => default_spawn,
     };
     let room_name = w.meta.rooms[r as usize].name.to_string();
-    let adj_rooms = adjacent_normal_rooms(&w, r);
-    freeze_distant_rooms(&mut w, r, &adj_rooms)?;
+    let adj_rooms = match mode {
+        WorldMode::Speedrun => speedrun_remote_rooms(&w, r),
+        _ => adjacent_normal_rooms(&w, r),
+    };
+    freeze_distant_rooms(&mut w, mode, r, &adj_rooms)?;
 
     let user_doc = json_obj(Json::Obj(vec![
         ("username".into(), Json::Str(BOT_NAME.into())),

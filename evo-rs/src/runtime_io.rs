@@ -163,10 +163,11 @@ pub fn build_spawn_inputs(
     let rem_build: f64 = all_sites.iter().map(|si| (si.progress_total - si.progress).max(0.0)).sum();
     let r_safe = wi.remote_safe_sources;
     let total_src = home.sources.len() + r_safe;
+    let scale_src = total_src.max(5) as f64;
     [
         clamp01(rcl as f64 / 8.0), clamp01(prog_r), clamp01(e_avail / e_cap), clamp01(e_cap / 1800.0),
-        clamp01(mem.swamp_ratio), clamp01(all_creeps.len() as f64 / 30.0),
-        clamp01(tw as f64 / (total_src * 6).max(1) as f64), clamp01(tc as f64 / 50.0), clamp01(tm as f64 / 50.0),
+        clamp01(mem.swamp_ratio), clamp01(all_creeps.len() as f64 / (scale_src * 6.0)),
+        clamp01(tw as f64 / (total_src * 6).max(1) as f64), clamp01(tc as f64 / (scale_src * 10.0)), clamp01(tm as f64 / (scale_src * 10.0)),
         clamp01(imm as f64 / 10.0), clamp01(sp_imm as f64 / 4.0),
         clamp01(h_sat as f64 / (home.sources.len() * 5).max(1) as f64),
         clamp01(ground_and_cont / 3000.0), clamp01((e_cap - e_avail) / e_cap),

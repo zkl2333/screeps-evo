@@ -3,11 +3,20 @@
 use crate::genome::{clamp01, GenomeV4, V4_FOOT_HID};
 use crate::sense::{cheb, world_cheb, ObjInfo, RoomIntel};
 use crate::supply::{can_physically_renew, FieldContext};
-use crate::world::SimWorld;
+use crate::world::{SimWorld, WorldMode};
 use engine::world::RoomIdx;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub use crate::hands_slots::{run_creep_hand_slots, HandCounters, HandTickCtx};
+
+#[inline]
+pub fn norm_world_dist(raw: u32, mode: WorldMode) -> f64 {
+    if mode == WorldMode::Speedrun && raw > 80 {
+        0.8 + 0.2 * clamp01((raw as f64 - 80.0) / 170.0)
+    } else {
+        clamp01(raw as f64 / 100.0)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct FootCandidate {
@@ -271,7 +280,7 @@ pub fn score_and_pick_foot(
             };
             if skip { continue; }
         }
-        let d_norm = clamp01(world_cheb(sim, creep.room, creep.x, creep.y, c.room, tx, ty) as f64 / 100.0);
+        let d_norm = norm_world_dist(world_cheb(sim, creep.room, creep.x, creep.y, c.room, tx, ty), sim.mode);
         let cross = if creep.room != c.room { 1.0 } else { 0.0 };
         let raw_claimed = if c.ctype == 1 || c.ctype == 2 || c.ctype == 8 {
             claimed_energy[idx] / c.claimed_denom
@@ -292,7 +301,7 @@ pub fn score_and_pick_foot(
             if !(creep.is_immobile() && sp.room != creep.room) && can_physically_renew(sp, creep, e_avail) {
                 let need = clamp01(1.0 - creep.ttl / 1500.0);
                 let ch = genome.precompute_foot_cand(7, need, need, &[1.0, 1.0, 1.0, 0.0, 0.0]);
-                let d_norm = clamp01(world_cheb(sim, creep.room, creep.x, creep.y, sp.room, sp.x, sp.y) as f64 / 100.0);
+                let d_norm = norm_world_dist(world_cheb(sim, creep.room, creep.x, creep.y, sp.room, sp.x, sp.y), sim.mode);
                 let cross = if creep.room != sp.room { 1.0 } else { 0.0 };
                 let cl = renew_claimed / 2.0;
                 let locked = if locked_renew { 1.0 } else { 0.0 };
