@@ -246,9 +246,11 @@ fn eval_slice_then_full(
     });
     let mut runners: Vec<Option<SimRunner>> = screen_slots.into_iter().map(|m| m.into_inner().unwrap()).collect();
     let all_idx: Vec<usize> = (0..n).collect();
-    let mut ranked = summarize_runners(items, &mut runners, &cfg.seeds, &all_idx, r2, cfg.score_mode);
-    ranked.sort_by(|a, b| b.mean_fitness.total_cmp(&a.mean_fitness).then(a.id.cmp(&b.id)));
-    let fin_ids: Vec<usize> = ranked.iter().take(keep2.min(n)).map(|c| c.id).collect();
+    let ranked = summarize_runners(items, &mut runners, &cfg.seeds, &all_idx, r2, cfg.score_mode);
+    let fin_ids: Vec<usize> = select_ecological_elites(&ranked, keep2.min(n))
+        .into_iter()
+        .map(|p| ranked[p.index].id)
+        .collect();
     drop(runners);
 
     let full_slots: Vec<Mutex<Option<SimRunner>>> = (0..fin_ids.len() * ns).map(|_| Mutex::new(None)).collect();
@@ -286,9 +288,11 @@ fn eval_funnel_in_memory(items: &[(String, Vec<f64>)], cfg: &EvolveConfig, keep1
     });
     let mut runners: Vec<Option<SimRunner>> = slots.into_iter().map(|m| m.into_inner().unwrap()).collect();
     let all_idx: Vec<usize> = (0..n).collect();
-    let mut s1 = summarize_runners(items, &mut runners, &cfg.seeds, &all_idx, r1, cfg.score_mode);
-    s1.sort_by(|a, b| b.mean_fitness.total_cmp(&a.mean_fitness).then(a.id.cmp(&b.id)));
-    let surv1: Vec<usize> = s1.iter().take(keep1.min(n)).map(|c| c.id).collect();
+    let s1 = summarize_runners(items, &mut runners, &cfg.seeds, &all_idx, r1, cfg.score_mode);
+    let surv1: Vec<usize> = select_ecological_elites(&s1, keep1.min(n))
+        .into_iter()
+        .map(|p| s1[p.index].id)
+        .collect();
     let mut total_ticks = (n * ns) as u64 * r1;
 
     // Stage 2: resume in memory r1 -> r2 (zero replay!)
@@ -309,9 +313,11 @@ fn eval_funnel_in_memory(items: &[(String, Vec<f64>)], cfg: &EvolveConfig, keep1
         }
         total_ticks += (surv1.len() * ns) as u64 * d2;
     }
-    let mut s2 = summarize_runners(items, &mut runners, &cfg.seeds, &surv1, r2, cfg.score_mode);
-    s2.sort_by(|a, b| b.mean_fitness.total_cmp(&a.mean_fitness).then(a.id.cmp(&b.id)));
-    let surv2: Vec<usize> = s2.iter().take(keep2.min(surv1.len())).map(|c| c.id).collect();
+    let s2 = summarize_runners(items, &mut runners, &cfg.seeds, &surv1, r2, cfg.score_mode);
+    let surv2: Vec<usize> = select_ecological_elites(&s2, keep2.min(surv1.len()))
+        .into_iter()
+        .map(|p| s2[p.index].id)
+        .collect();
 
     // Stage 3: resume in memory r2 -> r3 (zero replay!)
     if r3 > r2 {

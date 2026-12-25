@@ -214,6 +214,24 @@ fn counterexample_eco_elites_v5_scoring_and_blind_firewall() {
     let infra_picks: Vec<usize> = picks_tight.iter().filter(|p| p.bucket == "infra").map(|p| p.index).collect();
     assert_eq!(infra_picks, vec![9], "550-cap must outrank 350-cap in infra bucket: {picks_tight:?}");
 
+    // Early funnel mapping check: when CandidateEval.id != slice index, mapping via cands[p.index].id preserves infra & remote seeds.
+    let mut stage2_slice = vec![
+        mock_cand(100, 3, 60_000, 300, 0, 0.0, [200_000.0; 3]),
+        mock_cand(101, 3, 59_000, 300, 0, 0.0, [199_000.0; 3]),
+        mock_cand(102, 3, 58_000, 300, 0, 0.0, [198_000.0; 3]),
+        mock_cand(103, 3, 57_000, 300, 0, 0.0, [197_000.0; 3]),
+        mock_cand(104, 3, 56_000, 300, 0, 0.0, [196_000.0; 3]),
+        mock_cand(105, 3, 55_000, 300, 0, 0.0, [195_000.0; 3]),
+        mock_cand(142, 2, 12_000, 350, 0, 0.0, [12_000.0; 3]), // low early-rung infra seed
+        mock_cand(177, 2, 10_000, 300, 2, 300.0, [10_000.0; 3]), // low early-rung remote seed
+    ];
+    stage2_slice[6].total_ext_built = 1;
+    let mapped_ids: Vec<usize> = select_ecological_elites(&stage2_slice, 6)
+        .into_iter()
+        .map(|p| stage2_slice[p.index].id)
+        .collect();
+    assert!(mapped_ids.contains(&142) && mapped_ids.contains(&177), "mapped ids must keep infra(142) & remote(177): {mapped_ids:?}");
+
     // v5 scoring: high cum_progress / RCL4 beats early RCL3 low stamina.
     let early_r3 = EvalRunMetrics { rcl: 3, cum_progress: 50_000, rcl2_tick: Some(2500), rcl3_tick: Some(12_000), ..Default::default() };
     let high_prog = EvalRunMetrics { rcl: 3, cum_progress: 90_000, rcl2_tick: Some(4000), rcl3_tick: Some(19_000), ..Default::default() };
