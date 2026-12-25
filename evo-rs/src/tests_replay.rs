@@ -123,8 +123,8 @@ fn eco_elites_sprint_multi_rcl5_and_remote_claim_protection() {
     let sprint_ids: Vec<usize> = picks.iter().filter(|p| p.bucket == "sprint").map(|p| p.index).collect();
     assert_eq!(
         sprint_ids,
-        vec![peak_fast_idx, multi_near_idx],
-        "sprint must preserve fastest peak + highest second_seed_cum multi-map candidate: {picks:?}"
+        vec![peak_fast_idx, peak_alt_idx, multi_near_idx],
+        "sprint must preserve top-2 fastest peaks + highest second_seed_cum multi-map candidate: {picks:?}"
     );
     let remote_ids: Vec<usize> = picks.iter().filter(|p| p.bucket == "remote").map(|p| p.index).collect();
     assert!(

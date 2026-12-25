@@ -115,14 +115,44 @@ impl SepCmaEs {
         let sum: f64 = self.diag_c.iter().map(|c| c.sqrt()).sum();
         self.sigma * sum / self.dim.max(1) as f64
     }
+
+    /// Re-anchors mean to `best_weights`, clears evolution paths, and cycles `sigma`
+    /// between fine (`0.09`) and medium (`0.18`) regimes to escape stalled high-noise drift.
+    pub fn reanchor_anneal(&mut self, best_weights: &[f64], cycle: usize) {
+        self.mean.copy_from_slice(best_weights);
+        self.p_sigma.fill(0.0);
+        self.p_c.fill(0.0);
+        self.sigma = if cycle % 2 == 1 { 0.09 } else { 0.18 };
+    }
 }
 
-/// Surgical 1- or 2-organ mutation: mutates only 1 (70%) or 2 (30%) of the 9 organ blocks
-/// using diagonal CMA std, leaving the remaining 7-8 co-adapted organs bit-identical.
-pub fn mutate_organs(cma: &SepCmaEs, base: &[f64], rng: &mut Rng, boost: f64) -> Vec<f64> {
+/// Advances the speedrun-focused `sprint_cma` with periodic stagnation annealing every 4 gens.
+pub fn step_sprint_cma(
+    sprint_cma: &mut SepCmaEs,
+    sprint_order: &[&[f64]],
+    sprint_best_weights: &[f64],
+    sprint_improved: bool,
+    sprint_stagnant_gens: &mut usize,
+) {
+    if sprint_improved {
+        *sprint_stagnant_gens = 0;
+        sprint_cma.update(sprint_order);
+        sprint_cma.sigma = sprint_cma.sigma.clamp(0.04, 0.28);
+    } else {
+        *sprint_stagnant_gens += 1;
+        if *sprint_stagnant_gens % 4 == 0 {
+            sprint_cma.reanchor_anneal(sprint_best_weights, *sprint_stagnant_gens / 4);
+        } else {
+            sprint_cma.update(sprint_order);
+            sprint_cma.sigma = sprint_cma.sigma.clamp(0.04, 0.28);
+        }
+    }
+}
+
+fn mutate_organs_inner(cma: &SepCmaEs, base: &[f64], rng: &mut Rng, boost: f64, fine: bool) -> Vec<f64> {
     let mut out = base.to_vec();
     let n_blocks = ORGAN_BLOCKS.len();
-    let k_blocks = if rng.next_u01() < 0.70 { 1 } else { 2 };
+    let k_blocks = if rng.next_u01() < if fine { 0.75 } else { 0.70 } { 1 } else { 2 };
     let b1 = rng.usize_range(n_blocks);
     let b2 = if k_blocks == 2 {
         let j = rng.usize_range(n_blocks - 1);
@@ -130,12 +160,17 @@ pub fn mutate_organs(cma: &SepCmaEs, base: &[f64], rng: &mut Rng, boost: f64) ->
     } else {
         b1
     };
-    let scale = (0.75 + rng.next_u01() * 1.25) * boost.max(0.5);
-    let eff_sigma = (cma.sigma * scale).clamp(0.12, 0.50);
+    let (eff_sigma, std_lo, std_hi) = if fine {
+        let scale = 0.45 + rng.next_u01() * 0.75;
+        ((cma.sigma * scale).clamp(0.05, 0.22), 0.02, 0.26)
+    } else {
+        let scale = (0.75 + rng.next_u01() * 1.25) * boost.max(0.5);
+        ((cma.sigma * scale).clamp(0.12, 0.50), 0.05, 0.60)
+    };
     let mut apply_block = |block_idx: usize| {
         let (start, len) = ORGAN_BLOCKS[block_idx];
         for i in start..start + len {
-            let std_i = (cma.diag_c[i].sqrt() * eff_sigma).clamp(0.05, 0.60);
+            let std_i = (cma.diag_c[i].sqrt() * eff_sigma).clamp(std_lo, std_hi);
             out[i] = (out[i] + rng.gauss() * std_i).clamp(W_MIN, W_MAX);
         }
     };
@@ -144,9 +179,18 @@ pub fn mutate_organs(cma: &SepCmaEs, base: &[f64], rng: &mut Rng, boost: f64) ->
     out
 }
 
-/// Generates next-generation offspring with 4-way complementary pure cyber-Mendel operators:
-/// 25% fine CMA hill-climb + 25% standard CMA exploration + 25% 1-2 organ surgical mutation
-/// + 25% lossless 9-organ crossover with light polish.
+/// Surgical 1- or 2-organ mutation: mutates only 1 (70%) or 2 (30%) of the 9 organ blocks
+/// using diagonal CMA std, leaving the remaining 7-8 co-adapted organs bit-identical.
+pub fn mutate_organs(cma: &SepCmaEs, base: &[f64], rng: &mut Rng, boost: f64) -> Vec<f64> {
+    mutate_organs_inner(cma, base, rng, boost, false)
+}
+
+/// Fine surgical 1- or 2-organ mutation for speedrun anchors (`eff_sigma` bounded to `0.05..=0.22`).
+pub fn mutate_organs_fine(cma: &SepCmaEs, base: &[f64], rng: &mut Rng) -> Vec<f64> {
+    mutate_organs_inner(cma, base, rng, 1.0, true)
+}
+
+/// Generates next-generation offspring with 4-way complementary pure cyber-Mendel operators.
 #[allow(dead_code)]
 pub fn generate_offspring(
     cma: &SepCmaEs,
@@ -157,9 +201,28 @@ pub fn generate_offspring(
     generate_offspring_with_boost(cma, elites, count, rng, 1.0)
 }
 
+#[allow(dead_code)]
 pub fn generate_offspring_with_boost(
     cma: &SepCmaEs,
     elites: &[Vec<f64>],
+    count: usize,
+    rng: &mut Rng,
+    boost: f64,
+) -> Vec<(String, Vec<f64>)> {
+    generate_offspring_dual(cma, cma, elites, &[], count, rng, boost)
+}
+
+/// Dual-center offspring generator pairing a generalist multi-map `SepCmaEs` with a dedicated
+/// speedrun `sprint_cma` and `sprint_anchors`:
+/// - 30% fine hill-climb (half around `sprint_anchors` with `0.12..0.28` scale, half around `elites[0..top_n]`)
+/// - 25% standard CMA exploration (half sprint `0.75`, half general `0.85 * boost`)
+/// - 23% surgical 1-2 organ mutation (half fine sprint `0.05..0.22`, half general `mutate_organs`)
+/// - 22% lossless 9-organ crossover (at least half explicitly crossing `sprint_anchors` with other `elites`)
+pub fn generate_offspring_dual(
+    general_cma: &SepCmaEs,
+    sprint_cma: &SepCmaEs,
+    elites: &[Vec<f64>],
+    sprint_anchors: &[Vec<f64>],
     count: usize,
     rng: &mut Rng,
     boost: f64,
@@ -169,23 +232,52 @@ pub fn generate_offspring_with_boost(
     }
     let boost = boost.max(1.0);
     let top_n = (elites.len() / 2).max(1);
+    let s_anchors = if sprint_anchors.is_empty() { elites } else { sprint_anchors };
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let u = rng.next_u01();
-        if u < 0.25 {
-            let anchor = &elites[rng.usize_range(top_n)];
-            out.push(("cma".into(), cma.sample_around(anchor, rng, 0.30)));
-        } else if u < 0.50 {
-            let w = if i % 2 == 0 {
-                cma.sample(rng, 0.90 * boost)
+        if u < 0.30 {
+            if rng.next_u01() < 0.50 {
+                let anchor = &s_anchors[rng.usize_range(s_anchors.len())];
+                let scale = 0.12 + rng.next_u01() * 0.16;
+                out.push(("cma".into(), sprint_cma.sample_around(anchor, rng, scale)));
+            } else {
+                let anchor = &elites[rng.usize_range(top_n)];
+                out.push(("cma".into(), general_cma.sample_around(anchor, rng, 0.28)));
+            }
+        } else if u < 0.55 {
+            let w = if rng.next_u01() < 0.50 {
+                if i % 2 == 0 {
+                    sprint_cma.sample(rng, 0.75)
+                } else {
+                    let anchor = &s_anchors[rng.usize_range(s_anchors.len())];
+                    sprint_cma.sample_around(anchor, rng, 0.75)
+                }
+            } else if i % 2 == 0 {
+                general_cma.sample(rng, 0.85 * boost)
             } else {
                 let anchor = &elites[rng.usize_range(elites.len())];
-                cma.sample_around(anchor, rng, 0.85 * boost)
+                general_cma.sample_around(anchor, rng, 0.85 * boost)
             };
             out.push(("cma".into(), w));
-        } else if u < 0.75 {
-            let anchor = &elites[rng.usize_range(elites.len())];
-            out.push(("organ".into(), mutate_organs(cma, anchor, rng, boost)));
+        } else if u < 0.78 {
+            if rng.next_u01() < 0.50 {
+                let anchor = &s_anchors[rng.usize_range(s_anchors.len())];
+                out.push(("organ".into(), mutate_organs_fine(sprint_cma, anchor, rng)));
+            } else {
+                let anchor = &elites[rng.usize_range(elites.len())];
+                out.push(("organ".into(), mutate_organs(general_cma, anchor, rng, boost)));
+            }
+        } else if rng.next_u01() < 0.55 {
+            let pa = &s_anchors[rng.usize_range(s_anchors.len())];
+            let mut bi = rng.usize_range(elites.len());
+            if elites.len() > 1 && elites[bi] == *pa {
+                bi = (bi + 1) % elites.len();
+            }
+            let crossed = crossover_organs(pa, &elites[bi], rng);
+            let mut_rate = 0.02 + rng.next_u01() * 0.03;
+            let mut_sig = (sprint_cma.sigma * 0.30).clamp(0.02, 0.14);
+            out.push(("xover".into(), mutate_gaussian(&crossed, rng, mut_rate, mut_sig)));
         } else {
             let ai = rng.usize_range(elites.len());
             let bi = if elites.len() > 1 {
@@ -195,7 +287,7 @@ pub fn generate_offspring_with_boost(
             } else { ai };
             let crossed = crossover_organs(&elites[ai], &elites[bi], rng);
             let mut_rate = 0.03 + rng.next_u01() * 0.04;
-            let mut_sig = (cma.sigma * 0.35 * boost).clamp(0.03, 0.18);
+            let mut_sig = (general_cma.sigma * 0.35 * boost).clamp(0.03, 0.18);
             out.push(("xover".into(), mutate_gaussian(&crossed, rng, mut_rate, mut_sig)));
         }
     }

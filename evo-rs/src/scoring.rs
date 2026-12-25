@@ -161,9 +161,16 @@ impl CandidateEval {
         if !min_fit.is_finite() { min_fit = 0.0; }
         cums_desc.sort_unstable_by(|a, b| b.cmp(a));
         let second_seed_cum = cums_desc.get(1).copied().unwrap_or(max_seed_cum);
+        let is_alive = |s: &SeedEvalResult| s.metrics.rcl >= 1 || s.metrics.cum_progress > 0;
+        let alive_count = seeds.iter().filter(|s| is_alive(s)).count();
+        let survival_factor = if seeds.len() >= 2 && alive_count < seeds.len() {
+            (alive_count as f64) / (seeds.len() as f64)
+        } else {
+            1.0
+        };
         Self {
             id, origin, weights, seeds,
-            mean_fitness: sum_fit / n,
+            mean_fitness: (sum_fit / n) * survival_factor,
             min_seed_fitness: min_fit,
             mean_cum_progress: sum_cum / n,
             max_seed_cum,
@@ -213,7 +220,13 @@ pub fn select_ecological_elites(cands: &[CandidateEval], elite_count: usize) -> 
 
     let q_infra = ((target as f64 * 0.22).round() as usize).max(usize::from(target >= 4));
     let q_remote = ((target as f64 * 0.17).round() as usize).max(usize::from(target >= 6));
-    let q_sprint = if target >= 8 { ((target as f64 * 0.15).round() as usize).max(1) } else { 0 };
+    let q_sprint = if target >= 10 {
+        ((target as f64 * 0.15).round() as usize).max(3)
+    } else if target >= 8 {
+        ((target as f64 * 0.15).round() as usize).max(1)
+    } else {
+        0
+    };
     let q_floor = ((target as f64 * 0.08).round() as usize).max(usize::from(target >= 8));
     let q_top = target.saturating_sub(q_infra + q_remote + q_sprint + q_floor).max(1);
 
@@ -352,9 +365,10 @@ pub fn select_ecological_elites(cands: &[CandidateEval], elite_count: usize) -> 
         take_from(&order_remote, q_remote, "remote", true, &mut picked, &mut seen, &mut seen_pheno);
     }
     if q_sprint >= 1 {
-        let first = take_from(&order_sprint_peak, 1, "sprint", true, &mut picked, &mut seen, &mut seen_pheno);
-        if q_sprint > first {
-            take_from(&order_sprint_multi, q_sprint - first, "sprint", true, &mut picked, &mut seen, &mut seen_pheno);
+        let peak_quota = if target >= 10 && q_sprint >= 3 { 2 } else { 1 };
+        let peak_taken = take_from(&order_sprint_peak, peak_quota, "sprint", true, &mut picked, &mut seen, &mut seen_pheno);
+        if q_sprint > peak_taken {
+            take_from(&order_sprint_multi, q_sprint - peak_taken, "sprint", true, &mut picked, &mut seen, &mut seen_pheno);
         }
     }
     take_from(&order_floor, q_floor, "floor", true, &mut picked, &mut seen, &mut seen_pheno);

@@ -207,3 +207,29 @@ pub(crate) fn eval_funnel_in_memory(
     let finals = summarize_runners(&fin_items, &mut final_runners, &cfg.seeds, &fidx, r3, cfg.score_mode);
     (finals, ran_ticks.load(Ordering::Relaxed))
 }
+
+/// Evaluates every candidate directly on all configured seeds through full `cfg.rungs[2]` ticks
+/// without early-rung elimination (used for Gen-1 warm-start parent passthrough).
+pub(crate) fn eval_full_horizon(
+    items: &[(String, Vec<f64>)],
+    cfg: &EvolveConfig,
+) -> (Vec<CandidateEval>, u64) {
+    let n = items.len();
+    if n == 0 { return (Vec::new(), 0); }
+    let ns = cfg.seeds.len();
+    let r3 = cfg.rungs[2];
+    let ran_ticks = AtomicU64::new(0);
+    let slots: Vec<Mutex<Option<SimRunner>>> = (0..n * ns).map(|_| Mutex::new(None)).collect();
+    run_batch_parallel(n * ns, cfg.threads, |job, pool| {
+        let (ci, si) = (job / ns, job % ns);
+        let g = GenomeV4::decode(&items[ci].1).expect("decode");
+        let sim = setup_world(cfg.seeds[si], cfg.mode, None, pool).expect("setup_world");
+        let mut r = SimRunner::new(sim, g);
+        ran_ticks.fetch_add(r.run_ticks(r3), Ordering::Relaxed);
+        *slots[job].lock().unwrap() = Some(r);
+    });
+    let mut runners: Vec<Option<SimRunner>> = slots.into_iter().map(|m| m.into_inner().unwrap()).collect();
+    let all_idx: Vec<usize> = (0..n).collect();
+    let evals = summarize_runners(items, &mut runners, &cfg.seeds, &all_idx, r3, cfg.score_mode);
+    (evals, ran_ticks.load(Ordering::Relaxed))
+}

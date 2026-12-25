@@ -24,6 +24,8 @@ mod world_init;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_dual_cma;
+#[cfg(test)]
 mod tests_polish;
 #[cfg(test)]
 mod tests_rcl5;
