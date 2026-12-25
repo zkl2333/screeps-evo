@@ -1,0 +1,214 @@
+//! Dual-mode result scoring (`v5` de-biased for RCL 4/5 vs `v4` historical parity),
+//! 4-bucket ecological niche elite preservation, and blind-seed training firewall.
+
+use crate::runtime::EvalRunMetrics;
+use std::collections::BTreeSet;
+
+pub const BLIND_SEEDS: [u64; 2] = [11, 19];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScoreMode {
+    V5,
+    V4,
+}
+
+impl ScoreMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScoreMode::V5 => "v5",
+            ScoreMode::V4 => "v4",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "v5" => Ok(ScoreMode::V5),
+            "v4" => Ok(ScoreMode::V4),
+            other => Err(format!("invalid score mode '{other}' (expected v5 or v4)")),
+        }
+    }
+}
+
+/// Hard firewall blocking frozen blind seeds (11, 19) from entering training loops.
+pub fn check_training_seeds(seeds: &[u64]) -> Result<(), String> {
+    for &s in seeds {
+        if BLIND_SEEDS.contains(&s) {
+            return Err(format!(
+                "blind seed {s} is forbidden in training; use `eval --allow-blind-seed` for read-only evaluation"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct ScoreBreakdown {
+    pub cum_progress: u64,
+    pub rcl2_bonus: f64,
+    pub rcl3_bonus: f64,
+    pub rcl4_bonus: f64,
+    pub rcl5_bonus: f64,
+    pub score: f64,
+    pub fitness: f64,
+}
+
+pub fn compute_score(m: &EvalRunMetrics, max_ticks: u64, mode: ScoreMode) -> ScoreBreakdown {
+    let bonus = |tick: Option<u64>, mult: f64| match tick {
+        Some(t) if t <= max_ticks => (max_ticks - t) as f64 * mult,
+        _ => 0.0,
+    };
+    let (m2, m3, m4, m5) = match mode {
+        ScoreMode::V4 => (0.05, 12.0, 35.0, 100.0),
+        ScoreMode::V5 => (0.02, 1.5, 45.0, 120.0),
+    };
+    let rcl2_bonus = bonus(m.rcl2_tick, m2);
+    let rcl3_bonus = bonus(m.rcl3_tick, m3);
+    let rcl4_bonus = bonus(m.rcl4_tick, m4);
+    let rcl5_bonus = bonus(m.rcl5_tick, m5);
+    let cum = m.cum_progress;
+    let score = cum as f64 + rcl2_bonus + rcl3_bonus + rcl4_bonus + rcl5_bonus;
+    let fitness = if cum > 0 {
+        score
+    } else {
+        (m.harvested_energy * 0.0005 + m.delivered_spawn_energy * 0.002).min(0.99)
+    };
+    ScoreBreakdown { cum_progress: cum, rcl2_bonus, rcl3_bonus, rcl4_bonus, rcl5_bonus, score, fitness }
+}
+
+#[derive(Clone, Debug)]
+pub struct SeedEvalResult {
+    pub seed: u64,
+    pub metrics: EvalRunMetrics,
+    pub score: ScoreBreakdown,
+}
+
+#[derive(Clone, Debug)]
+pub struct CandidateEval {
+    pub id: usize,
+    pub origin: String,
+    pub weights: Vec<f64>,
+    pub seeds: Vec<SeedEvalResult>,
+    pub mean_fitness: f64,
+    pub min_seed_fitness: f64,
+    pub mean_cum_progress: f64,
+    pub max_rcl: u32,
+    pub max_energy_cap: i64,
+    pub mean_energy_cap: f64,
+    pub total_ext_built: usize,
+    pub total_reserve_actions: u64,
+    pub total_remote_energy: f64,
+    pub total_errors: u64,
+}
+
+impl CandidateEval {
+    pub fn summarize(id: usize, origin: String, weights: Vec<f64>, seeds: Vec<SeedEvalResult>) -> Self {
+        let n = seeds.len().max(1) as f64;
+        let mut sum_fit = 0.0;
+        let mut min_fit = f64::INFINITY;
+        let mut sum_cum = 0.0;
+        let mut max_rcl = 0u32;
+        let mut max_cap = 0i64;
+        let mut sum_cap = 0.0;
+        let mut tot_ext = 0usize;
+        let mut tot_res = 0u64;
+        let mut tot_rem = 0.0;
+        let mut tot_err = 0u64;
+        for sr in &seeds {
+            sum_fit += sr.score.fitness;
+            if sr.score.fitness < min_fit { min_fit = sr.score.fitness; }
+            sum_cum += sr.metrics.cum_progress as f64;
+            max_rcl = max_rcl.max(sr.metrics.rcl);
+            max_cap = max_cap.max(sr.metrics.energy_cap);
+            sum_cap += sr.metrics.energy_cap as f64;
+            tot_ext += sr.metrics.ext_built;
+            tot_res += sr.metrics.reserve_actions;
+            tot_rem += sr.metrics.remote_harvested_energy;
+            tot_err += sr.metrics.errors;
+        }
+        if !min_fit.is_finite() { min_fit = 0.0; }
+        Self {
+            id, origin, weights, seeds,
+            mean_fitness: sum_fit / n,
+            min_seed_fitness: min_fit,
+            mean_cum_progress: sum_cum / n,
+            max_rcl,
+            max_energy_cap: max_cap,
+            mean_energy_cap: sum_cap / n,
+            total_ext_built: tot_ext,
+            total_reserve_actions: tot_res,
+            total_remote_energy: tot_rem,
+            total_errors: tot_err,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EcoElitePick {
+    pub index: usize,
+    pub bucket: &'static str,
+}
+
+/// 4-bucket ecological niche elite preservation:
+/// - ~50% overall mean fitness leaderboard
+/// - ~25% high-capacity infra (`max_rcl >= 2 && max_energy_cap >= 450`)
+/// - ~17% remote reserve/mining (`total_reserve_actions > 0 || total_remote_energy > 0`)
+/// - ~8%  worst-seed floor (`min_seed_fitness`)
+/// Deduplicates across buckets and fills any unfilled slots from the overall leaderboard.
+pub fn select_ecological_elites(cands: &[CandidateEval], elite_count: usize) -> Vec<EcoElitePick> {
+    let target = elite_count.min(cands.len());
+    if target == 0 { return Vec::new(); }
+
+    let q_infra = ((target as f64 * 0.25).round() as usize).max(usize::from(target >= 4));
+    let q_remote = ((target as f64 * 0.17).round() as usize).max(usize::from(target >= 6));
+    let q_floor = ((target as f64 * 0.08).round() as usize).max(usize::from(target >= 8));
+    let q_top = target.saturating_sub(q_infra + q_remote + q_floor).max(1);
+
+    let mut order_fit: Vec<usize> = (0..cands.len()).collect();
+    order_fit.sort_by(|&a, &b| cands[b].mean_fitness.total_cmp(&cands[a].mean_fitness).then(a.cmp(&b)));
+
+    let mut order_infra: Vec<usize> = (0..cands.len())
+        .filter(|&i| cands[i].max_rcl >= 2 && cands[i].max_energy_cap >= 450)
+        .collect();
+    order_infra.sort_by(|&a, &b| {
+        cands[b].mean_energy_cap.total_cmp(&cands[a].mean_energy_cap)
+            .then(cands[b].mean_fitness.total_cmp(&cands[a].mean_fitness))
+            .then(a.cmp(&b))
+    });
+
+    let mut order_remote: Vec<usize> = (0..cands.len())
+        .filter(|&i| cands[i].total_reserve_actions > 0 || cands[i].total_remote_energy > 0.0)
+        .collect();
+    order_remote.sort_by(|&a, &b| {
+        cands[b].total_reserve_actions.cmp(&cands[a].total_reserve_actions)
+            .then(cands[b].total_remote_energy.total_cmp(&cands[a].total_remote_energy))
+            .then(cands[b].mean_fitness.total_cmp(&cands[a].mean_fitness))
+            .then(a.cmp(&b))
+    });
+
+    let mut order_floor: Vec<usize> = (0..cands.len()).collect();
+    order_floor.sort_by(|&a, &b| {
+        cands[b].min_seed_fitness.total_cmp(&cands[a].min_seed_fitness)
+            .then(cands[b].mean_fitness.total_cmp(&cands[a].mean_fitness))
+            .then(a.cmp(&b))
+    });
+
+    let mut picked: Vec<EcoElitePick> = Vec::with_capacity(target);
+    let mut seen: BTreeSet<usize> = BTreeSet::new();
+    let take_from = |order: &[usize], quota: usize, bucket: &'static str, picked: &mut Vec<EcoElitePick>, seen: &mut BTreeSet<usize>| {
+        let mut added = 0usize;
+        for &idx in order {
+            if added >= quota || picked.len() >= target { break; }
+            if seen.insert(idx) {
+                picked.push(EcoElitePick { index: idx, bucket });
+                added += 1;
+            }
+        }
+    };
+    take_from(&order_fit, q_top, "top", &mut picked, &mut seen);
+    take_from(&order_infra, q_infra, "infra", &mut picked, &mut seen);
+    take_from(&order_remote, q_remote, "remote", &mut picked, &mut seen);
+    take_from(&order_floor, q_floor, "floor", &mut picked, &mut seen);
+    take_from(&order_fit, target, "top_fill", &mut picked, &mut seen);
+    picked
+}

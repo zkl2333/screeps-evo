@@ -1,3 +1,6 @@
 .krebs
 target/
 *.log
+data/*-ckpt.json
+data/checkpoint-*.json
+data/*-smoke.json

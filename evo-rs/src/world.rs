@@ -67,6 +67,7 @@ pub struct SimWorld {
     pub user_idx: UserIdx,
     pub user_id: String,
     pub spawn_xy: (u8, u8),
+    pub default_spawn_xy: (u8, u8),
     pub cron_last: Vec<i64>,
     pub hooks: &'static EngineHooks,
 }
@@ -102,9 +103,32 @@ impl SimWorld {
             user_idx: self.user_idx,
             user_id: self.user_id.clone(),
             spawn_xy: self.spawn_xy,
+            default_spawn_xy: self.default_spawn_xy,
             cron_last: self.cron_last.clone(),
             hooks: self.hooks,
         }
+    }
+
+    /// Tick-0 in-place initial Spawn1 relocation (when `spawnRelocateGate >= 0`).
+    pub fn relocate_initial_spawn(&mut self, nx: u8, ny: u8) -> Result<(), String> {
+        if (nx, ny) == self.spawn_xy {
+            return Ok(());
+        }
+        let r = self.room_idx;
+        let sp_doc = self.world.rooms[r as usize]
+            .objects
+            .iter()
+            .find(|d| d.obj.get(engine::atom!("type")).and_then(engine::doc::Val::as_str) == Some("spawn"))
+            .ok_or("spawn missing for relocation")?;
+        let sp_id: Box<str> = sp_doc.id().as_str().into();
+        let mut updated = sp_doc.obj.clone();
+        updated.set(engine::atom!("x"), engine::doc::Val::Num(nx as f64));
+        updated.set(engine::atom!("y"), engine::doc::Val::Num(ny as f64));
+        engine::coll::write(&mut self.world, "rooms.objects", vec![engine::coll::Write::Replace(sp_id, updated)])
+            .map_err(|e| format!("relocate spawn: {e}"))?;
+        self.spawn_xy = (nx, ny);
+        self.world.active.insert(r);
+        Ok(())
     }
 
     pub fn clone_metadata_bytes(&self) -> usize {

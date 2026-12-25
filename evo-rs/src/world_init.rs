@@ -93,9 +93,7 @@ fn adjacent_normal_rooms(w: &World, home: RoomIdx) -> Vec<RoomIdx> {
     let mut out = Vec::new();
     for (dx, dy) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
         if let Some(r) = w.meta.idx(engine::room_name::RoomXY::new(xy.x + dx, xy.y + dy)) {
-            if !w.meta.rooms[r as usize].removed
-                && w.rooms[r as usize].info.get(atom!("status")).and_then(Val::as_str) == Some("normal")
-            {
+            if !w.meta.rooms[r as usize].removed {
                 out.push(r);
             }
         }
@@ -189,5 +187,5 @@ pub fn setup_world(
     refresh_access(&mut w, now0);
     env_mut(&mut w).last_accessible_update = 0;
 
-    Ok(SimWorld { world: w, mode, seed, room_idx: r, room_name, adj_rooms, user_idx, user_id, spawn_xy: (sx, sy), cron_last: Vec::new(), hooks })
+    Ok(SimWorld { world: w, mode, seed, room_idx: r, room_name, adj_rooms, user_idx, user_id, spawn_xy: (sx, sy), default_spawn_xy: default_spawn, cron_last: Vec::new(), hooks })
 }
