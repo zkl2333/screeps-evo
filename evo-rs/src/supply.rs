@@ -109,6 +109,26 @@ pub fn can_physically_renew(spawn: &ObjInfo, creep: &ObjInfo, energy_avail: i64)
     energy_avail >= renew_cost
 }
 
+#[inline]
+pub fn creep_renew_score(
+    _spawn: &ObjInfo,
+    creep: &ObjInfo,
+    energy_avail: i64,
+    energy_cap: i64,
+    genome: &GenomeV4,
+) -> f64 {
+    let cap = energy_cap.max(300) as f64;
+    let feats = [
+        1.0,
+        clamp01(1.0 - creep.ttl / 1500.0),
+        clamp01(creep.body_cost() as f64 / cap),
+        if creep.is_immobile() { 1.0 } else { 0.0 },
+        clamp01(energy_avail as f64 / cap),
+        creep.energy_ratio(),
+    ];
+    genome.score_renew_candidate(&feats)
+}
+
 pub fn pick_renew_candidate<'a>(
     spawn: &ObjInfo,
     living_creeps: &'a [ObjInfo],
@@ -117,21 +137,11 @@ pub fn pick_renew_candidate<'a>(
     genome: &GenomeV4,
 ) -> Option<(&'a ObjInfo, f64)> {
     if spawn.spawning { return None; }
-    let cap = energy_cap.max(300) as f64;
-    let avail_ratio = clamp01(energy_avail as f64 / cap);
     let mut best: Option<(&'a ObjInfo, f64)> = None;
     for c in living_creeps {
         if c.spawning || c.room != spawn.room || cheb(c.x, c.y, spawn.x, spawn.y) > 1 { continue; }
         if !can_physically_renew(spawn, c, energy_avail) { continue; }
-        let feats = [
-            1.0,
-            clamp01(1.0 - c.ttl / 1500.0),
-            clamp01(c.body_cost() as f64 / cap),
-            if c.is_immobile() { 1.0 } else { 0.0 },
-            avail_ratio,
-            c.energy_ratio(),
-        ];
-        let s = genome.score_renew_candidate(&feats);
+        let s = creep_renew_score(spawn, c, energy_avail, energy_cap, genome);
         if best.is_none_or(|(_, bs)| s > bs) {
             best = Some((c, s));
         }

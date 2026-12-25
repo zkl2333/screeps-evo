@@ -4,6 +4,7 @@ mod bench;
 mod body;
 mod cma_es;
 mod evolve;
+mod evolve_funnel;
 mod evolve_io;
 mod genome;
 mod genome_io;

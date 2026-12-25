@@ -2,7 +2,7 @@
 
 use crate::genome::{clamp01, GenomeV4, V4_FOOT_HID};
 use crate::sense::{cheb, world_cheb, ObjInfo, RoomIntel};
-use crate::supply::{can_physically_renew, FieldContext};
+use crate::supply::{can_physically_renew, creep_renew_score, FieldContext};
 use crate::world::{SimWorld, WorldMode};
 use engine::world::RoomIdx;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -235,6 +235,7 @@ pub fn score_and_pick_foot(
     near_cont_energy: bool,
     e_avail: i64,
     e_cap: i64,
+    renew_gate: f64,
     tug_claimed: &[bool],
     counters: &mut HandCounters,
 ) -> Option<(usize, RoomIdx, u8, u8, u32)> {
@@ -299,16 +300,19 @@ pub fn score_and_pick_foot(
     if !pure_claim {
         if let Some(sp) = spawn {
             if !(creep.is_immobile() && sp.room != creep.room) && can_physically_renew(sp, creep, e_avail) {
-                let need = clamp01(1.0 - creep.ttl / 1500.0);
-                let ch = genome.precompute_foot_cand(7, need, need, &[1.0, 1.0, 1.0, 0.0, 0.0]);
-                let d_norm = norm_world_dist(world_cheb(sim, creep.room, creep.x, creep.y, sp.room, sp.x, sp.y), sim.mode);
-                let cross = if creep.room != sp.room { 1.0 } else { 0.0 };
-                let cl = renew_claimed / 2.0;
-                let locked = if locked_renew { 1.0 } else { 0.0 };
-                let mut s = genome.score_foot_factored(&creep_h, &ch, d_norm, cross, clamp01(cl * claim_scale), locked) + genome.scalars.renew_foot_bias;
-                if locked > 0.0 { s += genome.scalars.foot_stickiness; }
-                counters.foot_evals += 1;
-                if best.is_none_or(|(_, bs, _, _, _, _)| s > bs) { return Some((usize::MAX, sp.room, sp.x, sp.y, 1)); }
+                let rs = creep_renew_score(sp, creep, e_avail, e_cap, genome);
+                if rs > 0.0 && rs > renew_gate {
+                    let need = clamp01(1.0 - creep.ttl / 1500.0);
+                    let ch = genome.precompute_foot_cand(7, need, need, &[1.0, 1.0, 1.0, 0.0, 0.0]);
+                    let d_norm = norm_world_dist(world_cheb(sim, creep.room, creep.x, creep.y, sp.room, sp.x, sp.y), sim.mode);
+                    let cross = if creep.room != sp.room { 1.0 } else { 0.0 };
+                    let cl = renew_claimed / 2.0;
+                    let locked = if locked_renew { 1.0 } else { 0.0 };
+                    let mut s = genome.score_foot_factored(&creep_h, &ch, d_norm, cross, clamp01(cl * claim_scale), locked) + genome.scalars.renew_foot_bias;
+                    if locked > 0.0 { s += genome.scalars.foot_stickiness; }
+                    counters.foot_evals += 1;
+                    if best.is_none_or(|(_, bs, _, _, _, _)| s > bs) { return Some((usize::MAX, sp.room, sp.x, sp.y, 1)); }
+                }
             }
         }
     }

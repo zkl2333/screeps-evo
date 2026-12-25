@@ -58,16 +58,22 @@ pub fn compute_score(m: &EvalRunMetrics, max_ticks: u64, mode: ScoreMode) -> Sco
         Some(t) if t <= max_ticks => (max_ticks - t) as f64 * mult,
         _ => 0.0,
     };
-    let (m2, m3, m4, m5) = match mode {
-        ScoreMode::V4 => (0.05, 12.0, 35.0, 100.0),
-        ScoreMode::V5 => (0.02, 1.5, 45.0, 120.0),
+    let (m2, m3, m4) = match mode {
+        ScoreMode::V4 => (0.05, 12.0, 35.0),
+        ScoreMode::V5 => (0.02, 0.5, 6.0),
     };
     let rcl2_bonus = bonus(m.rcl2_tick, m2);
     let rcl3_bonus = bonus(m.rcl3_tick, m3);
     let rcl4_bonus = bonus(m.rcl4_tick, m4);
-    let rcl5_bonus = bonus(m.rcl5_tick, m5);
+    let rcl5_bonus = match mode {
+        ScoreMode::V4 => bonus(m.rcl5_tick, 100.0),
+        ScoreMode::V5 => match m.rcl5_tick {
+            Some(t5) if t5 <= max_ticks => 600_000.0 + (max_ticks - t5) as f64 * 250.0,
+            _ => 0.0,
+        },
+    };
     let cum = m.cum_progress;
-    let above_rcl4 = if mode == ScoreMode::V5 { cum.saturating_sub(180_200) as f64 * 2.0 } else { 0.0 };
+    let above_rcl4 = if mode == ScoreMode::V5 { cum.saturating_sub(180_200) as f64 * 5.0 } else { 0.0 };
     let score = cum as f64 + above_rcl4 + rcl2_bonus + rcl3_bonus + rcl4_bonus + rcl5_bonus;
     let fitness = if cum > 0 {
         score

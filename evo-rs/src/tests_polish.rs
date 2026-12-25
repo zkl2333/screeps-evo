@@ -176,13 +176,13 @@ fn counterexample_2_immobile_locks_and_same_tick_harvest_drop() {
     let mut hc = HandCounters::default();
     let pick_none = score_and_pick_foot(
         &sim3, &imm_creep, 0, &remote_only, None, &g, None, false,
-        &[0.0], &[0.0], 0.0, &HashMap::new(), &sat1, true, 300, 300, &[false], &mut hc,
+        &[0.0], &[0.0], 0.0, &HashMap::new(), &sat1, true, 300, 300, 0.0, &[false], &mut hc,
     );
     assert!(pick_none.is_none(), "0M creep must never pick a remote-room candidate: {pick_none:?}");
     let both = vec![mk_src_cand("rem_src", adj_r, 25, 25, 0), mk_src_cand("home_src", home_r, 10, 10, 1)];
     let pick_home = score_and_pick_foot(
         &sim3, &imm_creep, 0, &both, None, &g, None, false,
-        &[0.0, 0.0], &[0.0, 0.0], 0.0, &HashMap::new(), &sat1, true, 300, 300, &[false, false], &mut hc,
+        &[0.0, 0.0], &[0.0, 0.0], 0.0, &HashMap::new(), &sat1, true, 300, 300, 0.0, &[false, false], &mut hc,
     ).expect("0M creep should pick home source");
     assert_eq!(pick_home.1, home_r, "0M creep must stay in home room");
 

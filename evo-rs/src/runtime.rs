@@ -192,6 +192,7 @@ impl SimRunner {
         self.metrics.ns_sense += t_sense.elapsed().as_nanos() as u64;
 
         let mut ib = IntentBuilder::new();
+        let mut renew_gate = 0.0f64;
         let t_nn = Instant::now();
         let sp_in = build_spawn_inputs(
             &home, &ctrl, spawn, &remote_sources, &drops, &structs, &sites, &all_creeps, &self.mem, &wi,
@@ -206,9 +207,10 @@ impl SimRunner {
                     wi.reservable_remote_count > 0, self.mem.spawn_wait_ticks,
                     self.genome.scalars.patience_ticks,
                 );
+                renew_gate = dec.spawn_drive.abs();
                 if dec.action == SpawnAction::Idle { self.mem.spawn_wait_ticks = 0; }
                 let best_renew = pick_renew_candidate(sp, &living, home.energy_avail, home.energy_cap, &self.genome);
-                if let Some((rc, _rs)) = best_renew.filter(|&(_, s)| s > 0.0 && (dec.action == SpawnAction::Idle || s > dec.spawn_drive)) {
+                if let Some((rc, _rs)) = best_renew.filter(|&(_, s)| s > 0.0 && s > renew_gate) {
                     ib.renew_creep(sp.room, &sp.id, &rc.id);
                     self.mem.renew_actions += 1;
                     if dec.action == SpawnAction::Wait { self.mem.spawn_wait_ticks += 1; }
@@ -308,7 +310,7 @@ impl SimRunner {
                 let pick = score_and_pick_foot(
                     &self.sim, c, i, &cands, spawn, &self.genome, locked_idx, locked_renew,
                     &claimed_counts, &claimed_energy, renew_claimed, &cont_occ, &sat, true,
-                    home.energy_avail, home.energy_cap, &tug_claimed, &mut hand_cnt,
+                    home.energy_avail, home.energy_cap, renew_gate, &tug_claimed, &mut hand_cnt,
                 );
                 if let Some((ci, gr, gx, gy, grng)) = pick {
                     if ci == usize::MAX {
@@ -362,7 +364,7 @@ impl SimRunner {
                 let pick = score_and_pick_foot(
                     &self.sim, c, i, &cands, spawn, &self.genome, locked_idx, locked_renew,
                     &claimed_counts, &claimed_energy, renew_claimed, &cont_occ, &sat, near_ce,
-                    home.energy_avail, home.energy_cap, &tug_claimed, &mut hand_cnt,
+                    home.energy_avail, home.energy_cap, renew_gate, &tug_claimed, &mut hand_cnt,
                 );
                 if let Some((ci, _, _, _, _)) = pick {
                     if ci == usize::MAX {

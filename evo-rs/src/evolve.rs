@@ -3,20 +3,21 @@
 
 use crate::body::Rng;
 use crate::cma_es::{generate_offspring_with_boost, SepCmaEs};
+use crate::evolve_funnel::{eval_funnel_in_memory, eval_slice_then_full, run_batch_parallel};
 use crate::evolve_io::{cand_to_json, jnum, jopt_u64, write_json};
 use crate::genome::{load_warm_start_entries, load_weights_from_json, unseal_dormant_biases, GenomeV4};
-use crate::runtime::{EvalRunMetrics, SimRunner};
+use crate::runtime::SimRunner;
 use crate::scoring::{
     check_training_seeds, compute_score, select_ecological_elites, CandidateEval, ScoreMode,
     SeedEvalResult,
 };
 use crate::world::{setup_world, WorldMode};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 use util::json::Json;
-use util::pool::Pool;
 
 pub struct EvolveConfig {
     pub mode: WorldMode,
@@ -44,44 +45,10 @@ pub struct EvolveSummary {
     pub champion: CandidateEval,
 }
 
-fn summarize_runners(
-    items: &[(String, Vec<f64>)],
-    runners: &mut [Option<SimRunner>],
-    seeds: &[u64],
-    indices: &[usize],
-    horizon: u64,
-    mode: ScoreMode,
-) -> Vec<CandidateEval> {
-    let ns = seeds.len();
-    indices.iter().map(|&ci| {
-        let mut sr = Vec::with_capacity(ns);
-        for (si, &seed) in seeds.iter().enumerate() {
-            let m: EvalRunMetrics = runners[ci * ns + si].as_ref().expect("runner slot").metrics.clone();
-            let sc = compute_score(&m, horizon, mode);
-            sr.push(SeedEvalResult { seed, metrics: m, score: sc });
-        }
-        CandidateEval::summarize(ci, items[ci].0.clone(), items[ci].1.clone(), sr)
-    }).collect()
-}
+type SprintKey = (usize, Reverse<u64>, u64, u64);
 
-fn run_batch_parallel<F>(jobs: usize, threads: usize, f: F)
-where
-    F: Fn(usize, &Pool) + Sync,
-{
-    let next = AtomicUsize::new(0);
-    let t = threads.max(1).min(jobs.max(1));
-    std::thread::scope(|s| {
-        for _ in 0..t {
-            s.spawn(|| {
-                let pool = Pool::new(1);
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= jobs { break; }
-                    f(i, &pool);
-                }
-            });
-        }
-    });
+fn sprint_rank_key(c: &CandidateEval) -> SprintKey {
+    (c.rcl5_count, Reverse(c.min_rcl5_tick.unwrap_or(u64::MAX)), c.max_seed_cum, c.second_seed_cum)
 }
 
 pub fn eval_weights_parallel(
@@ -149,130 +116,6 @@ pub fn run_eval_cli(
     Ok(())
 }
 
-fn eval_slice_then_full(
-    items: &[(String, Vec<f64>)],
-    ref_weights: &[f64],
-    cfg: &EvolveConfig,
-    slice_t: u64,
-    keep2: usize,
-) -> (Vec<CandidateEval>, u64) {
-    let ns = cfg.seeds.len();
-    let r2 = cfg.rungs[1];
-    let r3 = cfg.rungs[2];
-    let tail_r2 = r2.saturating_sub(slice_t);
-    let ran_ticks = AtomicU64::new(0);
-    let mothers_m: Mutex<Vec<(usize, SimRunner)>> = Mutex::new(Vec::with_capacity(ns));
-    let rg = GenomeV4::decode(ref_weights).expect("ref genome");
-    run_batch_parallel(ns, cfg.threads, |si, pool| {
-        let sim = setup_world(cfg.seeds[si], cfg.mode, None, pool).expect("setup mother");
-        let mut r = SimRunner::new(sim, rg.clone());
-        ran_ticks.fetch_add(r.run_ticks(slice_t), Ordering::Relaxed);
-        mothers_m.lock().unwrap().push((si, r));
-    });
-    let mut mothers_v = mothers_m.into_inner().unwrap();
-    mothers_v.sort_by_key(|(si, _)| *si);
-    let mothers: Vec<SimRunner> = mothers_v.into_iter().map(|(_, r)| r).collect();
-
-    let n = items.len();
-    let screen_slots: Vec<Mutex<Option<SimRunner>>> = (0..n * ns).map(|_| Mutex::new(None)).collect();
-    run_batch_parallel(n * ns, cfg.threads, |job, _| {
-        let (ci, si) = (job / ns, job % ns);
-        let g = GenomeV4::decode(&items[ci].1).expect("decode");
-        let mut child = mothers[si].fork_with_genome(g);
-        ran_ticks.fetch_add(child.run_ticks(tail_r2), Ordering::Relaxed);
-        *screen_slots[job].lock().unwrap() = Some(child);
-    });
-    let mut runners: Vec<Option<SimRunner>> = screen_slots.into_iter().map(|m| m.into_inner().unwrap()).collect();
-    let all_idx: Vec<usize> = (0..n).collect();
-    let ranked = summarize_runners(items, &mut runners, &cfg.seeds, &all_idx, r2, cfg.score_mode);
-    let fin_ids: Vec<usize> = select_ecological_elites(&ranked, keep2.min(n))
-        .into_iter()
-        .map(|p| ranked[p.index].id)
-        .collect();
-    drop(runners);
-
-    let full_slots: Vec<Mutex<Option<SimRunner>>> = (0..fin_ids.len() * ns).map(|_| Mutex::new(None)).collect();
-    run_batch_parallel(fin_ids.len() * ns, cfg.threads, |job, pool| {
-        let (fi, si) = (job / ns, job % ns);
-        let ci = fin_ids[fi];
-        let g = GenomeV4::decode(&items[ci].1).expect("decode");
-        let sim = setup_world(cfg.seeds[si], cfg.mode, None, pool).expect("setup_world");
-        let mut r = SimRunner::new(sim, g);
-        ran_ticks.fetch_add(r.run_ticks(r3), Ordering::Relaxed);
-        *full_slots[job].lock().unwrap() = Some(r);
-    });
-    let mut full_r: Vec<Option<SimRunner>> = full_slots.into_iter().map(|m| m.into_inner().unwrap()).collect();
-    let fin_items: Vec<(String, Vec<f64>)> = fin_ids.iter().map(|&ci| items[ci].clone()).collect();
-    let fidx: Vec<usize> = (0..fin_items.len()).collect();
-    let finals = summarize_runners(&fin_items, &mut full_r, &cfg.seeds, &fidx, r3, cfg.score_mode);
-    (finals, ran_ticks.load(Ordering::Relaxed))
-}
-
-fn eval_funnel_in_memory(items: &[(String, Vec<f64>)], cfg: &EvolveConfig, keep1: usize, keep2: usize) -> (Vec<CandidateEval>, u64) {
-    let [r1, r2, r3] = cfg.rungs;
-    let n = items.len();
-    if n == 0 { return (Vec::new(), 0); }
-    let ns = cfg.seeds.len();
-    let ran_ticks = AtomicU64::new(0);
-    let slots: Vec<Mutex<Option<SimRunner>>> = (0..n * ns).map(|_| Mutex::new(None)).collect();
-
-    // Stage 1: 0 -> r1
-    run_batch_parallel(n * ns, cfg.threads, |job, pool| {
-        let (ci, si) = (job / ns, job % ns);
-        let g = GenomeV4::decode(&items[ci].1).expect("decode");
-        let sim = setup_world(cfg.seeds[si], cfg.mode, None, pool).expect("setup_world");
-        let mut r = SimRunner::new(sim, g);
-        ran_ticks.fetch_add(r.run_ticks(r1), Ordering::Relaxed);
-        *slots[job].lock().unwrap() = Some(r);
-    });
-    let mut runners: Vec<Option<SimRunner>> = slots.into_iter().map(|m| m.into_inner().unwrap()).collect();
-    let all_idx: Vec<usize> = (0..n).collect();
-    let s1 = summarize_runners(items, &mut runners, &cfg.seeds, &all_idx, r1, cfg.score_mode);
-    let surv1: Vec<usize> = select_ecological_elites(&s1, keep1.min(n))
-        .into_iter()
-        .map(|p| s1[p.index].id)
-        .collect();
-
-    // Stage 2: resume in memory r1 -> r2 (zero replay!)
-    if r2 > r1 {
-        let d2 = r2 - r1;
-        let mut s2_slots: Vec<Mutex<Option<SimRunner>>> = Vec::with_capacity(surv1.len() * ns);
-        for &ci in &surv1 {
-            for si in 0..ns { s2_slots.push(Mutex::new(runners[ci * ns + si].take())); }
-        }
-        run_batch_parallel(s2_slots.len(), cfg.threads, |job, _| {
-            let mut opt = s2_slots[job].lock().unwrap();
-            if let Some(r) = opt.as_mut() { ran_ticks.fetch_add(r.run_ticks(d2), Ordering::Relaxed); }
-        });
-        for (k, &ci) in surv1.iter().enumerate() {
-            for si in 0..ns { runners[ci * ns + si] = s2_slots[k * ns + si].lock().unwrap().take(); }
-        }
-    }
-    let s2 = summarize_runners(items, &mut runners, &cfg.seeds, &surv1, r2, cfg.score_mode);
-    let surv2: Vec<usize> = select_ecological_elites(&s2, keep2.min(surv1.len()))
-        .into_iter()
-        .map(|p| s2[p.index].id)
-        .collect();
-
-    // Stage 3: resume in memory r2 -> r3 (zero replay!)
-    if r3 > r2 {
-        let d3 = r3 - r2;
-        let mut s3_slots: Vec<Mutex<Option<SimRunner>>> = Vec::with_capacity(surv2.len() * ns);
-        for &ci in &surv2 {
-            for si in 0..ns { s3_slots.push(Mutex::new(runners[ci * ns + si].take())); }
-        }
-        run_batch_parallel(s3_slots.len(), cfg.threads, |job, _| {
-            let mut opt = s3_slots[job].lock().unwrap();
-            if let Some(r) = opt.as_mut() { ran_ticks.fetch_add(r.run_ticks(d3), Ordering::Relaxed); }
-        });
-        for (k, &ci) in surv2.iter().enumerate() {
-            for si in 0..ns { runners[ci * ns + si] = s3_slots[k * ns + si].lock().unwrap().take(); }
-        }
-    }
-    let finals = summarize_runners(items, &mut runners, &cfg.seeds, &surv2, r3, cfg.score_mode);
-    (finals, ran_ticks.load(Ordering::Relaxed))
-}
-
 pub(crate) fn merge_cached_and_new_finals(cached_elites: &[CandidateEval], new_finals: Vec<CandidateEval>) -> Vec<CandidateEval> {
     let mut merged = Vec::with_capacity(cached_elites.len() + new_finals.len());
     let mut seen_phenos = BTreeSet::new();
@@ -326,6 +169,7 @@ pub fn run_evolve_summary(cfg: EvolveConfig) -> Result<EvolveSummary, String> {
     let mut gen_best_fitness = Vec::with_capacity(cfg.gens);
     let mut gen_ticks_hist = Vec::with_capacity(cfg.gens);
     let mut champion: Option<CandidateEval> = None;
+    let mut best_sprint_key: Option<SprintKey> = None;
     let mut last_elites: Vec<CandidateEval> = Vec::new();
     let mut stagnant_gens = 0usize;
     let mut grand_ticks = 0u64;
@@ -375,30 +219,53 @@ pub fn run_evolve_summary(cfg: EvolveConfig) -> Result<EvolveSummary, String> {
             *bucket_counts.entry(p.bucket).or_insert(0) += 1;
             new_elites.push(finals[p.index].clone());
         }
-        // Fit Sep-CMA-ES strictly on top unique-phenotype mean_fitness elites to prevent clone variance collapse.
+        // Fit Sep-CMA-ES on top unique-phenotype elites with sprint spearhead pinned at slot 2.
         let mut fit_ranked: Vec<&CandidateEval> = finals.iter().collect();
         fit_ranked.sort_by(|a, b| b.mean_fitness.total_cmp(&a.mean_fitness).then(a.id.cmp(&b.id)));
+        let sprint_best = *fit_ranked
+            .iter()
+            .max_by(|a, b| {
+                sprint_rank_key(a)
+                    .cmp(&sprint_rank_key(b))
+                    .then_with(|| a.mean_fitness.total_cmp(&b.mean_fitness))
+                    .then_with(|| b.id.cmp(&a.id))
+            })
+            .expect("non-empty finals");
         let mu_fit = (cfg.elites / 2).max(2).min(fit_ranked.len());
         let mut seen_cma_pheno = BTreeSet::new();
         let mut cma_order: Vec<&[f64]> = Vec::with_capacity(mu_fit);
+        seen_cma_pheno.insert(fit_ranked[0].phenotype_key());
+        cma_order.push(fit_ranked[0].weights.as_slice());
+        if cma_order.len() < mu_fit && seen_cma_pheno.insert(sprint_best.phenotype_key()) {
+            cma_order.push(sprint_best.weights.as_slice());
+        }
         for e in &fit_ranked {
             if cma_order.len() >= mu_fit { break; }
             if seen_cma_pheno.insert(e.phenotype_key()) {
                 cma_order.push(e.weights.as_slice());
             }
         }
-        if cma_order.is_empty() { cma_order.push(fit_ranked[0].weights.as_slice()); }
-        cma.update(&cma_order);
         elite_weights = new_elites.iter().map(|e| e.weights.clone()).collect();
 
         let best = fit_ranked[0].clone();
-        if champion.as_ref().is_none_or(|c| best.mean_fitness > c.mean_fitness + 1e-6) {
+        let champ_improved = champion.as_ref().is_none_or(|c| best.mean_fitness > c.mean_fitness + 1e-6);
+        if champ_improved {
             champion = Some(best.clone());
+        }
+        let cur_sprint_key = sprint_rank_key(sprint_best);
+        let sprint_improved = best_sprint_key.is_none_or(|k| cur_sprint_key > k);
+        if sprint_improved {
+            best_sprint_key = Some(cur_sprint_key);
+        }
+        if champ_improved || sprint_improved {
             stagnant_gens = 0;
+            cma.update(&cma_order);
         } else {
             stagnant_gens += 1;
-            if stagnant_gens >= 3 && cma.sigma < 0.16 {
-                cma.sigma = 0.16;
+            if stagnant_gens < 3 {
+                cma.update(&cma_order);
+            } else {
+                cma.sigma = (cma.sigma * 1.12).clamp(cfg.sigma.min(0.32), 0.32);
             }
         }
         grand_ticks += gen_ticks;
