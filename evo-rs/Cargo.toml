@@ -1,0 +1,16 @@
+[package]
+name = "evo-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+util = { path = ".krebs/crates/util" }
+pathfinder = { path = ".krebs/crates/pathfinder" }
+engine = { path = ".krebs/crates/engine" }
+
+[profile.release]
+debug = 0
+codegen-units = 4
+lto = "thin"
+panic = "unwind"
