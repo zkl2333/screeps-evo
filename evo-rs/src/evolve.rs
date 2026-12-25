@@ -4,14 +4,14 @@
 use crate::body::Rng;
 use crate::cma_es::{generate_offspring_with_boost, SepCmaEs};
 use crate::evolve_io::{cand_to_json, jnum, jopt_u64, write_json};
-use crate::genome::{load_warm_start_entries, load_weights_from_json, GenomeV4};
+use crate::genome::{load_warm_start_entries, load_weights_from_json, unseal_dormant_biases, GenomeV4};
 use crate::runtime::{EvalRunMetrics, SimRunner};
 use crate::scoring::{
     check_training_seeds, compute_score, select_ecological_elites, CandidateEval, ScoreMode,
     SeedEvalResult,
 };
 use crate::world::{setup_world, WorldMode};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -273,16 +273,19 @@ fn eval_funnel_in_memory(items: &[(String, Vec<f64>)], cfg: &EvolveConfig, keep1
     (finals, ran_ticks.load(Ordering::Relaxed))
 }
 
-fn merge_cached_and_new_finals(cached_elites: &[CandidateEval], new_finals: Vec<CandidateEval>) -> Vec<CandidateEval> {
+pub(crate) fn merge_cached_and_new_finals(cached_elites: &[CandidateEval], new_finals: Vec<CandidateEval>) -> Vec<CandidateEval> {
     let mut merged = Vec::with_capacity(cached_elites.len() + new_finals.len());
+    let mut seen_phenos = BTreeSet::new();
     for (k, elite) in cached_elites.iter().enumerate() {
         let mut c = elite.clone();
         c.id = k;
         c.origin = format!("elite#{k}");
+        seen_phenos.insert(c.phenotype_key());
         merged.push(c);
     }
     for mut cand in new_finals {
-        if merged.iter().all(|e| e.weights != cand.weights) {
+        let pkey = cand.phenotype_key();
+        if merged.iter().all(|e| e.weights != cand.weights) && seen_phenos.insert(pkey) {
             cand.id = merged.len();
             merged.push(cand);
         }
@@ -306,7 +309,8 @@ pub fn run_evolve_summary(cfg: EvolveConfig) -> Result<EvolveSummary, String> {
     }
     let mut warm: Vec<(String, Vec<f64>)> = Vec::new();
     for p in &cfg.warm_start_paths {
-        for (tag, w) in load_warm_start_entries(p)? {
+        for (tag, mut w) in load_warm_start_entries(p)? {
+            unseal_dormant_biases(&mut w);
             if warm.iter().all(|(_, ew)| ew != &w) { warm.push((tag, w)); }
         }
     }
@@ -371,11 +375,19 @@ pub fn run_evolve_summary(cfg: EvolveConfig) -> Result<EvolveSummary, String> {
             *bucket_counts.entry(p.bucket).or_insert(0) += 1;
             new_elites.push(finals[p.index].clone());
         }
-        // Fit Sep-CMA-ES strictly on top mean_fitness elites to avoid cross-niche mean collapse.
+        // Fit Sep-CMA-ES strictly on top unique-phenotype mean_fitness elites to prevent clone variance collapse.
         let mut fit_ranked: Vec<&CandidateEval> = finals.iter().collect();
         fit_ranked.sort_by(|a, b| b.mean_fitness.total_cmp(&a.mean_fitness).then(a.id.cmp(&b.id)));
         let mu_fit = (cfg.elites / 2).max(2).min(fit_ranked.len());
-        let cma_order: Vec<&[f64]> = fit_ranked[..mu_fit].iter().map(|e| e.weights.as_slice()).collect();
+        let mut seen_cma_pheno = BTreeSet::new();
+        let mut cma_order: Vec<&[f64]> = Vec::with_capacity(mu_fit);
+        for e in &fit_ranked {
+            if cma_order.len() >= mu_fit { break; }
+            if seen_cma_pheno.insert(e.phenotype_key()) {
+                cma_order.push(e.weights.as_slice());
+            }
+        }
+        if cma_order.is_empty() { cma_order.push(fit_ranked[0].weights.as_slice()); }
         cma.update(&cma_order);
         elite_weights = new_elites.iter().map(|e| e.weights.clone()).collect();
 
@@ -395,12 +407,13 @@ pub fn run_evolve_summary(cfg: EvolveConfig) -> Result<EvolveSummary, String> {
         gen_ticks_hist.push(gen_ticks);
         let dt = t_gen.elapsed().as_secs_f64();
         println!(
-            "[gen {gen}/{}] elapsed={dt:.2}s agg_tps={:.1} best_fit={:.1} best_rcl={} best_cum={:.0} max_cap={} res={} remE={:.0} errs={gen_errs} sigma={:.4} mean_std={:.4} buckets=[top={},infra={},remote={},floor={}]",
+            "[gen {gen}/{}] elapsed={dt:.2}s agg_tps={:.1} best_fit={:.1} best_rcl={} best_cum={:.0} max_cap={} res={} remE={:.0} errs={gen_errs} sigma={:.4} mean_std={:.4} buckets=[top={},infra={},remote={},sprint={},floor={}]",
             cfg.gens, gen_ticks as f64 / dt.max(1e-6), best.mean_fitness, best.max_rcl, best.mean_cum_progress,
             best.max_energy_cap, best.total_reserve_actions, best.total_remote_energy, cma.sigma, cma.mean_std(),
             bucket_counts.get("top").copied().unwrap_or(0) + bucket_counts.get("top_fill").copied().unwrap_or(0),
             bucket_counts.get("infra").copied().unwrap_or(0),
             bucket_counts.get("remote").copied().unwrap_or(0),
+            bucket_counts.get("sprint").copied().unwrap_or(0),
             bucket_counts.get("floor").copied().unwrap_or(0)
         );
         history_json.push(Json::Obj(vec![

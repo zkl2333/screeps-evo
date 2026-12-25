@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 //! Weight JSON loading, multi-elite warm-start parsing, and deterministic perturbation helpers.
 
-use crate::genome::{upgrade_legacy_949, LEGACY_V4_WEIGHTS, TOTAL_WEIGHTS};
+use crate::genome::{upgrade_legacy_949, LEGACY_V4_WEIGHTS, OFF_EXTRA_SCALARS, TOTAL_WEIGHTS};
 use std::fs;
 use util::json::Json;
 
@@ -72,6 +72,13 @@ pub fn default_warm_start_paths() -> &'static [&'static str] {
         "../evo-v4/data/v4-128c-6seeds-g40-elite1-infra.json",
         "../evo-v4/data/v4-128c-6seeds-g40-elite4-blind.json",
     ]
+}
+
+pub fn unseal_dormant_biases(w: &mut [f64]) {
+    if w.len() >= TOTAL_WEIGHTS {
+        if w[OFF_EXTRA_SCALARS + 3] < -2.0 { w[OFF_EXTRA_SCALARS + 3] = -0.35; }
+        if w[OFF_EXTRA_SCALARS + 4] < -2.0 { w[OFF_EXTRA_SCALARS + 4] = -0.35; }
+    }
 }
 
 pub fn perturb_weights(base: &[f64], seed: u64, sigma: f64) -> Vec<f64> {

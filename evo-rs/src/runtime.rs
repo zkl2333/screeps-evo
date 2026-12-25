@@ -4,7 +4,7 @@ use crate::body::{compose_continuous_body, BodyDecision, SpawnAction};
 use crate::genome::GenomeV4;
 use crate::hands::{
     build_base_candidates, make_tug_candidate, run_creep_hand_slots, score_and_pick_foot,
-    HandCounters, HandSlotState, SatInfo,
+    HandCounters, HandTickCtx, SatInfo,
 };
 use crate::infra::{record_heat_map, run_infra_step, select_initial_spawn_pos, RemoteInfraInfo};
 use crate::intents::IntentBuilder;
@@ -187,6 +187,7 @@ impl SimRunner {
         self.nav.retain_live(&live_ids);
         self.mem.lt_map.retain(|k, _| live_ids.contains(k));
         self.mem.at_goal_map.retain(|k, _| live_ids.contains(k));
+        self.mem.withdrew_struct_map.retain(|k, _| live_ids.contains(k));
         let spawn = home.spawns.first();
         self.metrics.ns_sense += t_sense.elapsed().as_nanos() as u64;
 
@@ -400,15 +401,13 @@ impl SimRunner {
         self.metrics.ns_pf += t_pf.elapsed().as_nanos() as u64;
 
         let t_nn3 = Instant::now();
-        let mut slots: Vec<Option<HandSlotState>> = (0..living.len()).map(|_| None).collect();
-        let mut rem_need: Vec<f64> = structs.iter().map(ObjInfo::energy_free).collect();
-        let mut xfers: Vec<(u16, u16)> = Vec::new();
+        let mut hctx = HandTickCtx::new(&structs, &drops, &tombs, &ruins, &sites, &living, &mut self.mem.withdrew_struct_map);
         let mut hres: Vec<u32> = vec![0; living.len()];
         for i in 0..living.len() {
             let (dual, hcnt) = run_creep_hand_slots(
                 &self.sim, i, &self.genome, self.sim.room_idx, &sources, &drops, &tombs, &ruins,
-                &structs, &sites, Some(&ctrl), &remote_ctrls, &living, &mut slots, &mut rem_need,
-                &mut xfers, &field_ctx, &mut ib, &mut hand_cnt,
+                &structs, &sites, Some(&ctrl), &remote_ctrls, &living, &mut hctx, &field_ctx,
+                &mut ib, &mut hand_cnt,
             );
             if dual { self.mem.dual_hand_ticks += 1; }
             hres[i] = hcnt;

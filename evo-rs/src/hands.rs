@@ -7,7 +7,7 @@ use crate::world::SimWorld;
 use engine::world::RoomIdx;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-pub use crate::hands_slots::{run_creep_hand_slots, HandCounters, HandSlotState};
+pub use crate::hands_slots::{run_creep_hand_slots, HandCounters, HandTickCtx};
 
 #[derive(Clone, Debug)]
 pub struct FootCandidate {

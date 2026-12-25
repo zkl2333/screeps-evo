@@ -3,7 +3,7 @@
 
 pub use crate::genome_io::{
     default_warm_start_paths, default_weights_path, load_warm_start_entries,
-    load_weights_from_json, perturb_weights,
+    load_weights_from_json, perturb_weights, unseal_dormant_biases,
 };
 #[cfg(test)]
 pub use crate::genome_io::parse_warm_start_entries;

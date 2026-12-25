@@ -37,6 +37,7 @@ pub struct V4Memory {
     pub dead_sites: BTreeMap<(RoomIdx, u8, u8), u64>,
     pub lt_map: BTreeMap<String, String>,
     pub at_goal_map: BTreeMap<String, bool>,
+    pub withdrew_struct_map: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -211,6 +212,7 @@ pub fn update_metrics_snapshot(sim: &SimWorld, mem: &V4Memory, pf_calls: u64, pf
         fnv_update(&mut h, &c.ttl.to_bits().to_le_bytes());
     }
     for (k, v) in &mem.lt_map { fnv_update(&mut h, k.as_bytes()); fnv_update(&mut h, v.as_bytes()); }
+    for (k, v) in &mem.withdrew_struct_map { fnv_update(&mut h, k.as_bytes()); fnv_update(&mut h, v.as_bytes()); }
     let remotes_seen = mem.intel.values().filter(|e| e.seen && e.safe).count();
     let remotes_reserved = mem.intel.values().filter(|e| e.seen && e.safe && e.ctrl.as_ref().is_some_and(|c| !c.mine) && e.estimated_res_ticks(sim.world.time) > 0.0).count();
     m.tick = sim.world.time; m.rcl = rcl; m.progress = prog;

@@ -67,7 +67,8 @@ pub fn compute_score(m: &EvalRunMetrics, max_ticks: u64, mode: ScoreMode) -> Sco
     let rcl4_bonus = bonus(m.rcl4_tick, m4);
     let rcl5_bonus = bonus(m.rcl5_tick, m5);
     let cum = m.cum_progress;
-    let score = cum as f64 + rcl2_bonus + rcl3_bonus + rcl4_bonus + rcl5_bonus;
+    let above_rcl4 = if mode == ScoreMode::V5 { cum.saturating_sub(180_200) as f64 * 2.0 } else { 0.0 };
+    let score = cum as f64 + above_rcl4 + rcl2_bonus + rcl3_bonus + rcl4_bonus + rcl5_bonus;
     let fitness = if cum > 0 {
         score
     } else {
@@ -92,6 +93,9 @@ pub struct CandidateEval {
     pub mean_fitness: f64,
     pub min_seed_fitness: f64,
     pub mean_cum_progress: f64,
+    pub max_seed_cum: u64,
+    pub min_rcl4_tick: Option<u64>,
+    pub min_rcl5_tick: Option<u64>,
     pub max_rcl: u32,
     pub max_energy_cap: i64,
     pub mean_energy_cap: f64,
@@ -109,6 +113,9 @@ impl CandidateEval {
         let mut sum_fit = 0.0;
         let mut min_fit = f64::INFINITY;
         let mut sum_cum = 0.0;
+        let mut max_seed_cum = 0u64;
+        let mut min_rcl4_tick: Option<u64> = None;
+        let mut min_rcl5_tick: Option<u64> = None;
         let mut max_rcl = 0u32;
         let mut max_cap = 0i64;
         let mut sum_cap = 0.0;
@@ -122,6 +129,13 @@ impl CandidateEval {
             sum_fit += sr.score.fitness;
             if sr.score.fitness < min_fit { min_fit = sr.score.fitness; }
             sum_cum += sr.metrics.cum_progress as f64;
+            max_seed_cum = max_seed_cum.max(sr.metrics.cum_progress);
+            if let Some(t4) = sr.metrics.rcl4_tick {
+                min_rcl4_tick = Some(min_rcl4_tick.map_or(t4, |cur| cur.min(t4)));
+            }
+            if let Some(t5) = sr.metrics.rcl5_tick {
+                min_rcl5_tick = Some(min_rcl5_tick.map_or(t5, |cur| cur.min(t5)));
+            }
             max_rcl = max_rcl.max(sr.metrics.rcl);
             max_cap = max_cap.max(sr.metrics.energy_cap);
             sum_cap += sr.metrics.energy_cap as f64;
@@ -138,6 +152,9 @@ impl CandidateEval {
             mean_fitness: sum_fit / n,
             min_seed_fitness: min_fit,
             mean_cum_progress: sum_cum / n,
+            max_seed_cum,
+            min_rcl4_tick,
+            min_rcl5_tick,
             max_rcl,
             max_energy_cap: max_cap,
             mean_energy_cap: sum_cap / n,
@@ -149,6 +166,16 @@ impl CandidateEval {
             total_errors: tot_err,
         }
     }
+
+    pub fn phenotype_key(&self) -> Vec<(u64, u64, u64, u32, u64)> {
+        self.seeds.iter().map(|s| (
+            s.seed,
+            s.metrics.state_hash,
+            s.metrics.cum_progress,
+            s.metrics.rcl,
+            s.score.fitness.to_bits(),
+        )).collect()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -157,20 +184,22 @@ pub struct EcoElitePick {
     pub bucket: &'static str,
 }
 
-/// 4-bucket ecological niche elite preservation:
-/// - ~50% overall mean fitness leaderboard
-/// - ~25% high-capacity infra (`max_rcl >= 2 && (max_energy_cap > 300 || total_ext_built > 0)`)
-/// - ~17% remote reserve/mining (`total_reserve_actions > 0 || total_remote_energy > 0`)
-/// - ~8%  worst-seed floor (`min_seed_fitness`)
-/// Deduplicates across buckets and fills any unfilled slots from the overall leaderboard.
+/// 5-bucket ecological niche elite preservation with phenotype clone deduplication:
+/// - overall mean fitness leaderboard (`top`)
+/// - ~22% high-capacity infra (`infra`)
+/// - ~17% remote reserve/mining (`remote`)
+/// - ~15% peak single-seed progress / fastest RCL 5/4 sprint (`sprint`, when `target >= 8`)
+/// - ~8%  worst-seed floor (`floor`)
+/// Deduplicates identical phenotypes across buckets and fills remaining slots from the leaderboard.
 pub fn select_ecological_elites(cands: &[CandidateEval], elite_count: usize) -> Vec<EcoElitePick> {
     let target = elite_count.min(cands.len());
     if target == 0 { return Vec::new(); }
 
-    let q_infra = ((target as f64 * 0.25).round() as usize).max(usize::from(target >= 4));
+    let q_infra = ((target as f64 * 0.22).round() as usize).max(usize::from(target >= 4));
     let q_remote = ((target as f64 * 0.17).round() as usize).max(usize::from(target >= 6));
+    let q_sprint = if target >= 8 { ((target as f64 * 0.15).round() as usize).max(1) } else { 0 };
     let q_floor = ((target as f64 * 0.08).round() as usize).max(usize::from(target >= 8));
-    let q_top = target.saturating_sub(q_infra + q_remote + q_floor).max(1);
+    let q_top = target.saturating_sub(q_infra + q_remote + q_sprint + q_floor).max(1);
 
     let mut order_fit: Vec<usize> = (0..cands.len()).collect();
     order_fit.sort_by(|&a, &b| cands[b].mean_fitness.total_cmp(&cands[a].mean_fitness).then(a.cmp(&b)));
@@ -212,6 +241,24 @@ pub fn select_ecological_elites(cands: &[CandidateEval], elite_count: usize) -> 
             .then(a.cmp(&b))
     });
 
+    let mut order_sprint: Vec<usize> = (0..cands.len()).filter(|&i| cands[i].max_rcl >= 3).collect();
+    if order_sprint.is_empty() {
+        order_sprint = (0..cands.len()).filter(|&i| cands[i].max_seed_cum > 0).collect();
+    }
+    let cmp_opt_tick = |a: Option<u64>, b: Option<u64>| match (a, b) {
+        (Some(ta), Some(tb)) => ta.cmp(&tb),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    };
+    order_sprint.sort_by(|&a, &b| {
+        cmp_opt_tick(cands[a].min_rcl5_tick, cands[b].min_rcl5_tick)
+            .then(cands[b].max_seed_cum.cmp(&cands[a].max_seed_cum))
+            .then(cmp_opt_tick(cands[a].min_rcl4_tick, cands[b].min_rcl4_tick))
+            .then(cands[b].mean_fitness.total_cmp(&cands[a].mean_fitness))
+            .then(a.cmp(&b))
+    });
+
     let mut order_floor: Vec<usize> = (0..cands.len()).collect();
     order_floor.sort_by(|&a, &b| {
         cands[b].min_seed_fitness.total_cmp(&cands[a].min_seed_fitness)
@@ -219,22 +266,32 @@ pub fn select_ecological_elites(cands: &[CandidateEval], elite_count: usize) -> 
             .then(a.cmp(&b))
     });
 
+    let phenos: Vec<Vec<(u64, u64, u64, u32, u64)>> = cands.iter().map(CandidateEval::phenotype_key).collect();
     let mut picked: Vec<EcoElitePick> = Vec::with_capacity(target);
     let mut seen: BTreeSet<usize> = BTreeSet::new();
-    let take_from = |order: &[usize], quota: usize, bucket: &'static str, picked: &mut Vec<EcoElitePick>, seen: &mut BTreeSet<usize>| {
+    let mut seen_pheno: BTreeSet<Vec<(u64, u64, u64, u32, u64)>> = BTreeSet::new();
+    let take_from = |order: &[usize], quota: usize, bucket: &'static str, dedup_pheno: bool,
+                     picked: &mut Vec<EcoElitePick>, seen: &mut BTreeSet<usize>,
+                     seen_pheno: &mut BTreeSet<Vec<(u64, u64, u64, u32, u64)>>| {
         let mut added = 0usize;
         for &idx in order {
             if added >= quota || picked.len() >= target { break; }
-            if seen.insert(idx) {
-                picked.push(EcoElitePick { index: idx, bucket });
-                added += 1;
-            }
+            if seen.contains(&idx) { continue; }
+            if dedup_pheno && seen_pheno.contains(&phenos[idx]) { continue; }
+            seen.insert(idx);
+            seen_pheno.insert(phenos[idx].clone());
+            picked.push(EcoElitePick { index: idx, bucket });
+            added += 1;
         }
     };
-    take_from(&order_fit, q_top, "top", &mut picked, &mut seen);
-    take_from(&order_infra, q_infra, "infra", &mut picked, &mut seen);
-    take_from(&order_remote, q_remote, "remote", &mut picked, &mut seen);
-    take_from(&order_floor, q_floor, "floor", &mut picked, &mut seen);
-    take_from(&order_fit, target, "top_fill", &mut picked, &mut seen);
+    take_from(&order_fit, q_top, "top", true, &mut picked, &mut seen, &mut seen_pheno);
+    take_from(&order_infra, q_infra, "infra", true, &mut picked, &mut seen, &mut seen_pheno);
+    take_from(&order_remote, q_remote, "remote", true, &mut picked, &mut seen, &mut seen_pheno);
+    take_from(&order_sprint, q_sprint, "sprint", true, &mut picked, &mut seen, &mut seen_pheno);
+    take_from(&order_floor, q_floor, "floor", true, &mut picked, &mut seen, &mut seen_pheno);
+    take_from(&order_fit, target, "top_fill", true, &mut picked, &mut seen, &mut seen_pheno);
+    if picked.len() < target {
+        take_from(&order_fit, target, "top_fill", false, &mut picked, &mut seen, &mut seen_pheno);
+    }
     picked
 }

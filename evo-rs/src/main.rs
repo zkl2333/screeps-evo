@@ -24,6 +24,8 @@ mod tests;
 #[cfg(test)]
 mod tests_polish;
 #[cfg(test)]
+mod tests_rcl5;
+#[cfg(test)]
 mod tests_speedup;
 
 use evolve::EvolveConfig;
