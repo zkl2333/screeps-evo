@@ -354,7 +354,6 @@ pub fn run_infra_step(
     for i in 0..5 {
         if can_build[i] && infra_out[i] > best_v { best_v = infra_out[i]; best_a = i; }
     }
-    if can_build[1] && ext_or_stor_sites == 0 && (best_a == 2 || best_a == 4) { best_a = 1; }
     if best_a == 0 { return (0, 0, 0, 0); }
 
     if best_a == 4 {

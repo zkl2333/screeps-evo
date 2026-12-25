@@ -3,7 +3,7 @@
 
 use crate::body::Rng;
 use crate::cma_es::{generate_offspring, SepCmaEs};
-use crate::genome::{load_weights_from_json, GenomeV4};
+use crate::genome::{load_warm_start_entries, load_weights_from_json, GenomeV4};
 use crate::runtime::{EvalRunMetrics, SimRunner};
 use crate::scoring::{
     check_training_seeds, compute_score, select_ecological_elites, CandidateEval, ScoreMode,
@@ -351,10 +351,13 @@ pub fn run_evolve(cfg: EvolveConfig) -> Result<(), String> {
             return Err(format!("slice-ticks ({st}) must be < rung2 ({})", cfg.rungs[1]));
         }
     }
-    let mut warm = Vec::new();
+    let mut warm: Vec<(String, Vec<f64>)> = Vec::new();
     for p in &cfg.warm_start_paths {
-        warm.push((p.clone(), load_weights_from_json(p)?));
+        for (tag, w) in load_warm_start_entries(p)? {
+            if warm.iter().all(|(_, ew)| ew != &w) { warm.push((tag, w)); }
+        }
     }
+    if warm.len() > cfg.pop { warm.truncate(cfg.pop); }
     if warm.is_empty() { return Err("at least one warm-start JSON required".into()); }
     let mut rng = Rng::new(cfg.rng_seed);
     let mut cma = SepCmaEs::new(&warm[0].1, cfg.sigma);

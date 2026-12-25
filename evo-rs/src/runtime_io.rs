@@ -120,17 +120,15 @@ pub fn build_spawn_inputs(
     all_creeps: &[ObjInfo],
     mem: &V4Memory,
     wi: &WorldIntelSummary,
-) -> ([f64; V4_SPAWN_IN], bool, usize) {
+) -> [f64; V4_SPAWN_IN] {
     let rcl = ctrl.level.max(1);
     let prog_r = if ctrl.progress_total > 0.0 { ctrl.progress / ctrl.progress_total } else { 0.0 };
     let e_avail = home.energy_avail.max(0) as f64;
     let e_cap = home.energy_cap.max(300) as f64;
     let (mut tw, mut tc, mut tm, mut tk) = (0usize, 0usize, 0usize, 0usize);
     let (mut imm, mut sp_imm, mut h_sat, mut r_sat) = (0usize, 0usize, 0usize, 0usize);
-    let mut has_mobile_helper = false;
     for c in all_creeps {
         tw += c.work; tc += c.carry; tm += c.move_p; tk += c.claim;
-        if c.move_p >= 1 && (c.work >= 1 || c.carry >= 1) { has_mobile_helper = true; }
         if c.is_immobile() {
             imm += 1;
             if !c.spawning && spawn.is_some_and(|sp| c.room == sp.room && cheb(c.x, c.y, sp.x, sp.y) <= 2)
@@ -164,7 +162,7 @@ pub fn build_spawn_inputs(
     let rem_build: f64 = all_sites.iter().map(|si| (si.progress_total - si.progress).max(0.0)).sum();
     let r_safe = wi.remote_safe_sources;
     let total_src = home.sources.len() + r_safe;
-    let inp = [
+    [
         clamp01(rcl as f64 / 8.0), clamp01(prog_r), clamp01(e_avail / e_cap), clamp01(e_cap / 1800.0),
         clamp01(mem.swamp_ratio), clamp01(all_creeps.len() as f64 / 30.0),
         clamp01(tw as f64 / (total_src * 6).max(1) as f64), clamp01(tc as f64 / 50.0), clamp01(tm as f64 / 50.0),
@@ -177,8 +175,7 @@ pub fn build_spawn_inputs(
         clamp01(r_sat as f64 / (r_safe * 5).max(1) as f64),
         clamp01(wi.remote_unreserved_ratio),
         clamp01(tk as f64 / (wi.reservable_remote_count * 2).max(1) as f64),
-    ];
-    (inp, has_mobile_helper, sp_imm)
+    ]
 }
 
 pub fn update_metrics_snapshot(sim: &SimWorld, mem: &V4Memory, pf_calls: u64, pf_cache_hits: u64, m: &mut EvalRunMetrics) {

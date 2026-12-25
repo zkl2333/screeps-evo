@@ -1,6 +1,6 @@
 //! O(N) `Sep-CMA-ES` diagonal natural gradient optimizer + mixed ecological offspring generator.
 
-use crate::body::{crossover_organs, mutate_with_gate_wakeup, unlock_elite_organs, Rng};
+use crate::body::{crossover_organs, mutate_gaussian, Rng};
 use crate::genome::TOTAL_WEIGHTS;
 
 const C_MIN: f64 = 0.04;
@@ -117,8 +117,8 @@ impl SepCmaEs {
     }
 }
 
-/// Generates next-generation offspring with ~55% Sep-CMA-ES, ~30% 8-block organ crossover,
-/// and ~15% discrete organ-unlock immigrants.
+/// Generates next-generation offspring with pure cyber-Mendel operators:
+/// 60% Sep-CMA-ES natural gradient sampling + 40% 8-block whole-organ crossover & symmetric Gaussian mutation.
 pub fn generate_offspring(
     cma: &SepCmaEs,
     elites: &[Vec<f64>],
@@ -131,7 +131,7 @@ pub fn generate_offspring(
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let u = rng.next_u01();
-        if u < 0.55 {
+        if u < 0.60 {
             // Alternate between global mean & ecological elite anchors to prevent single-mode collapse.
             let w = if i % 3 == 0 {
                 cma.sample(rng, 1.0)
@@ -140,21 +140,17 @@ pub fn generate_offspring(
                 cma.sample_around(anchor, rng, 0.85)
             };
             out.push(("cma".into(), w));
-        } else if u < 0.85 {
-            let a = &elites[rng.usize_range(elites.len())];
-            let b = if elites.len() > 1 {
-                let mut bi = rng.usize_range(elites.len());
-                if bi == 0 && a.as_ptr() == elites[0].as_ptr() { bi = 1; }
-                &elites[bi]
-            } else { a };
-            let crossed = crossover_organs(a, b, rng);
+        } else {
+            let ai = rng.usize_range(elites.len());
+            let bi = if elites.len() > 1 {
+                let mut j = rng.usize_range(elites.len());
+                if j == ai { j = (ai + 1) % elites.len(); }
+                j
+            } else { ai };
+            let crossed = crossover_organs(&elites[ai], &elites[bi], rng);
             let mut_rate = 0.06 + rng.next_u01() * 0.08;
             let mut_sig = (cma.sigma * 0.8).clamp(0.05, 0.35);
-            out.push(("xover".into(), mutate_with_gate_wakeup(&crossed, rng, mut_rate, mut_sig)));
-        } else {
-            let base = &elites[rng.usize_range(elites.len())];
-            let unlocked = unlock_elite_organs(base, rng, None);
-            out.push(("unlock".into(), mutate_with_gate_wakeup(&unlocked, rng, 0.04, 0.10)));
+            out.push(("xover".into(), mutate_gaussian(&crossed, rng, mut_rate, mut_sig)));
         }
     }
     debug_assert!(out.iter().all(|(_, w)| w.len() == TOTAL_WEIGHTS));

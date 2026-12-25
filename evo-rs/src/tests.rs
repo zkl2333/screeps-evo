@@ -2,17 +2,27 @@
 //! full-organ funnel resume & fork isolation counterexample, ecological elites / v5 scoring /
 //! blind-seed firewall counterexample, real sandbox emergence, and `< 500` line-count gate.
 
-use crate::body::Rng;
+use crate::body::{compose_continuous_body, mutate_gaussian, Rng, SpawnAction};
+use crate::cma_es::{generate_offspring, SepCmaEs};
 use crate::genome::{
-    default_warm_start_paths, default_weights_path, load_weights_from_json, GenomeV4, TOTAL_WEIGHTS,
+    default_warm_start_paths, default_weights_path, load_warm_start_entries,
+    load_weights_from_json, parse_warm_start_entries, GenomeV4, OFF_EXTRA_SCALARS, OFF_INFRA_B,
+    OFF_SPAWN_B2, TOTAL_WEIGHTS,
 };
+use crate::hands::build_base_candidates;
+use crate::infra::run_infra_step;
+use crate::intents::IntentBuilder;
 use crate::runtime::{EvalRunMetrics, SimRunner};
 use crate::scoring::{
     check_training_seeds, compute_score, select_ecological_elites, CandidateEval, ScoreMode,
     SeedEvalResult,
 };
+use crate::sense::read_room;
+use crate::supply::FieldContext;
 use crate::world::{setup_world, WorldMode};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use util::json::Json;
 use util::pool::Pool;
 
 fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
@@ -245,10 +255,148 @@ fn counterexample_eco_elites_v5_scoring_and_blind_firewall() {
     assert!(check_training_seeds(&[19]).is_err());
 }
 
+/// Counterexample 4: pure cyber-Mendel zero-crutch invariants (B, A1, A2/A3, C1).
+#[test]
+fn counterexample_zero_crutch_pure_mendel_invariants() {
+    // B-tier: negative spawn_drive => Idle even with zero creeps (no forced 1W1C1M).
+    let idle = compose_continuous_body(&[-0.2, 1.0, 1.0, 1.0, 0.0, 0.0], 300, 300, false, 0, 50);
+    assert_eq!(idle.action, SpawnAction::Idle);
+    assert_eq!((idle.work, idle.carry, idle.move_p, idle.claim), (0, 0, 0, 0));
+
+    // B-tier: w_move == 0 & w_work > 0 => pure 0-MOVE WORK body (no forced MOVE).
+    let zero_m_work = compose_continuous_body(&[1.0, 1.0, -1.0, -1.0, -1.0, 20.0], 300, 300, false, 0, 50);
+    assert_eq!(zero_m_work.action, SpawnAction::Spawn);
+    assert_eq!((zero_m_work.work, zero_m_work.carry, zero_m_work.move_p, zero_m_work.claim), (3, 0, 0, 0));
+
+    // B-tier: pure CARRY positive weight => pure CARRY body (no forced MOVE, no Wait block).
+    let pure_c = compose_continuous_body(&[1.0, -1.0, 1.0, -1.0, -1.0, 20.0], 300, 300, false, 0, 50);
+    assert_eq!(pure_c.action, SpawnAction::Spawn);
+    assert_eq!((pure_c.work, pure_c.carry, pure_c.move_p, pure_c.claim), (0, 6, 0, 0));
+
+    // B-tier: CLAIM without MOVE weight => pure CLAIM body (no pre-seeded 1 MOVE).
+    let pure_k = compose_continuous_body(&[1.0, -1.0, -1.0, -1.0, 1.0, 20.0], 600, 600, true, 0, 50);
+    assert_eq!(pure_k.action, SpawnAction::Spawn);
+    assert_eq!((pure_k.work, pure_k.carry, pure_k.move_p, pure_k.claim), (0, 0, 0, 1));
+
+    // A1-tier: at RCL 2 with 0 extensions & 0 sites, container/road winning infra_out never hijacks to extension.
+    let pool = Pool::new(1);
+    let sim = setup_world(2, WorldMode::OneByOne, None, &pool).expect("setup_world");
+    let home = read_room(&sim, sim.room_idx);
+    let spawn = &home.spawns[0];
+    let mut ctrl = home.ctrl.clone().expect("controller");
+    ctrl.level = 2;
+    let w = load_weights_from_json(default_weights_path()).expect("load weights");
+    let g = GenomeV4::decode(&w).expect("decode");
+    let mut heat: BTreeMap<_, BTreeMap<(u8, u8), f64>> = BTreeMap::new();
+    let t = sim.world.terrain.get(sim.room_idx);
+    let mut hot_tile = None;
+    for y in 4..46u8 {
+        for x in 4..46u8 {
+            if !t.is_wall(x, y) && (x, y) != (spawn.x, spawn.y) && (x, y) != (ctrl.x, ctrl.y)
+                && !home.sources.iter().any(|s| (s.x, s.y) == (x, y))
+            {
+                hot_tile = Some((x, y));
+                break;
+            }
+        }
+        if hot_tile.is_some() { break; }
+    }
+    heat.entry(sim.room_idx).or_default().insert(hot_tile.expect("open tile"), 100.0);
+    let excl = BTreeMap::new();
+    let (mut sp_prog, mut dead) = (BTreeMap::new(), BTreeMap::new());
+    let mut ib = IntentBuilder::new();
+    let (ep_c, cp_c, _, _) = run_infra_step(
+        &sim, spawn, &home.sources, &ctrl, &home.structs, &[], &g, &[0.0, 1.0, 2.5, 0.0, 0.5],
+        &heat, &excl, &mut sp_prog, &mut dead, &[], &mut ib,
+    );
+    assert_eq!((ep_c, cp_c), (0, 1), "container winner must not be hijacked to extension");
+    let (ep_r, _, _, rp_r) = run_infra_step(
+        &sim, spawn, &home.sources, &ctrl, &home.structs, &[], &g, &[0.0, 1.0, 0.0, 0.0, 2.5],
+        &heat, &excl, &mut sp_prog, &mut dead, &[], &mut ib,
+    );
+    assert_eq!(ep_r, 0, "road winner must not be hijacked to extension");
+    assert!(rp_r >= 1, "road winner must place road site");
+    let (ep_e, _, _, _) = run_infra_step(
+        &sim, spawn, &home.sources, &ctrl, &home.structs, &[], &g, &[0.0, 3.0, 1.0, 0.0, 2.0],
+        &heat, &excl, &mut sp_prog, &mut dead, &[], &mut ib,
+    );
+    assert_eq!(ep_e, 1, "extension winner must place extension site");
+
+    // A2/A3-tier: mutate_gaussian has zero -5.5 wakeup; generate_offspring emits only "cma"/"xover".
+    let mut gated = vec![0.0; TOTAL_WEIGHTS];
+    for slot in &mut gated[OFF_EXTRA_SCALARS..] { *slot = -5.8; }
+    let mut rng = Rng::new(909);
+    let unchanged = mutate_gaussian(&gated, &mut rng, 0.0, 0.5);
+    assert!(unchanged[OFF_EXTRA_SCALARS..].iter().all(|&v| v == -5.8), "rate=0 must keep -5.8 untouched");
+
+    let elites: Vec<Vec<f64>> = (0..4).map(|k| vec![k as f64 * 0.1; TOTAL_WEIGHTS]).collect();
+    let cma = SepCmaEs::new(&elites[0], 0.2);
+    let kids = generate_offspring(&cma, &elites, 200, &mut rng);
+    let (mut n_cma, mut n_xover) = (0usize, 0usize);
+    for (orig, kw) in &kids {
+        assert_eq!(kw.len(), TOTAL_WEIGHTS);
+        match orig.as_str() {
+            "cma" => n_cma += 1,
+            "xover" => n_xover += 1,
+            other => panic!("unexpected offspring origin '{other}'"),
+        }
+    }
+    assert!(n_cma > 0 && n_xover > 0, "expected both cma ({n_cma}) and xover ({n_xover})");
+
+    // C1-tier: same tile & progress extension vs container construction sites produce identical cand_h.
+    let mut s_ext = spawn.clone();
+    s_ext.id = "site_ext".into(); s_ext.kind = "constructionSite".into();
+    s_ext.struct_type = "extension".into(); s_ext.x = 20; s_ext.y = 20;
+    s_ext.progress = 600.0; s_ext.progress_total = 3000.0;
+    let mut s_cont = s_ext.clone();
+    s_cont.id = "site_cont".into(); s_cont.struct_type = "container".into();
+    let sites = vec![s_ext, s_cont];
+    let fctx = FieldContext::build(sim.room_idx, Some(&ctrl), &home.sources, &sites, &[], &home.structs, &[]);
+    let cands = build_base_candidates(
+        sim.room_idx, &g, &[], &[], &[], &[], &[], &sites, None, &[], &BTreeMap::new(),
+        &BTreeSet::new(), &BTreeSet::new(), &BTreeMap::new(), &fctx, 300, 300, 10,
+    );
+    let ce = cands.iter().find(|c| c.id == "site_ext").expect("ext site cand");
+    let cc = cands.iter().find(|c| c.id == "site_cont").expect("cont site cand");
+    assert_eq!(ce.cand_h, cc.cand_h, "extension vs container site must have zero type urgency bias");
+}
+
+/// Counterexample 5: checkpoint multi-elite warm-start loader deduplicates and keeps champion first.
+#[test]
+fn counterexample_multi_elite_warm_start_dedup() {
+    let mk_arr = |v: f64| Json::Arr(vec![Json::Num(v); TOTAL_WEIGHTS]);
+    let ckpt = Json::Obj(vec![
+        ("champion".into(), Json::Obj(vec![("weights".into(), mk_arr(0.1))])),
+        ("elites".into(), Json::Arr(vec![
+            Json::Obj(vec![("weights".into(), mk_arr(0.2))]),
+            Json::Obj(vec![("weights".into(), mk_arr(0.1))]), // duplicate of champion
+            Json::Obj(vec![("weights".into(), mk_arr(0.3))]),
+        ])),
+    ]);
+    let entries = parse_warm_start_entries(&ckpt.stringify(), "ckpt.json").expect("parse ckpt");
+    assert_eq!(entries.len(), 3, "expected 3 unique entries");
+    assert_eq!(entries[0].0, "ckpt.json#champ");
+    assert_eq!(entries[1].0, "ckpt.json#elite0");
+    assert_eq!(entries[2].0, "ckpt.json#elite2");
+    assert_eq!(entries[0].1[0], 0.1);
+    assert_eq!(entries[1].1[0], 0.2);
+    assert_eq!(entries[2].1[0], 0.3);
+    assert!(entries.iter().all(|(_, w)| w.len() == TOTAL_WEIGHTS));
+
+    // Single-genome fallback path still works.
+    let single = load_warm_start_entries(default_weights_path()).expect("load single warm-start");
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].1.len(), TOTAL_WEIGHTS);
+}
+
 #[test]
 fn real_sandbox_emergence_and_source_line_gate() {
-    let weights = load_weights_from_json(default_weights_path()).expect("load elite1-infra");
-    let g = GenomeV4::decode(&weights).expect("decode elite1-infra");
+    let mut weights = load_weights_from_json(default_weights_path()).expect("load elite1-infra");
+    // Pure zero-crutch genome: activate real neural carry/move/extension output biases instead of relying on removed crutches.
+    weights[OFF_SPAWN_B2 + 2] += 1.0;
+    weights[OFF_SPAWN_B2 + 3] += 2.0;
+    weights[OFF_INFRA_B + 1] += 4.0;
+    let g = GenomeV4::decode(&weights).expect("decode zero-crutch genome");
     let pool = Pool::new(1);
     let mut runner = SimRunner::new(setup_world(2, WorldMode::ThreeByThree, None, &pool).unwrap(), g);
     runner.run_ticks(12_000);

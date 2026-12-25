@@ -130,7 +130,7 @@ pub fn build_base_candidates(
     }
     for si in sites {
         let prog_r = clamp01(si.progress / si.progress_total.max(1.0));
-        let urg = if si.struct_type == "extension" { 0.75 } else if si.struct_type == "container" { 0.6 } else { 0.3 };
+        let urg = prog_r;
         out.push(mk(si.id.clone(), 3, 0, si.room, si.x, si.y, 3, 0.2 + 0.8 * prog_r, urg, 3.0, field_ctx.sample(si.room, si.x, si.y, None)));
     }
     if let Some(c) = ctrl {

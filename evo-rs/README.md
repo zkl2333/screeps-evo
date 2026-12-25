@@ -7,6 +7,8 @@ Full 1,404-dim `evo-v4` pure-Rust, V8-free direct-to-`krebs` simulation and `Sep
 - **Single-process multicore pool**: uses `std::thread::scope` + `AtomicUsize` work queue.
 - **Bit-exact in-memory clone resume**: forks `krebs::engine::world::World` via COW `Arc` snapshots and clones deterministic driver state.
 - **Exact 3-part factored foot scoring**: precomputes candidate (16-dim) and creep (8-dim) projections once per tick; inner loop evaluates only 4 pair-dependent weights (`< 1e-11` error vs full `28x16`).
+- **Pure cyber-Mendel zero-crutch evolution**: zero hand-coded spawn emergencies, zero infra-head overrides, zero organ-unlock biases or `-5.5` gate wakeups, and neutral progress-only construction-site urgency; offspring come purely from 60% `Sep-CMA-ES` + 40% 8-organ block crossover with symmetric Gaussian mutation.
+- **Multi-elite checkpoint warm-start**: `--warm-start data/ckpt.json` automatically expands `champion` (first, as initial `Sep-CMA-ES` mean) plus all unique `elites` into generation 1, while remaining compatible with single-genome JSON files.
 
 ## Setup
 
@@ -30,6 +32,9 @@ cargo run --release -- eval --world 3x3 --seeds 3,2,7 --ticks 25000 --score-mode
 
 # Multi-generation evolution with 3-rung in-memory funnel, 4-bucket eco elites, and Sep-CMA-ES
 cargo run --release -- evolve --world 1x1 --seeds 3,2,7 --pop 36 --elites 8 --gens 6 --rungs 4000,10000,25000 --score-mode v5 --threads 10 --out data/v5-run.json
+
+# Seamless whole-pack warm-start from a previous checkpoint (loads champion + all unique elites into gen 1)
+cargo run --release -- evolve --world 3x3 --seeds 3,2,7,5,10,13 --warm-start data/v5-m4-6seeds-g25-ckpt.json --pop 48 --elites 12 --gens 20 --rungs 4000,10000,25000 --score-mode v5 --threads 10 --out data/v5-mendel.json --checkpoint-out data/v5-mendel-ckpt.json
 
 # Optional mid-game mother-fork screening followed by full 0->rung3 finalist confirmation
 cargo run --release -- evolve --world 3x3 --seeds 3,2,7,5,10,13 --pop 48 --elites 12 --gens 20 --rungs 4000,10000,25000 --slice-ticks 9000 --score-mode v5 --threads 10 --out data/v5-slice.json --checkpoint-out data/v5-slice-ckpt.json

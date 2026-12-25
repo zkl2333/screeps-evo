@@ -405,19 +405,56 @@ pub fn upgrade_legacy_949(old: &[f64]) -> Vec<f64> {
     out
 }
 
-pub fn load_weights_from_json(path: &str) -> Result<Vec<f64>, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-    let json = Json::parse(&text).map_err(|e| format!("parse {path}: {e}"))?;
-    let arr = json.get("champion").and_then(|c| c.get("weights")).or_else(|| json.get("weights")).unwrap_or(&json)
-        .as_array().ok_or_else(|| format!("{path}: expected weights array"))?;
-    let out: Vec<f64> = arr.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect();
+fn decode_weight_array(arr: &[Json], label: &str) -> Result<Vec<f64>, String> {
+    let out: Vec<f64> = arr.iter().map(|v| finite(v.as_f64().unwrap_or(0.0))).collect();
     if out.len() == LEGACY_V4_WEIGHTS {
         Ok(upgrade_legacy_949(&out))
     } else if out.len() == TOTAL_WEIGHTS {
         Ok(out)
     } else {
-        Err(format!("{path}: expected {TOTAL_WEIGHTS} (or {LEGACY_V4_WEIGHTS}) weights, got {}", out.len()))
+        Err(format!("{label}: expected {TOTAL_WEIGHTS} (or {LEGACY_V4_WEIGHTS}) weights, got {}", out.len()))
     }
+}
+
+fn extract_single_weights(json: &Json, label: &str) -> Result<Vec<f64>, String> {
+    let arr = json.get("champion").and_then(|c| c.get("weights")).or_else(|| json.get("weights")).unwrap_or(json)
+        .as_array().ok_or_else(|| format!("{label}: expected weights array"))?;
+    decode_weight_array(arr, label)
+}
+
+pub fn load_weights_from_json(path: &str) -> Result<Vec<f64>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+    let json = Json::parse(&text).map_err(|e| format!("parse {path}: {e}"))?;
+    extract_single_weights(&json, path)
+}
+
+pub fn parse_warm_start_entries(text: &str, label: &str) -> Result<Vec<(String, Vec<f64>)>, String> {
+    let json = Json::parse(text).map_err(|e| format!("parse {label}: {e}"))?;
+    let Some(elites) = json.get("elites").and_then(Json::as_array) else {
+        return Ok(vec![(label.to_string(), extract_single_weights(&json, label)?)]);
+    };
+    let mut entries: Vec<(String, Vec<f64>)> = Vec::new();
+    let mut push_unique = |tag: String, w: Vec<f64>| {
+        if entries.iter().all(|(_, ew)| ew != &w) { entries.push((tag, w)); }
+    };
+    if let Some(arr) = json.get("champion").and_then(|c| c.get("weights")).and_then(Json::as_array) {
+        push_unique(format!("{label}#champ"), decode_weight_array(arr, &format!("{label}#champ"))?);
+    }
+    for (idx, item) in elites.iter().enumerate() {
+        if let Some(arr) = item.get("weights").and_then(Json::as_array) {
+            let tag = format!("{label}#elite{idx}");
+            push_unique(tag.clone(), decode_weight_array(arr, &tag)?);
+        }
+    }
+    if entries.is_empty() {
+        return Err(format!("{label}: no valid weights in champion/elites"));
+    }
+    Ok(entries)
+}
+
+pub fn load_warm_start_entries(path: &str) -> Result<Vec<(String, Vec<f64>)>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+    parse_warm_start_entries(&text, path)
 }
 
 pub fn default_weights_path() -> &'static str {

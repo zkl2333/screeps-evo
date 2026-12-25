@@ -147,7 +147,7 @@ impl SimRunner {
 
         let mut ib = IntentBuilder::new();
         let t_nn = Instant::now();
-        let (sp_in, has_mobile_helper, sp_imm) = build_spawn_inputs(
+        let sp_in = build_spawn_inputs(
             &home, &ctrl, spawn, &remote_sources, &drops, &structs, &sites, &all_creeps, &self.mem, &wi,
         );
         let sp_out = self.genome.forward_spawn_and_infra(&sp_in);
@@ -156,9 +156,9 @@ impl SimRunner {
         if let Some(sp) = spawn {
             if !sp.spawning {
                 let dec = compose_continuous_body(
-                    &sp_out.spawn_out, home.energy_avail, home.energy_cap, has_mobile_helper,
+                    &sp_out.spawn_out, home.energy_avail, home.energy_cap,
                     wi.reservable_remote_count > 0, self.mem.spawn_wait_ticks,
-                    self.genome.scalars.patience_ticks, sp_imm,
+                    self.genome.scalars.patience_ticks,
                 );
                 let best_renew = pick_renew_candidate(sp, &living, home.energy_avail, home.energy_cap, &self.genome);
                 if let Some((rc, _rs)) = best_renew.filter(|&(_, s)| s > 0.0 && (dec.action != SpawnAction::Spawn || s > dec.spawn_drive)) {
