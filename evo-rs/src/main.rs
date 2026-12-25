@@ -12,6 +12,7 @@ mod hands_slots;
 mod infra;
 mod intents;
 mod nav;
+mod replay;
 mod runtime;
 mod runtime_io;
 mod scoring;
@@ -25,6 +26,8 @@ mod tests;
 mod tests_polish;
 #[cfg(test)]
 mod tests_rcl5;
+#[cfg(test)]
+mod tests_replay;
 #[cfg(test)]
 mod tests_speedup;
 
@@ -72,6 +75,7 @@ fn main() {
         eprintln!("  evo-rs bench-single [--world 1x1|3x3|both] [--seed N] [--ticks N] [--weights PATH]");
         eprintln!("  evo-rs bench-pool   [--world 1x1|3x3] [--seeds 3,2,7,5,10,13] [--variants 8] [--ticks N] [--threads N] [--weights PATH]");
         eprintln!("  evo-rs bench-clone  [--world 1x1|3x3] [--seed N] [--split N] [--ticks N] [--weights PATH]");
+        eprintln!("  evo-rs replay       [--world 1x1|3x3] [--seed N] [--ticks N] [--sample-every N] [--weights PATH] [--allow-blind-seed] --out JSON");
         return;
     }
 
@@ -144,6 +148,18 @@ fn main() {
             let split = flag_val(&args, "--split").and_then(|s| s.parse().ok()).unwrap_or(4_000);
             let ticks = flag_val(&args, "--ticks").and_then(|s| s.parse().ok()).unwrap_or(10_000);
             load_weights_from_json(weights_path).and_then(|w| mode.and_then(|m| bench::run_clone_bench(&w, m, seed, split, ticks)))
+        }
+        "replay" => {
+            let mode = WorldMode::parse(flag_val(&args, "--world").unwrap_or("1x1"));
+            let seed = flag_val(&args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(7);
+            let max_ticks = flag_val(&args, "--ticks").and_then(|s| s.parse().ok()).unwrap_or(50_000);
+            let sample_every = flag_val(&args, "--sample-every").and_then(|s| s.parse().ok()).unwrap_or(50);
+            let weights_path = flag_val(&args, "--weights").unwrap_or(default_weights_path()).to_string();
+            let allow_blind = has_flag(&args, "--allow-blind-seed");
+            let out_path = flag_val(&args, "--out").map(str::to_string).ok_or_else(|| "replay requires --out <path>".to_string());
+            mode.and_then(|m| out_path.and_then(|out| replay::run_replay_cli(&replay::ReplayConfig {
+                mode: m, seed, max_ticks, sample_every, weights_path, allow_blind, out_path: out,
+            })))
         }
         other => Err(format!("unknown subcommand '{other}'")),
     };

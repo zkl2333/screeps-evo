@@ -58,6 +58,8 @@ pub fn cand_to_json(c: &CandidateEval, include_weights: bool) -> Json {
         ("minSeedFitness".into(), jnum(c.min_seed_fitness)),
         ("meanCumProgress".into(), jnum(c.mean_cum_progress)),
         ("maxSeedCum".into(), Json::Num(c.max_seed_cum as f64)),
+        ("secondSeedCum".into(), Json::Num(c.second_seed_cum as f64)),
+        ("rcl5Count".into(), Json::Num(c.rcl5_count as f64)),
         ("minRcl4Tick".into(), jopt_u64(c.min_rcl4_tick)),
         ("minRcl5Tick".into(), jopt_u64(c.min_rcl5_tick)),
         ("maxRcl".into(), Json::Num(c.max_rcl as f64)),

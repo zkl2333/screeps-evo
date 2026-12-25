@@ -94,6 +94,8 @@ pub struct CandidateEval {
     pub min_seed_fitness: f64,
     pub mean_cum_progress: f64,
     pub max_seed_cum: u64,
+    pub second_seed_cum: u64,
+    pub rcl5_count: usize,
     pub min_rcl4_tick: Option<u64>,
     pub min_rcl5_tick: Option<u64>,
     pub max_rcl: u32,
@@ -114,6 +116,8 @@ impl CandidateEval {
         let mut min_fit = f64::INFINITY;
         let mut sum_cum = 0.0;
         let mut max_seed_cum = 0u64;
+        let mut cums_desc: Vec<u64> = Vec::with_capacity(seeds.len());
+        let mut rcl5_count = 0usize;
         let mut min_rcl4_tick: Option<u64> = None;
         let mut min_rcl5_tick: Option<u64> = None;
         let mut max_rcl = 0u32;
@@ -130,10 +134,12 @@ impl CandidateEval {
             if sr.score.fitness < min_fit { min_fit = sr.score.fitness; }
             sum_cum += sr.metrics.cum_progress as f64;
             max_seed_cum = max_seed_cum.max(sr.metrics.cum_progress);
+            cums_desc.push(sr.metrics.cum_progress);
             if let Some(t4) = sr.metrics.rcl4_tick {
                 min_rcl4_tick = Some(min_rcl4_tick.map_or(t4, |cur| cur.min(t4)));
             }
             if let Some(t5) = sr.metrics.rcl5_tick {
+                rcl5_count += 1;
                 min_rcl5_tick = Some(min_rcl5_tick.map_or(t5, |cur| cur.min(t5)));
             }
             max_rcl = max_rcl.max(sr.metrics.rcl);
@@ -147,12 +153,16 @@ impl CandidateEval {
             tot_err += sr.metrics.errors;
         }
         if !min_fit.is_finite() { min_fit = 0.0; }
+        cums_desc.sort_unstable_by(|a, b| b.cmp(a));
+        let second_seed_cum = cums_desc.get(1).copied().unwrap_or(max_seed_cum);
         Self {
             id, origin, weights, seeds,
             mean_fitness: sum_fit / n,
             min_seed_fitness: min_fit,
             mean_cum_progress: sum_cum / n,
             max_seed_cum,
+            second_seed_cum,
+            rcl5_count,
             min_rcl4_tick,
             min_rcl5_tick,
             max_rcl,
@@ -241,9 +251,18 @@ pub fn select_ecological_elites(cands: &[CandidateEval], elite_count: usize) -> 
             .then(a.cmp(&b))
     });
 
-    let mut order_sprint: Vec<usize> = (0..cands.len()).filter(|&i| cands[i].max_rcl >= 3).collect();
-    if order_sprint.is_empty() {
-        order_sprint = (0..cands.len()).filter(|&i| cands[i].max_seed_cum > 0).collect();
+    let mut order_remote_claim: Vec<usize> = (0..cands.len())
+        .filter(|&i| cands[i].max_rcl >= 2 && cands[i].total_reserve_actions > 0)
+        .collect();
+    order_remote_claim.sort_by(|&a, &b| {
+        remote_econ(&cands[b]).total_cmp(&remote_econ(&cands[a]))
+            .then(cands[b].mean_fitness.total_cmp(&cands[a].mean_fitness))
+            .then(a.cmp(&b))
+    });
+
+    let mut sprint_pool: Vec<usize> = (0..cands.len()).filter(|&i| cands[i].max_rcl >= 3).collect();
+    if sprint_pool.is_empty() {
+        sprint_pool = (0..cands.len()).filter(|&i| cands[i].max_seed_cum > 0).collect();
     }
     let cmp_opt_tick = |a: Option<u64>, b: Option<u64>| match (a, b) {
         (Some(ta), Some(tb)) => ta.cmp(&tb),
@@ -251,9 +270,18 @@ pub fn select_ecological_elites(cands: &[CandidateEval], elite_count: usize) -> 
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => std::cmp::Ordering::Equal,
     };
-    order_sprint.sort_by(|&a, &b| {
-        cmp_opt_tick(cands[a].min_rcl5_tick, cands[b].min_rcl5_tick)
+    let mut order_sprint_peak = sprint_pool.clone();
+    order_sprint_peak.sort_by(|&a, &b| {
+        cands[b].rcl5_count.cmp(&cands[a].rcl5_count)
+            .then(cmp_opt_tick(cands[a].min_rcl5_tick, cands[b].min_rcl5_tick))
             .then(cands[b].max_seed_cum.cmp(&cands[a].max_seed_cum))
+            .then(cands[b].mean_fitness.total_cmp(&cands[a].mean_fitness))
+            .then(a.cmp(&b))
+    });
+    let mut order_sprint_multi = sprint_pool;
+    order_sprint_multi.sort_by(|&a, &b| {
+        cands[b].rcl5_count.cmp(&cands[a].rcl5_count)
+            .then(cands[b].second_seed_cum.cmp(&cands[a].second_seed_cum))
             .then(cmp_opt_tick(cands[a].min_rcl4_tick, cands[b].min_rcl4_tick))
             .then(cands[b].mean_fitness.total_cmp(&cands[a].mean_fitness))
             .then(a.cmp(&b))
@@ -272,7 +300,7 @@ pub fn select_ecological_elites(cands: &[CandidateEval], elite_count: usize) -> 
     let mut seen_pheno: BTreeSet<Vec<(u64, u64, u64, u32, u64)>> = BTreeSet::new();
     let take_from = |order: &[usize], quota: usize, bucket: &'static str, dedup_pheno: bool,
                      picked: &mut Vec<EcoElitePick>, seen: &mut BTreeSet<usize>,
-                     seen_pheno: &mut BTreeSet<Vec<(u64, u64, u64, u32, u64)>>| {
+                     seen_pheno: &mut BTreeSet<Vec<(u64, u64, u64, u32, u64)>>| -> usize {
         let mut added = 0usize;
         for &idx in order {
             if added >= quota || picked.len() >= target { break; }
@@ -283,11 +311,22 @@ pub fn select_ecological_elites(cands: &[CandidateEval], elite_count: usize) -> 
             picked.push(EcoElitePick { index: idx, bucket });
             added += 1;
         }
+        added
     };
     take_from(&order_fit, q_top, "top", true, &mut picked, &mut seen, &mut seen_pheno);
     take_from(&order_infra, q_infra, "infra", true, &mut picked, &mut seen, &mut seen_pheno);
-    take_from(&order_remote, q_remote, "remote", true, &mut picked, &mut seen, &mut seen_pheno);
-    take_from(&order_sprint, q_sprint, "sprint", true, &mut picked, &mut seen, &mut seen_pheno);
+    if q_remote >= 2 && !order_remote_claim.is_empty() {
+        let claimed = take_from(&order_remote_claim, 1, "remote", true, &mut picked, &mut seen, &mut seen_pheno);
+        take_from(&order_remote, q_remote.saturating_sub(claimed), "remote", true, &mut picked, &mut seen, &mut seen_pheno);
+    } else {
+        take_from(&order_remote, q_remote, "remote", true, &mut picked, &mut seen, &mut seen_pheno);
+    }
+    if q_sprint >= 1 {
+        let first = take_from(&order_sprint_peak, 1, "sprint", true, &mut picked, &mut seen, &mut seen_pheno);
+        if q_sprint > first {
+            take_from(&order_sprint_multi, q_sprint - first, "sprint", true, &mut picked, &mut seen, &mut seen_pheno);
+        }
+    }
     take_from(&order_floor, q_floor, "floor", true, &mut picked, &mut seen, &mut seen_pheno);
     take_from(&order_fit, target, "top_fill", true, &mut picked, &mut seen, &mut seen_pheno);
     if picked.len() < target {
