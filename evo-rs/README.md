@@ -1,11 +1,12 @@
 # evo-rs
 
-Pure Rust, V8-free direct-to-`krebs` simulation and neural benchmark skeleton for `evo-v4` (1,404-dim genome).
+Full 1,404-dim `evo-v4` pure-Rust, V8-free direct-to-`krebs` simulation and `Sep-CMA-ES` evolution engine.
 
 - **Zero V8 dependency**: depends only on `krebs` crates `util`, `pathfinder`, and `engine` (not `runtime` or `v8`).
 - **Zero external crates.io dependencies**: compiles offline using only Rust `std` and `krebs`.
 - **Single-process multicore pool**: uses `std::thread::scope` + `AtomicUsize` work queue.
 - **Bit-exact in-memory clone resume**: forks `krebs::engine::world::World` via COW `Arc` snapshots and clones deterministic driver state.
+- **Exact 3-part factored foot scoring**: precomputes candidate (16-dim) and creep (8-dim) projections once per tick; inner loop evaluates only 4 pair-dependent weights (`< 1e-11` error vs full `28x16`).
 
 ## Setup
 
@@ -20,8 +21,18 @@ The script checks `KREBS_ROOT` first, then falls back to relative paths `../../k
 ## Commands
 
 ```bash
-# Run unit & invariant tests
+# Run unit & invariant tests (incl. factorization, resume/fork isolation, eco elites, blind firewall, <500-line gate)
 cargo test --release
+
+# Evaluate one or more weight JSON files across seeds (blind seeds 11/19 require --allow-blind-seed)
+cargo run --release -- eval --world 3x3 --seeds 3,2,7 --ticks 25000 --score-mode v5
+cargo run --release -- eval --world 3x3 --seeds 3,2,7 --ticks 25000 --score-mode v4 --weights ../evo-v4/data/v4-128c-6seeds-g40.json
+
+# Multi-generation evolution with 3-rung in-memory funnel, 4-bucket eco elites, and Sep-CMA-ES
+cargo run --release -- evolve --world 1x1 --seeds 3,2,7 --pop 36 --elites 8 --gens 6 --rungs 4000,10000,25000 --score-mode v5 --threads 10 --out data/v5-run.json
+
+# Optional mid-game mother-fork screening followed by full 0->rung3 finalist confirmation
+cargo run --release -- evolve --world 3x3 --seeds 3,2,7,5,10,13 --pop 48 --elites 12 --gens 20 --rungs 4000,10000,25000 --slice-ticks 9000 --score-mode v5 --threads 10 --out data/v5-slice.json --checkpoint-out data/v5-slice-ckpt.json
 
 # Single-core benchmark (1x1 and 3x3 worlds)
 cargo run --release -- bench-single --world both --seed 2 --ticks 10000

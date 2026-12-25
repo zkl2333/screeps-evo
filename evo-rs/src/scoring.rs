@@ -151,7 +151,7 @@ pub struct EcoElitePick {
 
 /// 4-bucket ecological niche elite preservation:
 /// - ~50% overall mean fitness leaderboard
-/// - ~25% high-capacity infra (`max_rcl >= 2 && max_energy_cap >= 450`)
+/// - ~25% high-capacity infra (`max_rcl >= 2 && (max_energy_cap > 300 || total_ext_built > 0)`)
 /// - ~17% remote reserve/mining (`total_reserve_actions > 0 || total_remote_energy > 0`)
 /// - ~8%  worst-seed floor (`min_seed_fitness`)
 /// Deduplicates across buckets and fills any unfilled slots from the overall leaderboard.
@@ -168,10 +168,12 @@ pub fn select_ecological_elites(cands: &[CandidateEval], elite_count: usize) -> 
     order_fit.sort_by(|&a, &b| cands[b].mean_fitness.total_cmp(&cands[a].mean_fitness).then(a.cmp(&b)));
 
     let mut order_infra: Vec<usize> = (0..cands.len())
-        .filter(|&i| cands[i].max_rcl >= 2 && cands[i].max_energy_cap >= 450)
+        .filter(|&i| cands[i].max_rcl >= 2 && (cands[i].max_energy_cap > 300 || cands[i].total_ext_built > 0))
         .collect();
     order_infra.sort_by(|&a, &b| {
-        cands[b].mean_energy_cap.total_cmp(&cands[a].mean_energy_cap)
+        cands[b].max_energy_cap.cmp(&cands[a].max_energy_cap)
+            .then(cands[b].mean_energy_cap.total_cmp(&cands[a].mean_energy_cap))
+            .then(cands[b].total_ext_built.cmp(&cands[a].total_ext_built))
             .then(cands[b].mean_fitness.total_cmp(&cands[a].mean_fitness))
             .then(a.cmp(&b))
     });

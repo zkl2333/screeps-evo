@@ -195,6 +195,25 @@ fn counterexample_eco_elites_v5_scoring_and_blind_firewall() {
     assert!(ids.contains(&8), "infra 550-cap specialist must survive: {ids:?}");
     assert!(ids.contains(&9), "remote reserve specialist must survive: {ids:?}");
 
+    // Smoothed infra niche: without any 550-cap candidate, a 350-cap (1 ext) seed must survive.
+    let mut pop350: Vec<CandidateEval> = (0..8)
+        .map(|i| mock_cand(i, 3, 60_000, 300, 0, 0.0, [200_000.0 - i as f64 * 100.0; 3]))
+        .collect();
+    let mut seed350 = mock_cand(8, 2, 40_000, 350, 0, 0.0, [40_000.0; 3]);
+    seed350.total_ext_built = 1;
+    pop350.push(seed350.clone());
+    let ids350: Vec<usize> = select_ecological_elites(&pop350, 8).iter().map(|p| p.index).collect();
+    assert!(ids350.contains(&8), "350-cap (1 ext) infra seed must survive without 550-cap rivals: {ids350:?}");
+
+    // When both 550-cap and 350-cap exist and quota is tight (elites=4 -> q_infra=1), 550 ranks ahead of 350.
+    let mut pop_both = pop350.clone();
+    let mut seed550 = mock_cand(9, 2, 38_000, 550, 0, 0.0, [38_000.0; 3]);
+    seed550.total_ext_built = 5;
+    pop_both.push(seed550);
+    let picks_tight = select_ecological_elites(&pop_both, 4);
+    let infra_picks: Vec<usize> = picks_tight.iter().filter(|p| p.bucket == "infra").map(|p| p.index).collect();
+    assert_eq!(infra_picks, vec![9], "550-cap must outrank 350-cap in infra bucket: {picks_tight:?}");
+
     // v5 scoring: high cum_progress / RCL4 beats early RCL3 low stamina.
     let early_r3 = EvalRunMetrics { rcl: 3, cum_progress: 50_000, rcl2_tick: Some(2500), rcl3_tick: Some(12_000), ..Default::default() };
     let high_prog = EvalRunMetrics { rcl: 3, cum_progress: 90_000, rcl2_tick: Some(4000), rcl3_tick: Some(19_000), ..Default::default() };
