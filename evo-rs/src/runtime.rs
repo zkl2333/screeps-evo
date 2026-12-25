@@ -206,14 +206,16 @@ impl SimRunner {
                     wi.reservable_remote_count > 0, self.mem.spawn_wait_ticks,
                     self.genome.scalars.patience_ticks,
                 );
+                if dec.action == SpawnAction::Idle { self.mem.spawn_wait_ticks = 0; }
                 let best_renew = pick_renew_candidate(sp, &living, home.energy_avail, home.energy_cap, &self.genome);
-                if let Some((rc, _rs)) = best_renew.filter(|&(_, s)| s > 0.0 && (dec.action != SpawnAction::Spawn || s > dec.spawn_drive)) {
+                if let Some((rc, _rs)) = best_renew.filter(|&(_, s)| s > 0.0 && (dec.action == SpawnAction::Idle || s > dec.spawn_drive)) {
                     ib.renew_creep(sp.room, &sp.id, &rc.id);
                     self.mem.renew_actions += 1;
+                    if dec.action == SpawnAction::Wait { self.mem.spawn_wait_ticks += 1; }
                 } else if dec.action == SpawnAction::Spawn {
                     self.issue_spawn(&mut ib, sp, &home, &ctrl, &dec);
-                } else {
-                    self.mem.spawn_wait_ticks = if dec.action == SpawnAction::Wait { self.mem.spawn_wait_ticks + 1 } else { 0 };
+                } else if dec.action == SpawnAction::Wait {
+                    self.mem.spawn_wait_ticks += 1;
                 }
             }
         }

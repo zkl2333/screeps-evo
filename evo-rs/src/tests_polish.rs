@@ -411,3 +411,69 @@ fn counterexample_4_single_organ_surgical_mutation_isolation() {
     }
     assert!(organ_seen > 0, "expected organ offspring from generate_offspring");
 }
+
+/// Counterexample B: during `SpawnAction::Wait`, low-priority renew (`0 < s <= spawn_drive`)
+/// cannot hijack the spawn or freeze `spawn_wait_ticks`, so reaching `patience_ticks` always spawns;
+/// high-priority renew (`s > spawn_drive`) may preempt in `Wait` while still incrementing `spawn_wait_ticks`.
+#[test]
+fn counterexample_b_spawn_wait_renew_hijack_and_timer_progression() {
+    let pool = Pool::new(1);
+    let setup_wait_case = |renew_bias: f64| -> SimRunner {
+        let mut sim = setup_world(3, WorldMode::OneByOne, None, &pool).expect("setup 1x1 seed 3");
+        let (r, uid) = (sim.room_idx, sim.user_id.clone());
+        let rname = sim.world.meta.rooms[r as usize].name.clone();
+        let home = read_room(&sim, r);
+        let sp = home.spawns[0].clone();
+        let mut blk: BTreeSet<(u8, u8)> = home.structs.iter().map(|s| (s.x, s.y)).collect();
+        for s in &home.sources { blk.insert((s.x, s.y)); }
+        if let Some(c) = &home.ctrl { blk.insert((c.x, c.y)); }
+        let sp_adj = open_tiles_around(&sim, r, sp.x, sp.y, &blk);
+        let &(cx, cy, _) = sp_adj.iter().find(|&&(x, y, _)| home.sources.iter().all(|s| cheb(x, y, s.x, s.y) > 1)).unwrap_or(&sp_adj[0]);
+        let &(ex, ey, _) = sp_adj.iter().find(|&&(x, y, _)| (x, y) != (cx, cy)).expect("2nd open tile");
+
+        // 1 empty owned extension -> energy_cap = 350, energy_avail = 300.
+        let mut ext = Obj::new();
+        for (k, v) in [
+            (atom!("_id"), Val::Str("ext_wait_1".into())), (atom!("type"), Val::Str("extension".into())),
+            (atom!("room"), Val::Str(rname.into())), (atom!("user"), Val::Str(uid.as_str().into())),
+            (atom!("x"), Val::Num(ex as f64)), (atom!("y"), Val::Num(ey as f64)),
+            (atom!("hits"), Val::Num(1000.0)), (atom!("hitsMax"), Val::Num(1000.0)),
+            (atom!("store"), Val::Obj(Obj::new())), (atom!("storeCapacity"), Val::Num(50.0)),
+        ] { ext.set(k, v); }
+        coll::write(&mut sim.world, "rooms.objects", vec![Write::Insert(ext)]).expect("insert ext");
+        insert_creep(&mut sim, "aged_bystander", r, cx, cy, &uid, &["work", "carry", "move"], 0.0, 200.0);
+
+        let mut w = vec![0.0; TOTAL_WEIGHTS];
+        (w[OFF_SPAWN_B2], w[OFF_SPAWN_B2 + 1], w[OFF_SPAWN_B2 + 2], w[OFF_SPAWN_B2 + 3], w[OFF_SPAWN_B2 + 5]) = (2.0, 1.0, 1.0, 1.0, 10.0);
+        (w[OFF_EXTRA_SCALARS], w[OFF_EXTRA_SCALARS + 2]) = (6.0, renew_bias);
+        let mut g = GenomeV4::decode(&w).expect("decode wait genome");
+        g.scalars.patience_ticks = 5;
+        let mut runner = SimRunner::new(sim, g);
+        runner.spawn_relocated = true;
+        runner
+    };
+
+    // Part 1: low-priority renew (0.5 <= spawn_drive 2.0) must NOT hijack Wait; tick 6 spawns.
+    let mut r_low = setup_wait_case(0.5);
+    let init = read_room(&r_low.sim, r_low.sim.room_idx);
+    assert_eq!((init.energy_cap, init.energy_avail), (350, 300));
+    for t in 1..=5i64 {
+        r_low.run_ticks(1);
+        let snap = read_room(&r_low.sim, r_low.sim.room_idx);
+        assert_eq!(r_low.mem.renew_actions, 0, "low-score renew hijacked Wait at tick {t}");
+        assert_eq!(snap.energy_avail, 300, "Wait energy drained at tick {t}");
+        assert_eq!(r_low.mem.spawn_wait_ticks, t, "spawn_wait_ticks must increment at tick {t}");
+        assert_eq!(r_low.mem.seq, 0, "must stay in Wait before patience_ticks at tick {t}");
+    }
+    r_low.run_ticks(1);
+    assert_eq!((r_low.metrics.errors, r_low.mem.seq, r_low.mem.spawn_wait_ticks), (0, 1, 0));
+
+    // Part 2: high-priority renew (4.0 > spawn_drive 2.0) preempts Wait, yet wait timer still advances.
+    let mut r_hi = setup_wait_case(4.0);
+    for t in 1..=3i64 {
+        r_hi.run_ticks(1);
+        assert_eq!(r_hi.mem.renew_actions, t as u64, "high-score renew should run at tick {t}");
+        assert_eq!(r_hi.mem.spawn_wait_ticks, t, "wait timer must still increment under renew at tick {t}");
+    }
+    assert_eq!(r_hi.metrics.errors, 0);
+}

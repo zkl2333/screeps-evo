@@ -213,6 +213,8 @@ pub fn select_ecological_elites(cands: &[CandidateEval], elite_count: usize) -> 
 
     let mut order_fit: Vec<usize> = (0..cands.len()).collect();
     order_fit.sort_by(|&a, &b| cands[b].mean_fitness.total_cmp(&cands[a].mean_fitness).then(a.cmp(&b)));
+    let best_fit = order_fit.first().map_or(0.0, |&i| cands[i].mean_fitness);
+    let healthy_floor = best_fit * 0.25;
 
     let infra_score = |c: &CandidateEval| -> i64 {
         c.max_energy_cap + (c.total_storage_built as i64) * 500 + (c.total_cont_built as i64) * 40
@@ -235,11 +237,28 @@ pub fn select_ecological_elites(cands: &[CandidateEval], elite_count: usize) -> 
     });
 
     let remote_econ = |c: &CandidateEval| -> f64 {
-        c.total_remote_energy + (c.total_reserve_actions.min(4_000) as f64) * 15.0
+        let eff_rem: f64 = c.seeds.iter().map(|sr| {
+            if c.mean_cum_progress > 0.0 || sr.metrics.delivered_spawn_energy > 0.0 {
+                let cap = (sr.metrics.cum_progress as f64) * 2.5 + sr.metrics.delivered_spawn_energy * 2.0;
+                sr.metrics.remote_harvested_energy.min(cap)
+            } else {
+                sr.metrics.remote_harvested_energy
+            }
+        }).sum();
+        eff_rem + (c.total_reserve_actions.min(4_000) as f64) * 15.0
     };
     let mut order_remote: Vec<usize> = (0..cands.len())
-        .filter(|&i| cands[i].max_rcl >= 2 && (cands[i].total_reserve_actions > 0 || cands[i].total_remote_energy > 0.0))
+        .filter(|&i| {
+            cands[i].max_rcl >= 2
+                && cands[i].mean_fitness >= healthy_floor
+                && (cands[i].total_reserve_actions > 0 || cands[i].total_remote_energy > 0.0)
+        })
         .collect();
+    if order_remote.is_empty() {
+        order_remote = (0..cands.len())
+            .filter(|&i| cands[i].max_rcl >= 2 && (cands[i].total_reserve_actions > 0 || cands[i].total_remote_energy > 0.0))
+            .collect();
+    }
     if order_remote.is_empty() {
         order_remote = (0..cands.len())
             .filter(|&i| cands[i].total_reserve_actions > 0 || cands[i].total_remote_energy > 0.0)
@@ -252,8 +271,13 @@ pub fn select_ecological_elites(cands: &[CandidateEval], elite_count: usize) -> 
     });
 
     let mut order_remote_claim: Vec<usize> = (0..cands.len())
-        .filter(|&i| cands[i].max_rcl >= 2 && cands[i].total_reserve_actions > 0)
+        .filter(|&i| cands[i].max_rcl >= 2 && cands[i].mean_fitness >= healthy_floor && cands[i].total_reserve_actions > 0)
         .collect();
+    if order_remote_claim.is_empty() {
+        order_remote_claim = (0..cands.len())
+            .filter(|&i| cands[i].max_rcl >= 2 && cands[i].total_reserve_actions > 0)
+            .collect();
+    }
     order_remote_claim.sort_by(|&a, &b| {
         remote_econ(&cands[b]).total_cmp(&remote_econ(&cands[a]))
             .then(cands[b].mean_fitness.total_cmp(&cands[a].mean_fitness))

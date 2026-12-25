@@ -439,3 +439,45 @@ fn counterexample_4_phenotype_dedup_sprint_niche_and_v5_rcl5_slope() {
     assert_eq!(w_active[OFF_EXTRA_SCALARS + 3], -1.5);
     assert_eq!(w_active[OFF_EXTRA_SCALARS + 4], 0.2);
 }
+
+/// Counterexample A: RCL 2 9M empty-digging remote parasite is blocked from `remote` bucket
+/// (and excluded from all elites) while healthy multi-remote RCL 4 candidate wins `remote`.
+#[test]
+fn counterexample_a_remote_bucket_blocks_rcl2_empty_dig_parasite() {
+    let mk_cand = |id: usize, rcl: u32, fit: f64, cum: u64, deliv: f64, rem_e: f64| {
+        let seeds = [3u64, 2, 7]
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let mut m = EvalRunMetrics::default();
+                m.rcl = rcl;
+                m.energy_cap = if rcl >= 4 { 1_300 } else { 300 };
+                m.ext_built = if rcl >= 4 && i == 0 { 20 } else { 0 };
+                m.cum_progress = cum;
+                m.delivered_spawn_energy = deliv;
+                m.remote_harvested_energy = if i == 0 { rem_e } else { 0.0 };
+                m.state_hash = (id as u64 + 1).wrapping_mul(1000) + i as u64;
+                let mut sc = compute_score(&m, 50_000, ScoreMode::V5);
+                sc.fitness = fit;
+                SeedEvalResult { seed: s, metrics: m, score: sc }
+            })
+            .collect();
+        CandidateEval::summarize(id, format!("p{id}"), vec![0.0; 4], seeds)
+    };
+    let mut pop: Vec<CandidateEval> = (0..14)
+        .map(|i| mk_cand(i, 4, 1_200_000.0 - i as f64 * 10_000.0, 420_000 - i as u64 * 2_000, 350_000.0, 0.0))
+        .collect();
+    let parasite_idx = pop.len();
+    pop.push(mk_cand(parasite_idx, 2, 45_000.0, 9_500, 20_000.0, 9_000_000.0));
+    let healthy_idx = pop.len();
+    pop.push(mk_cand(healthy_idx, 4, 950_000.0, 350_000, 300_000.0, 1_400_000.0));
+
+    let picks = select_ecological_elites(&pop, 12);
+    assert_eq!(picks.len(), 12);
+    let rem_picks: Vec<usize> = picks.iter().filter(|p| p.bucket == "remote").map(|p| p.index).collect();
+    assert_eq!(rem_picks, vec![healthy_idx], "remote bucket must pick healthy multi-remote candidate: {picks:?}");
+    assert!(
+        picks.iter().all(|p| p.index != parasite_idx),
+        "RCL 2 empty-dig parasite must never appear in any elite slot: {picks:?}"
+    );
+}
