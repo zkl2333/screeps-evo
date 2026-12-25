@@ -1,8 +1,12 @@
 #![allow(dead_code)]
 //! Exact Rust port of `evo-v4/src/genome-v4.js` (1,404-dim genome) with 3-part factored foot scoring.
 
-use std::fs;
-use util::json::Json;
+pub use crate::genome_io::{
+    default_warm_start_paths, default_weights_path, load_warm_start_entries,
+    load_weights_from_json, perturb_weights,
+};
+#[cfg(test)]
+pub use crate::genome_io::parse_warm_start_entries;
 
 pub const V4_SPAWN_IN: usize = 22;
 pub const V4_SPAWN_HID: usize = 16;
@@ -57,15 +61,16 @@ pub const OFF_EXTRA_SCALARS: usize = 1397; // 7
 pub const FOOT_CREEP_IDX: [usize; 8] = [0, 1, 2, 3, 4, 5, 19, 20];
 pub const FOOT_CAND_IDX: [usize; 16] = [6, 7, 8, 9, 10, 11, 12, 15, 17, 21, 22, 23, 24, 25, 26, 27];
 
-pub const ORGAN_BLOCKS: [(usize, usize); 8] = [
-    (OFF_SPAWN_W1, 470),      // spawn brain
-    (OFF_INFRA_W, 85),        // infra head
-    (OFF_FOOT_W1, 481),       // foot brain
-    (OFF_HAND_WORK, 51),      // hand linear + ext/cont/stor fields
-    (OFF_TAKE_MLP, 97),       // takeMlp
-    (OFF_GIVE_MLP, 97),       // giveMlp
-    (OFF_DROP_MLP, 97),       // dropMlp
-    (OFF_RENEW_LINEAR, 20),   // renew + fieldSpawn + extraScalars
+pub const ORGAN_BLOCKS: [(usize, usize); 9] = [
+    (OFF_SPAWN_W1, 470),                // 0..470: spawn brain
+    (OFF_INFRA_W, 85),                  // 470..555: infra head
+    (OFF_FOOT_W1, 481),                 // 555..1036: foot brain
+    (OFF_HAND_WORK, 51),                // 1036..1087: hand linear + ext/cont/stor fields
+    (OFF_SCALARS, V4_SCALAR_COUNT),     // 1087..1093: 6 core scalars
+    (OFF_TAKE_MLP, 97),                 // 1093..1190: takeMlp
+    (OFF_GIVE_MLP, 97),                 // 1190..1287: giveMlp
+    (OFF_DROP_MLP, 97),                 // 1287..1384: dropMlp
+    (OFF_RENEW_LINEAR, 20),             // 1384..1404: renew + fieldSpawn + extraScalars
 ];
 
 #[inline]
@@ -205,7 +210,6 @@ impl GenomeV4 {
             foot_w1_c16[j] = foot_w1[row + 16];
             foot_w1_c18[j] = foot_w1[row + 18];
         }
-        let safe_bias = |v: f64| if v <= -5.5 { -30.0 } else { v };
         Ok(Self {
             spawn_w1: copy_arr(weights, OFF_SPAWN_W1),
             spawn_b1: copy_arr(weights, OFF_SPAWN_B1),
@@ -239,12 +243,12 @@ impl GenomeV4 {
                 claim_scale: 0.2 + 1.8 * sigmoid(sc[3]),
                 road_heat_threshold: (6.0 + 18.0 * sigmoid(sc[4])).round().max(6.0) as i64,
                 tug_priority_bias: sc[5],
-                renew_foot_bias: safe_bias(ex[0]),
-                feed_foot_bias: safe_bias(ex[1]),
-                renew_action_bias: safe_bias(ex[2]),
-                drop_action_bias: safe_bias(ex[3]),
-                free_transfer_bias: safe_bias(ex[4]),
-                take_exec_gate: if ex[5] <= -5.5 { -9.0 } else { ex[5].clamp(-4.0, 4.0) },
+                renew_foot_bias: ex[0],
+                feed_foot_bias: ex[1],
+                renew_action_bias: ex[2],
+                drop_action_bias: ex[3],
+                free_transfer_bias: ex[4],
+                take_exec_gate: ex[5].clamp(-6.0, 4.0),
                 spawn_relocate_gate: ex[6],
             },
         })
@@ -403,83 +407,4 @@ pub fn upgrade_legacy_949(old: &[f64]) -> Vec<f64> {
     for i in 0..90 { out[OFF_FOOT_B1 + i] = finite(old[859 + i]); }
     for i in 0..V4_EXTRA_SCALAR_COUNT { out[OFF_EXTRA_SCALARS + i] = -6.0; }
     out
-}
-
-fn decode_weight_array(arr: &[Json], label: &str) -> Result<Vec<f64>, String> {
-    let out: Vec<f64> = arr.iter().map(|v| finite(v.as_f64().unwrap_or(0.0))).collect();
-    if out.len() == LEGACY_V4_WEIGHTS {
-        Ok(upgrade_legacy_949(&out))
-    } else if out.len() == TOTAL_WEIGHTS {
-        Ok(out)
-    } else {
-        Err(format!("{label}: expected {TOTAL_WEIGHTS} (or {LEGACY_V4_WEIGHTS}) weights, got {}", out.len()))
-    }
-}
-
-fn extract_single_weights(json: &Json, label: &str) -> Result<Vec<f64>, String> {
-    let arr = json.get("champion").and_then(|c| c.get("weights")).or_else(|| json.get("weights")).unwrap_or(json)
-        .as_array().ok_or_else(|| format!("{label}: expected weights array"))?;
-    decode_weight_array(arr, label)
-}
-
-pub fn load_weights_from_json(path: &str) -> Result<Vec<f64>, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-    let json = Json::parse(&text).map_err(|e| format!("parse {path}: {e}"))?;
-    extract_single_weights(&json, path)
-}
-
-pub fn parse_warm_start_entries(text: &str, label: &str) -> Result<Vec<(String, Vec<f64>)>, String> {
-    let json = Json::parse(text).map_err(|e| format!("parse {label}: {e}"))?;
-    let Some(elites) = json.get("elites").and_then(Json::as_array) else {
-        return Ok(vec![(label.to_string(), extract_single_weights(&json, label)?)]);
-    };
-    let mut entries: Vec<(String, Vec<f64>)> = Vec::new();
-    let mut push_unique = |tag: String, w: Vec<f64>| {
-        if entries.iter().all(|(_, ew)| ew != &w) { entries.push((tag, w)); }
-    };
-    if let Some(arr) = json.get("champion").and_then(|c| c.get("weights")).and_then(Json::as_array) {
-        push_unique(format!("{label}#champ"), decode_weight_array(arr, &format!("{label}#champ"))?);
-    }
-    for (idx, item) in elites.iter().enumerate() {
-        if let Some(arr) = item.get("weights").and_then(Json::as_array) {
-            let tag = format!("{label}#elite{idx}");
-            push_unique(tag.clone(), decode_weight_array(arr, &tag)?);
-        }
-    }
-    if entries.is_empty() {
-        return Err(format!("{label}: no valid weights in champion/elites"));
-    }
-    Ok(entries)
-}
-
-pub fn load_warm_start_entries(path: &str) -> Result<Vec<(String, Vec<f64>)>, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-    parse_warm_start_entries(&text, path)
-}
-
-pub fn default_weights_path() -> &'static str {
-    "../evo-v4/data/v4-128c-6seeds-g40-elite1-infra.json"
-}
-
-pub fn default_warm_start_paths() -> &'static [&'static str] {
-    &[
-        "../evo-v4/data/v4-128c-6seeds-g40.json",
-        "../evo-v4/data/v4-128c-6seeds-g40-elite1-infra.json",
-        "../evo-v4/data/v4-128c-6seeds-g40-elite4-blind.json",
-    ]
-}
-
-pub fn perturb_weights(base: &[f64], seed: u64, sigma: f64) -> Vec<f64> {
-    let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut u01 = || -> f64 {
-        s = s.wrapping_mul(0x2545_f491_4f6c_dd1d).wrapping_add(1);
-        let x = s ^ (s >> 12);
-        let y = x ^ (x << 25);
-        let z = y ^ (y >> 27);
-        (((z.wrapping_mul(0x2545_f491_4f6c_dd1d)) >> 11) as f64) / ((1u64 << 53) as f64)
-    };
-    base.iter().map(|&w| {
-        let g = (-2.0 * u01().max(1e-12).ln()).sqrt() * (std::f64::consts::TAU * u01()).cos();
-        (w + g * sigma).clamp(-6.0, 6.0)
-    }).collect()
 }

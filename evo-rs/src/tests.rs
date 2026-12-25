@@ -43,11 +43,11 @@ fn neural_parity_with_node_evo_v4() {
     assert_eq!(g.scalars.road_heat_threshold, 9);
     assert_close(g.scalars.tug_priority_bias, -1.47715, 1e-6, "tug_priority_bias");
     assert_close(g.scalars.renew_foot_bias, -0.36478, 1e-6, "renew_foot_bias");
-    assert_close(g.scalars.feed_foot_bias, -30.0, 1e-6, "feed_foot_bias");
+    assert_close(g.scalars.feed_foot_bias, -6.0, 1e-6, "feed_foot_bias");
     assert_close(g.scalars.renew_action_bias, 0.34509, 1e-6, "renew_action_bias");
-    assert_close(g.scalars.drop_action_bias, -30.0, 1e-6, "drop_action_bias");
-    assert_close(g.scalars.free_transfer_bias, -30.0, 1e-6, "free_transfer_bias");
-    assert_close(g.scalars.take_exec_gate, -9.0, 1e-6, "take_exec_gate");
+    assert_close(g.scalars.drop_action_bias, -6.0, 1e-6, "drop_action_bias");
+    assert_close(g.scalars.free_transfer_bias, -6.0, 1e-6, "free_transfer_bias");
+    assert_close(g.scalars.take_exec_gate, -6.0, 1e-6, "take_exec_gate");
     assert_close(g.scalars.spawn_relocate_gate, 0.71337, 1e-6, "spawn_relocate_gate");
 
     let sp_in: [f64; 22] = std::array::from_fn(|i| (i as f64 * 0.7 + 0.1).sin() * 0.8);
@@ -332,16 +332,20 @@ fn counterexample_zero_crutch_pure_mendel_invariants() {
     let elites: Vec<Vec<f64>> = (0..4).map(|k| vec![k as f64 * 0.1; TOTAL_WEIGHTS]).collect();
     let cma = SepCmaEs::new(&elites[0], 0.2);
     let kids = generate_offspring(&cma, &elites, 200, &mut rng);
-    let (mut n_cma, mut n_xover) = (0usize, 0usize);
+    let (mut n_cma, mut n_organ, mut n_xover) = (0usize, 0usize, 0usize);
     for (orig, kw) in &kids {
         assert_eq!(kw.len(), TOTAL_WEIGHTS);
         match orig.as_str() {
             "cma" => n_cma += 1,
+            "organ" => n_organ += 1,
             "xover" => n_xover += 1,
             other => panic!("unexpected offspring origin '{other}'"),
         }
     }
-    assert!(n_cma > 0 && n_xover > 0, "expected both cma ({n_cma}) and xover ({n_xover})");
+    assert!(
+        n_cma > 0 && n_organ > 0 && n_xover > 0,
+        "expected cma ({n_cma}), organ ({n_organ}), and xover ({n_xover})"
+    );
 
     // C1-tier: same tile & progress extension vs container construction sites produce identical cand_h.
     let mut s_ext = spawn.clone();

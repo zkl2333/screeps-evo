@@ -1,4 +1,4 @@
-//! Continuous body assembly, 8-organ block crossover, and pure symmetric Gaussian mutation.
+//! Continuous body assembly, 9-organ block crossover, and pure symmetric Gaussian mutation.
 
 use crate::genome::{sigmoid, ORGAN_BLOCKS, TOTAL_WEIGHTS, V4_SPAWN_OUT};
 use std::f64::consts::TAU;
@@ -147,7 +147,7 @@ pub fn compose_continuous_body(
     }
 }
 
-/// 8-block whole-organ crossover keeping co-adapted organs intact across parents.
+/// 9-block whole-organ crossover keeping co-adapted organs intact across parents.
 pub fn crossover_organs(a: &[f64], b: &[f64], rng: &mut Rng) -> Vec<f64> {
     let mut child = vec![0.0; TOTAL_WEIGHTS];
     for &(start, len) in &ORGAN_BLOCKS {

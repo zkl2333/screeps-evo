@@ -177,13 +177,11 @@ pub fn run_creep_hand_slots(
             let sc = genome.score_transfer_residual(&leg, &[work_n, carry_n, g_ratio, 0.0, 1.0, clamp01(free / 500.0), f[0], f[1], f[2], f[3]]);
             if best.is_none_or(|(_, bs, _, _, _)| sc > bs) { best = Some((0, sc, si, free, is_se)); }
         }
-        let allow_free = genome.scalars.free_transfer_bias > -20.0;
         let ci_u16 = creep_idx as u16;
         for (oi, o) in living.iter().enumerate() {
             if oi == creep_idx || o.room != c.room || cheb(c.x, c.y, o.x, o.y) > 1 || o.work == 0 || o.carry == 0 { continue; }
             if creep_transfers.contains(&(oi as u16, ci_u16)) { continue; }
             let in_wz = o.is_immobile() || sources.iter().any(|s| s.room == o.room && cheb(o.x, o.y, s.x, s.y) <= 1) || sites.iter().any(|s| s.room == o.room && cheb(o.x, o.y, s.x, s.y) <= 3) || ctrl.is_some_and(|ct| ct.room == o.room && cheb(o.x, o.y, ct.x, ct.y) <= 3);
-            if !in_wz && !allow_free { continue; }
             let o_est = slots[oi].as_ref().map_or(o.energy, |s| s.est_carry);
             let o_free = (o.cap - o_est).max(0.0);
             if o_free <= 0.0 || (o.cap > 0.0 && o_est / o.cap >= g_ratio) { continue; }
@@ -191,10 +189,13 @@ pub fn run_creep_hand_slots(
             let dc = ctrl.map_or(1.0, |ct| clamp01(world_cheb(sim, o.room, o.x, o.y, ct.room, ct.x, ct.y) as f64 / 25.0));
             let leg: [f64; 8] = [0.0, 0.0, 0.0, 1.0, clamp01(o_free / o.cap.max(1.0)), if o.is_immobile() { 1.0 } else { 0.0 }, if o.is_immobile() { 1.0 } else { 0.0 }, dc];
             let mut sc = genome.score_transfer_residual(&leg, &[work_n, carry_n, g_ratio, 1.0, 0.0, clamp01(o_free / 500.0), f[0], f[1], f[2], f[3]]);
-            if !in_wz { sc += genome.scalars.free_transfer_bias; }
+            if !in_wz {
+                sc += genome.scalars.free_transfer_bias;
+                if sc <= 0.0 { continue; }
+            }
             if best.is_none_or(|(_, bs, _, _, _)| sc > bs) { best = Some((1, sc, oi, o_free, false)); }
         }
-        if !did_take && !slot.harvested_src && genome.scalars.drop_action_bias > -20.0 {
+        if !did_take {
             let f = field_ctx.sample(c.room, c.x, c.y, Some(&c.id));
             let ds = genome.score_drop_action(&[work_n, carry_n, g_ratio, imm, f[0], f[1], f[2], f[3], f[4], if c.room == home_room { 1.0 } else { 0.0 }]);
             if ds > 0.0 && best.is_none_or(|(_, bs, _, _, _)| ds > bs) { best = Some((2, ds, 0, slot.est_carry, false)); }

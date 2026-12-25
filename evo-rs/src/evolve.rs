@@ -2,7 +2,7 @@
 //! optional mid-game mother-fork screening, and parallel multi-seed evaluation.
 
 use crate::body::Rng;
-use crate::cma_es::{generate_offspring, SepCmaEs};
+use crate::cma_es::{generate_offspring_with_boost, SepCmaEs};
 use crate::evolve_io::{cand_to_json, jnum, jopt_u64, write_json};
 use crate::genome::{load_warm_start_entries, load_weights_from_json, GenomeV4};
 use crate::runtime::{EvalRunMetrics, SimRunner};
@@ -323,16 +323,22 @@ pub fn run_evolve_summary(cfg: EvolveConfig) -> Result<EvolveSummary, String> {
     let mut gen_ticks_hist = Vec::with_capacity(cfg.gens);
     let mut champion: Option<CandidateEval> = None;
     let mut last_elites: Vec<CandidateEval> = Vec::new();
+    let mut stagnant_gens = 0usize;
     let mut grand_ticks = 0u64;
     let mut grand_errors = 0u64;
     let t_all = Instant::now();
 
     for gen in 1..=cfg.gens {
         let t_gen = Instant::now();
+        let explore_boost = if stagnant_gens >= 3 {
+            (1.0 + 0.15 * (stagnant_gens - 2) as f64).min(1.6)
+        } else {
+            1.0
+        };
         let (finals, gen_ticks, gen_errs) = if cfg.slice_ticks.is_none() && gen >= 2 && !last_elites.is_empty() {
             // Deterministic cached elite passthrough: evaluate only fresh offspring through the 3-rung funnel.
             let new_count = cfg.pop.saturating_sub(last_elites.len());
-            let new_items = generate_offspring(&cma, &elite_weights, new_count, &mut rng);
+            let new_items = generate_offspring_with_boost(&cma, &elite_weights, new_count, &mut rng, explore_boost);
             let keep1_new = cfg.elites.max((new_count as f64 * 0.45).ceil() as usize).min(new_count);
             let keep2_new = cfg.elites.max((new_count as f64 * 0.22).ceil() as usize).min(keep1_new);
             let (new_finals, ticks) = eval_funnel_in_memory(&new_items, &cfg, keep1_new, keep2_new);
@@ -349,7 +355,7 @@ pub fn run_evolve_summary(cfg: EvolveConfig) -> Result<EvolveSummary, String> {
                 }
             }
             let need = cfg.pop.saturating_sub(items.len());
-            items.extend(generate_offspring(&cma, &elite_weights, need, &mut rng));
+            items.extend(generate_offspring_with_boost(&cma, &elite_weights, need, &mut rng, explore_boost));
             let (finals, ticks) = match cfg.slice_ticks {
                 Some(st) => eval_slice_then_full(&items, &elite_weights[0], &cfg, st, keep2),
                 None => eval_funnel_in_memory(&items, &cfg, keep1, keep2),
@@ -365,17 +371,24 @@ pub fn run_evolve_summary(cfg: EvolveConfig) -> Result<EvolveSummary, String> {
             *bucket_counts.entry(p.bucket).or_insert(0) += 1;
             new_elites.push(finals[p.index].clone());
         }
-        let mut cma_order: Vec<&[f64]> = new_elites.iter().map(|e| e.weights.as_slice()).collect();
-        cma_order.sort_by(|a, b| {
-            let fa = new_elites.iter().find(|e| e.weights.as_slice() == *a).map_or(0.0, |e| e.mean_fitness);
-            let fb = new_elites.iter().find(|e| e.weights.as_slice() == *b).map_or(0.0, |e| e.mean_fitness);
-            fb.total_cmp(&fa)
-        });
+        // Fit Sep-CMA-ES strictly on top mean_fitness elites to avoid cross-niche mean collapse.
+        let mut fit_ranked: Vec<&CandidateEval> = finals.iter().collect();
+        fit_ranked.sort_by(|a, b| b.mean_fitness.total_cmp(&a.mean_fitness).then(a.id.cmp(&b.id)));
+        let mu_fit = (cfg.elites / 2).max(2).min(fit_ranked.len());
+        let cma_order: Vec<&[f64]> = fit_ranked[..mu_fit].iter().map(|e| e.weights.as_slice()).collect();
         cma.update(&cma_order);
         elite_weights = new_elites.iter().map(|e| e.weights.clone()).collect();
 
-        let best = finals.iter().max_by(|a, b| a.mean_fitness.total_cmp(&b.mean_fitness)).expect("non-empty finals").clone();
-        if champion.as_ref().is_none_or(|c| best.mean_fitness > c.mean_fitness) { champion = Some(best.clone()); }
+        let best = fit_ranked[0].clone();
+        if champion.as_ref().is_none_or(|c| best.mean_fitness > c.mean_fitness + 1e-6) {
+            champion = Some(best.clone());
+            stagnant_gens = 0;
+        } else {
+            stagnant_gens += 1;
+            if stagnant_gens >= 3 && cma.sigma < 0.16 {
+                cma.sigma = 0.16;
+            }
+        }
         grand_ticks += gen_ticks;
         grand_errors += gen_errs;
         gen_best_fitness.push(best.mean_fitness);

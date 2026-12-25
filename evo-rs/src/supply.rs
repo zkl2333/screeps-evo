@@ -116,7 +116,7 @@ pub fn pick_renew_candidate<'a>(
     energy_cap: i64,
     genome: &GenomeV4,
 ) -> Option<(&'a ObjInfo, f64)> {
-    if spawn.spawning || genome.scalars.renew_action_bias <= -20.0 { return None; }
+    if spawn.spawning { return None; }
     let cap = energy_cap.max(300) as f64;
     let avail_ratio = clamp01(energy_avail as f64 / cap);
     let mut best: Option<(&'a ObjInfo, f64)> = None;
@@ -139,15 +139,13 @@ pub fn pick_renew_candidate<'a>(
     best
 }
 
-pub fn spawn_with_directions(
+pub fn compute_spawn_directions(
     sim: &SimWorld,
-    ib: &mut IntentBuilder,
     spawn: &ObjInfo,
-    body: &[&str],
-    name: &str,
     home_structs: &[ObjInfo],
+    living_creeps: &[ObjInfo],
     target_xy: (u8, u8),
-) {
+) -> Vec<u32> {
     let terrain = sim.world.terrain.get(spawn.room);
     let mut blocked = BTreeSet::new();
     for s in home_structs {
@@ -155,16 +153,76 @@ pub fn spawn_with_directions(
             blocked.insert((s.x, s.y));
         }
     }
-    let mut dirs: Vec<(u8, u32)> = Vec::with_capacity(8);
+    let occupied: BTreeSet<(u8, u8)> = living_creeps
+        .iter()
+        .filter(|c| !c.spawning && c.room == spawn.room)
+        .map(|c| (c.x, c.y))
+        .collect();
+    let mut dirs: Vec<(bool, u8, u32)> = Vec::with_capacity(8);
     for &(dx, dy, code) in &DIRS8 {
         let (nx, ny) = (spawn.x as i32 + dx, spawn.y as i32 + dy);
         if !(1..=48).contains(&nx) || !(1..=48).contains(&ny) { continue; }
         let (ux, uy) = (nx as u8, ny as u8);
         if terrain.is_wall(ux, uy) || blocked.contains(&(ux, uy)) { continue; }
-        dirs.push((cheb(ux, uy, target_xy.0, target_xy.1), code));
+        dirs.push((occupied.contains(&(ux, uy)), cheb(ux, uy, target_xy.0, target_xy.1), code));
     }
-    dirs.sort_by_key(|&(d, code)| (d, code));
-    let codes: Vec<u32> = dirs.into_iter().map(|(_, c)| c).collect();
+    dirs.sort_by_key(|&(occ, d, code)| (occ, d, code));
+    dirs.into_iter().map(|(_, _, c)| c).collect()
+}
+
+pub fn spawn_with_directions(
+    sim: &SimWorld,
+    ib: &mut IntentBuilder,
+    spawn: &ObjInfo,
+    body: &[&str],
+    name: &str,
+    home_structs: &[ObjInfo],
+    living_creeps: &[ObjInfo],
+    target_xy: (u8, u8),
+) {
+    let codes = compute_spawn_directions(sim, spawn, home_structs, living_creeps, target_xy);
     let dir_opt = if codes.is_empty() { None } else { Some(codes.as_slice()) };
     ib.spawn_creep_dirs(spawn.room, &spawn.id, name, body, dir_opt);
+}
+
+/// Finds an open non-exit tile at Chebyshev distance 2..=3 from `spawn` to park a jobless
+/// immobile creep that would otherwise clog the spawn's immediate 8 tiles.
+pub fn find_spawn_park_tile(
+    sim: &SimWorld,
+    spawn: &ObjInfo,
+    home_structs: &[ObjInfo],
+    home_sources: &[ObjInfo],
+    living_creeps: &[ObjInfo],
+    used_parks: &BTreeSet<(u8, u8)>,
+) -> Option<(u8, u8)> {
+    let terrain = sim.world.terrain.get(spawn.room);
+    let mut blocked = BTreeSet::new();
+    for s in home_structs {
+        if s.room == spawn.room && s.struct_type != "road" && s.struct_type != "container" && !(s.struct_type == "rampart" && s.mine) {
+            blocked.insert((s.x, s.y));
+        }
+    }
+    for s in home_sources {
+        if s.room == spawn.room { blocked.insert((s.x, s.y)); }
+    }
+    for c in living_creeps {
+        if !c.spawning && c.room == spawn.room { blocked.insert((c.x, c.y)); }
+    }
+    let mut best: Option<((u8, bool, u8, u8), (u8, u8))> = None;
+    for dy in -3..=3i32 {
+        for dx in -3..=3i32 {
+            let (nx, ny) = (spawn.x as i32 + dx, spawn.y as i32 + dy);
+            if !(1..=48).contains(&nx) || !(1..=48).contains(&ny) { continue; }
+            let (ux, uy) = (nx as u8, ny as u8);
+            let dist = cheb(ux, uy, spawn.x, spawn.y);
+            if !(2..=3).contains(&dist) || terrain.is_wall(ux, uy) || blocked.contains(&(ux, uy)) || used_parks.contains(&(ux, uy)) {
+                continue;
+            }
+            let key = (dist, terrain.is_swamp(ux, uy), ux, uy);
+            if best.is_none_or(|(bk, _)| key < bk) {
+                best = Some((key, (ux, uy)));
+            }
+        }
+    }
+    best.map(|(_, xy)| xy)
 }

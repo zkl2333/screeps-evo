@@ -1,7 +1,7 @@
 //! O(N) `Sep-CMA-ES` diagonal natural gradient optimizer + mixed ecological offspring generator.
 
 use crate::body::{crossover_organs, mutate_gaussian, Rng};
-use crate::genome::TOTAL_WEIGHTS;
+use crate::genome::{ORGAN_BLOCKS, TOTAL_WEIGHTS};
 
 const C_MIN: f64 = 0.04;
 const C_MAX: f64 = 16.0;
@@ -117,29 +117,75 @@ impl SepCmaEs {
     }
 }
 
-/// Generates next-generation offspring with pure cyber-Mendel operators:
-/// 60% Sep-CMA-ES natural gradient sampling + 40% 8-block whole-organ crossover & symmetric Gaussian mutation.
+/// Surgical 1- or 2-organ mutation: mutates only 1 (70%) or 2 (30%) of the 9 organ blocks
+/// using diagonal CMA std, leaving the remaining 7-8 co-adapted organs bit-identical.
+pub fn mutate_organs(cma: &SepCmaEs, base: &[f64], rng: &mut Rng, boost: f64) -> Vec<f64> {
+    let mut out = base.to_vec();
+    let n_blocks = ORGAN_BLOCKS.len();
+    let k_blocks = if rng.next_u01() < 0.70 { 1 } else { 2 };
+    let b1 = rng.usize_range(n_blocks);
+    let b2 = if k_blocks == 2 {
+        let j = rng.usize_range(n_blocks - 1);
+        if j >= b1 { j + 1 } else { j }
+    } else {
+        b1
+    };
+    let scale = (0.75 + rng.next_u01() * 1.25) * boost.max(0.5);
+    let eff_sigma = (cma.sigma * scale).clamp(0.12, 0.50);
+    let mut apply_block = |block_idx: usize| {
+        let (start, len) = ORGAN_BLOCKS[block_idx];
+        for i in start..start + len {
+            let std_i = (cma.diag_c[i].sqrt() * eff_sigma).clamp(0.05, 0.60);
+            out[i] = (out[i] + rng.gauss() * std_i).clamp(W_MIN, W_MAX);
+        }
+    };
+    apply_block(b1);
+    if k_blocks == 2 { apply_block(b2); }
+    out
+}
+
+/// Generates next-generation offspring with 4-way complementary pure cyber-Mendel operators:
+/// 25% fine CMA hill-climb + 25% standard CMA exploration + 25% 1-2 organ surgical mutation
+/// + 25% lossless 9-organ crossover with light polish.
+#[allow(dead_code)]
 pub fn generate_offspring(
     cma: &SepCmaEs,
     elites: &[Vec<f64>],
     count: usize,
     rng: &mut Rng,
 ) -> Vec<(String, Vec<f64>)> {
+    generate_offspring_with_boost(cma, elites, count, rng, 1.0)
+}
+
+pub fn generate_offspring_with_boost(
+    cma: &SepCmaEs,
+    elites: &[Vec<f64>],
+    count: usize,
+    rng: &mut Rng,
+    boost: f64,
+) -> Vec<(String, Vec<f64>)> {
     if elites.is_empty() || count == 0 {
         return Vec::new();
     }
+    let boost = boost.max(1.0);
+    let top_n = (elites.len() / 2).max(1);
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let u = rng.next_u01();
-        if u < 0.60 {
-            // Alternate between global mean & ecological elite anchors to prevent single-mode collapse.
-            let w = if i % 3 == 0 {
-                cma.sample(rng, 1.0)
+        if u < 0.25 {
+            let anchor = &elites[rng.usize_range(top_n)];
+            out.push(("cma".into(), cma.sample_around(anchor, rng, 0.30)));
+        } else if u < 0.50 {
+            let w = if i % 2 == 0 {
+                cma.sample(rng, 0.90 * boost)
             } else {
                 let anchor = &elites[rng.usize_range(elites.len())];
-                cma.sample_around(anchor, rng, 0.85)
+                cma.sample_around(anchor, rng, 0.85 * boost)
             };
             out.push(("cma".into(), w));
+        } else if u < 0.75 {
+            let anchor = &elites[rng.usize_range(elites.len())];
+            out.push(("organ".into(), mutate_organs(cma, anchor, rng, boost)));
         } else {
             let ai = rng.usize_range(elites.len());
             let bi = if elites.len() > 1 {
@@ -148,8 +194,8 @@ pub fn generate_offspring(
                 j
             } else { ai };
             let crossed = crossover_organs(&elites[ai], &elites[bi], rng);
-            let mut_rate = 0.06 + rng.next_u01() * 0.08;
-            let mut_sig = (cma.sigma * 0.8).clamp(0.05, 0.35);
+            let mut_rate = 0.03 + rng.next_u01() * 0.04;
+            let mut_sig = (cma.sigma * 0.35 * boost).clamp(0.03, 0.18);
             out.push(("xover".into(), mutate_gaussian(&crossed, rng, mut_rate, mut_sig)));
         }
     }

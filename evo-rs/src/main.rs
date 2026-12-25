@@ -6,6 +6,7 @@ mod cma_es;
 mod evolve;
 mod evolve_io;
 mod genome;
+mod genome_io;
 mod hands;
 mod hands_slots;
 mod infra;
@@ -20,6 +21,8 @@ mod world;
 mod world_init;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_polish;
 #[cfg(test)]
 mod tests_speedup;
 

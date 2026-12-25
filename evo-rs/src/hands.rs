@@ -167,6 +167,9 @@ pub fn build_base_candidates(
         }
         if !e.safe { continue; }
         if !visible_rooms.contains(&adj_room) {
+            if e.hostile_until > 0 && now >= e.hostile_until && now.saturating_sub(e.last_seen) >= 1500 {
+                out.push(mk(format!("exp:{}", e.name), 6, 1, adj_room, 25, 25, 20, 1.0, 0.6, 1.0, def_sf));
+            }
             for rs in &e.sources {
                 let sc = e.src_cont_map.get(&rs.id).copied();
                 let (px, py, rng) = match sc { Some((cx, cy)) => (cx, cy, 0), None => (rs.x, rs.y, 1) };
@@ -237,6 +240,7 @@ pub fn score_and_pick_foot(
     let mut best: Option<(usize, f64, RoomIdx, u8, u8, u32)> = None;
 
     for (idx, c) in cands.iter().enumerate() {
+        if creep.is_immobile() && c.room != creep.room { continue; }
         let (mut tx, mut ty, mut trng) = (c.x, c.y, c.range);
         if c.ctype == 0 && !c.snap_conts.is_empty() {
             if let Some(&(cx, cy)) = c.snap_conts.iter().find(|&&(cx, cy)| cont_occ.get(&(c.room, cx, cy)).is_none_or(|&occ_idx| occ_idx == creep_idx)) {
@@ -262,7 +266,7 @@ pub fn score_and_pick_foot(
                 5 => creep.move_p == 0 || tug_claimed[idx],
                 6 if c.sub_kind == 1 => !(creep.move_p > 0 && creep.energy <= 0.0 && creep.claim == 0 && !creep.is_immobile()),
                 6 if c.sub_kind == 2 => creep.claim < 1,
-                8 => genome.scalars.feed_foot_bias <= -20.0 || creep.energy <= 0.0 || c.feed_creep_idx == Some(creep_idx),
+                8 => creep.energy <= 0.0 || c.feed_creep_idx == Some(creep_idx),
                 _ => false,
             };
             if skip { continue; }
@@ -283,9 +287,9 @@ pub fn score_and_pick_foot(
         if best.is_none_or(|(_, bs, _, _, _, _)| s > bs) { best = Some((idx, s, c.room, tx, ty, trng)); }
     }
 
-    if !pure_claim && genome.scalars.renew_foot_bias > -20.0 {
+    if !pure_claim {
         if let Some(sp) = spawn {
-            if can_physically_renew(sp, creep, e_avail) {
+            if !(creep.is_immobile() && sp.room != creep.room) && can_physically_renew(sp, creep, e_avail) {
                 let need = clamp01(1.0 - creep.ttl / 1500.0);
                 let ch = genome.precompute_foot_cand(7, need, need, &[1.0, 1.0, 1.0, 0.0, 0.0]);
                 let d_norm = clamp01(world_cheb(sim, creep.room, creep.x, creep.y, sp.room, sp.x, sp.y) as f64 / 100.0);

@@ -96,6 +96,8 @@ pub struct CandidateEval {
     pub max_energy_cap: i64,
     pub mean_energy_cap: f64,
     pub total_ext_built: usize,
+    pub total_cont_built: usize,
+    pub total_storage_built: usize,
     pub total_reserve_actions: u64,
     pub total_remote_energy: f64,
     pub total_errors: u64,
@@ -111,6 +113,8 @@ impl CandidateEval {
         let mut max_cap = 0i64;
         let mut sum_cap = 0.0;
         let mut tot_ext = 0usize;
+        let mut tot_cont = 0usize;
+        let mut tot_stor = 0usize;
         let mut tot_res = 0u64;
         let mut tot_rem = 0.0;
         let mut tot_err = 0u64;
@@ -122,6 +126,8 @@ impl CandidateEval {
             max_cap = max_cap.max(sr.metrics.energy_cap);
             sum_cap += sr.metrics.energy_cap as f64;
             tot_ext += sr.metrics.ext_built;
+            tot_cont += sr.metrics.cont_built;
+            tot_stor += sr.metrics.storage_built;
             tot_res += sr.metrics.reserve_actions;
             tot_rem += sr.metrics.remote_harvested_energy;
             tot_err += sr.metrics.errors;
@@ -136,6 +142,8 @@ impl CandidateEval {
             max_energy_cap: max_cap,
             mean_energy_cap: sum_cap / n,
             total_ext_built: tot_ext,
+            total_cont_built: tot_cont,
+            total_storage_built: tot_stor,
             total_reserve_actions: tot_res,
             total_remote_energy: tot_rem,
             total_errors: tot_err,
@@ -167,23 +175,39 @@ pub fn select_ecological_elites(cands: &[CandidateEval], elite_count: usize) -> 
     let mut order_fit: Vec<usize> = (0..cands.len()).collect();
     order_fit.sort_by(|&a, &b| cands[b].mean_fitness.total_cmp(&cands[a].mean_fitness).then(a.cmp(&b)));
 
+    let infra_score = |c: &CandidateEval| -> i64 {
+        c.max_energy_cap + (c.total_storage_built as i64) * 500 + (c.total_cont_built as i64) * 40
+    };
     let mut order_infra: Vec<usize> = (0..cands.len())
-        .filter(|&i| cands[i].max_rcl >= 2 && (cands[i].max_energy_cap > 300 || cands[i].total_ext_built > 0))
+        .filter(|&i| {
+            cands[i].max_rcl >= 2
+                && (cands[i].max_energy_cap > 300
+                    || cands[i].total_ext_built > 0
+                    || cands[i].total_cont_built > 0
+                    || cands[i].total_storage_built > 0)
+        })
         .collect();
     order_infra.sort_by(|&a, &b| {
-        cands[b].max_energy_cap.cmp(&cands[a].max_energy_cap)
+        infra_score(&cands[b]).cmp(&infra_score(&cands[a]))
             .then(cands[b].mean_energy_cap.total_cmp(&cands[a].mean_energy_cap))
             .then(cands[b].total_ext_built.cmp(&cands[a].total_ext_built))
             .then(cands[b].mean_fitness.total_cmp(&cands[a].mean_fitness))
             .then(a.cmp(&b))
     });
 
+    let remote_econ = |c: &CandidateEval| -> f64 {
+        c.total_remote_energy + (c.total_reserve_actions.min(4_000) as f64) * 15.0
+    };
     let mut order_remote: Vec<usize> = (0..cands.len())
-        .filter(|&i| cands[i].total_reserve_actions > 0 || cands[i].total_remote_energy > 0.0)
+        .filter(|&i| cands[i].max_rcl >= 2 && (cands[i].total_reserve_actions > 0 || cands[i].total_remote_energy > 0.0))
         .collect();
+    if order_remote.is_empty() {
+        order_remote = (0..cands.len())
+            .filter(|&i| cands[i].total_reserve_actions > 0 || cands[i].total_remote_energy > 0.0)
+            .collect();
+    }
     order_remote.sort_by(|&a, &b| {
-        cands[b].total_reserve_actions.cmp(&cands[a].total_reserve_actions)
-            .then(cands[b].total_remote_energy.total_cmp(&cands[a].total_remote_energy))
+        remote_econ(&cands[b]).total_cmp(&remote_econ(&cands[a]))
             .then(cands[b].mean_fitness.total_cmp(&cands[a].mean_fitness))
             .then(a.cmp(&b))
     });

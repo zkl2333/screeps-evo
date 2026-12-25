@@ -13,7 +13,7 @@ use crate::runtime_io::{build_spawn_inputs, compute_swamp_ratio, update_metrics_
 use crate::sense::{
     cheb, open_adj_count, read_room, update_world_intel, world_cheb, ObjInfo, RoomSnap,
 };
-use crate::supply::{pick_renew_candidate, spawn_with_directions, FieldContext};
+use crate::supply::{find_spawn_park_tile, pick_renew_candidate, spawn_with_directions, FieldContext};
 use crate::world::SimWorld;
 use engine::world::RoomIdx;
 use pathfinder::PathFinder;
@@ -296,6 +296,7 @@ impl SimRunner {
         let mut new_tugs = Vec::new();
         if !imm_idx.is_empty() {
             let imm_id_map: HashMap<&str, usize> = cands.iter().enumerate().map(|(idx, c)| (c.id.as_str(), idx)).collect();
+            let mut used_parks: BTreeSet<(u8, u8)> = BTreeSet::new();
             for &i in &imm_idx {
                 let c = &living[i];
                 let prev = self.mem.lt_map.get(&c.id).map(String::as_str);
@@ -328,7 +329,18 @@ impl SimRunner {
                         let near_sp = spawn.is_some_and(|sp| c.room == sp.room && cheb(c.x, c.y, sp.x, sp.y) <= 2);
                         new_tugs.push(make_tug_candidate(&self.genome, c, i, (gr, gx, gy, grng), near_sp));
                     }
-                } else { self.mem.lt_map.remove(&c.id); self.mem.at_goal_map.insert(c.id.clone(), false); }
+                } else {
+                    self.mem.lt_map.remove(&c.id);
+                    self.mem.at_goal_map.insert(c.id.clone(), false);
+                    if let Some(sp) = spawn {
+                        if c.room == sp.room && cheb(c.x, c.y, sp.x, sp.y) <= 1 {
+                            if let Some((px, py)) = find_spawn_park_tile(&self.sim, sp, &home.structs, &home.sources, &living, &used_parks) {
+                                used_parks.insert((px, py));
+                                new_tugs.push(make_tug_candidate(&self.genome, c, i, (c.room, px, py, 0), true));
+                            }
+                        }
+                    }
+                }
             }
         }
         cands.extend(new_tugs);
@@ -432,7 +444,7 @@ impl SimRunner {
         let body = dec.body_strs();
         if body.is_empty() { return; }
         let tgt = home.sources.first().map_or((ctrl.x, ctrl.y), |s| (s.x, s.y));
-        spawn_with_directions(&self.sim, ib, sp, &body, &format!("c{}", self.mem.seq + 1), &home.structs, tgt);
+        spawn_with_directions(&self.sim, ib, sp, &body, &format!("c{}", self.mem.seq + 1), &home.structs, &home.creeps, tgt);
         self.mem.seq += 1;
         self.mem.spawn_wait_ticks = 0;
         *self.mem.unique_bodies.entry(dec.recipe()).or_insert(0) += 1;

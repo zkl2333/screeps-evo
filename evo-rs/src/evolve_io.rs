@@ -61,6 +61,8 @@ pub fn cand_to_json(c: &CandidateEval, include_weights: bool) -> Json {
         ("maxEnergyCap".into(), Json::Num(c.max_energy_cap as f64)),
         ("meanEnergyCap".into(), jnum(c.mean_energy_cap)),
         ("totalExtBuilt".into(), Json::Num(c.total_ext_built as f64)),
+        ("totalContBuilt".into(), Json::Num(c.total_cont_built as f64)),
+        ("totalStorageBuilt".into(), Json::Num(c.total_storage_built as f64)),
         ("totalReserveActions".into(), Json::Num(c.total_reserve_actions as f64)),
         ("totalRemoteEnergy".into(), jnum(c.total_remote_energy)),
         ("totalErrors".into(), Json::Num(c.total_errors as f64)),

@@ -264,6 +264,8 @@ pub struct RoomIntel {
     pub name: String,
     pub seen: bool,
     pub safe: bool,
+    pub perm_unsafe: bool,
+    pub hostile_until: u64,
     pub sources: Vec<IntelSource>,
     pub src_cont_map: BTreeMap<String, (u8, u8)>,
     pub ctrl: Option<IntelCtrl>,
@@ -317,8 +319,9 @@ pub fn update_world_intel(
     for &adj in &sim.adj_rooms {
         let rname = sim.world.meta.rooms[adj as usize].name.to_string();
         let e = intel.entry(adj).or_insert_with(|| RoomIntel {
-            room: adj, name: rname, seen: false, safe: true, sources: Vec::new(),
-            src_cont_map: BTreeMap::new(), ctrl: None, res_mine: false, res_ticks: 0.0, last_seen: 0,
+            room: adj, name: rname, seen: false, safe: true, perm_unsafe: false, hostile_until: 0,
+            sources: Vec::new(), src_cont_map: BTreeMap::new(), ctrl: None,
+            res_mine: false, res_ticks: 0.0, last_seen: 0,
         });
         if visible_adj.contains(&adj) {
             let snap = read_room(sim, adj);
@@ -336,12 +339,23 @@ pub fn update_world_intel(
                 e.res_ticks = if c.res_mine { c.res_ticks } else { 0.0 };
             } else { e.res_mine = false; e.res_ticks = 0.0; }
             let ctrl_bad = snap.ctrl.as_ref().is_some_and(|c| c.owned_by_other || c.res_other);
-            let host_bad = snap.has_keeper_lair || snap.hostiles.iter().any(|h| h.has_attack);
-            e.safe = !ctrl_bad && !host_bad;
+            e.perm_unsafe = ctrl_bad || snap.has_keeper_lair;
+            if snap.hostiles.iter().any(|h| h.has_attack) {
+                let max_ttl = snap.hostiles.iter()
+                    .filter(|h| h.has_attack)
+                    .map(|h| if h.ttl.is_finite() && h.ttl > 0.0 { h.ttl.ceil() as u64 } else { 1500 })
+                    .max()
+                    .unwrap_or(1500)
+                    .max(1);
+                e.hostile_until = now.saturating_add(max_ttl);
+            } else {
+                e.hostile_until = 0;
+            }
             e.seen = true;
             e.last_seen = now;
         }
         if !e.seen { unseen += 1; continue; }
+        e.safe = !e.perm_unsafe && now >= e.hostile_until;
         if !e.safe { continue; }
         remotes_seen += 1;
         remote_safe_sources += e.sources.len();
