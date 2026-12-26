@@ -1,6 +1,8 @@
 .krebs
 target/
 *.log
-data/*-ckpt.json
-data/checkpoint-*.json
-data/*-smoke.json
+data/*.json
+data/*.html
+!data/v5-pure-rcl5-50k-6seeds-g30-elite9-rcl5.json
+!data/v5-speedrun-r4-50k-6seeds-g40-best-sprint.json
+!data/v5-speedrun-r4-50k-6seeds-g40.json

@@ -1,6 +1,6 @@
 # screeps-lab
 
-Screeps 游戏 AI 统一实验仓库（单仓多实验）。仓库包含三条递进实验支线：新一代去角色标签与连续微操神经进化主线（`evo-v4/`）、宏观总指挥神经进化基线（`evo/`）与端到端模仿学习/强化学习对照基线（`rl/`）。**当前 `rl/` 已作为原子级端到端对照基准正式封存归档（盲测集 `1001..1016` 始终 100% 零触碰未拆封），主探索重心在 `evo-v4/` 的零角色连续身体与多手并发神经进化。**
+Screeps 游戏 AI 统一实验仓库（单仓多实验）。仓库包含四条递进实验支线：纯 Rust 免 V8 直连 `krebs` 引擎的零角色连续微操神经进化现役主线（`evo-rs/`）、Node.js + V8 零角色神经进化原型（`evo-v4/`）、宏观总指挥神经进化基线（`evo/`）与端到端模仿学习/强化学习对照基线（`rl/`）。**当前 `rl/` 已作为原子级端到端对照基准正式封存归档（盲测集 `1001..1016` 始终 100% 零触碰未拆封），主探索重心在 `evo-rs/` 的纯 Rust 免 V8 零角色连续微操与公平速通神经进化（相比 Node.js V8 版提速 `15~17x`）。**
 
 ## 目录结构
 
@@ -8,7 +8,8 @@ Screeps 游戏 AI 统一实验仓库（单仓多实验）。仓库包含三条�
 screeps-lab/
 ├── LICENSE            # MIT License
 ├── README.md          # 仓库总览与快速开始（本文件）
-├── evo-v4/            # 主线：零角色标签、连续身体拼装与「1脚+4手」并发神经进化（Node.js + krebs）
+├── evo-rs/            # 现役主线：纯 Rust 免 V8 直连 krebs 引擎的零角色连续微操神经进化（提速 15~17x）
+├── evo-v4/            # 原型基线：零角色标签、连续身体拼装与「1脚+4手」并发神经进化（Node.js + krebs）
 ├── evo/               # 基线一：宏观总指挥神经进化（15 宏观动作 + 规则化角色执行器）
 └── rl/                # 基线二：模仿学习 + 在线强化学习（Rust zero-sim + Python PyTorch，已封存）
 ```
@@ -23,14 +24,15 @@ screeps-lab/
 | 当前进展 | v3-step3 纯物理执行底座（精确疲劳寻路与缓存、双阶段交通解算、手脚双槽并发、27 维基因）+ 精英直通两段式进化，盲测 Seed 11 白板首次冲上 RCL 3 @7,994t（详见 `evo/README.md` 最新战报） | **已封存归档**：M2 免 V8 在线 PPO 在 Apple M4 MPS 向量化提速 `+21.7%`（`N=16, R=128` 达 `108.8 envSteps/s`）；100 轮（20.48 万步）多图长训在 `val (501..508)` 纯贪心 `8/8` 破 RCL 2、最高均能 `3,801.5`，但单机逐 tick 176 万参数全裸原子动作约 99% 算力耗于底层移动/交互，且出现建造探索死锁（`ent_build_type=0`、放工地数 `0`）。封存期间零源码/权重改动，盲测集 `1001..1016` 保持 100% 冻结未拆封 |
 | 许可证 | MIT | MIT |
 
-> 术语约定：本文档对齐 Screeps 官方汉化——`spawn` 译为母巢、`rampart` 译为城墙、`constructedWall` 译为建筑墙壁；creep（游戏单位）、tick、Link、Shard 保留英文。
+> 术语约定：本文档对齐 Screeps 官方汉化——`spawn` 译为母巢、`extension` 译为扩展、`storage` 译为仓库、`terminal` 译为终端、`tower` 译为塔、`rampart` 译为城墙、`constructedWall` 译为建筑墙壁；`creep`（游戏单位）、`tick`、`Link`、`Shard` 保留英文。
 
 ## 外部依赖：`krebs` 沙盒
 
-两条路线都依赖外部本地 Rust 沙盒引擎 **`krebs`**（用于确定性房间仿真与基准评测，需单独获取并在其仓库内编译）：
+各实验路线都依赖外部本地 Rust 沙盒引擎 **`krebs`**（用于确定性房间仿真与基准评测，需单独获取并在其仓库内编译）：
 
 - 期望的平级目录布局为 `<工作区根>/krebs/` 与 `<工作区根>/screeps-lab/`（本仓库克隆到 `screeps-lab` 目录）。
-- `evo/` 查找 `krebs` 可执行文件的顺序：
+- `evo-rs/` 通过 `./scripts/link-krebs.sh` 创建 `evo-rs/.krebs` 软链接，直接依赖 `krebs` 的 `util`、`pathfinder`、`engine` 三个 Rust crate，**完全免 V8、零外部 crates.io 依赖**。
+- `evo/` 与 `evo-v4/` 查找 `krebs` 可执行文件的顺序：
   1. 环境变量 `KREBS_BIN`（推荐显式指定）；
   2. `../../krebs/target/fast/release/krebs`（相对 `evo/` 目录的合仓主目录平级布局）；
   3. `../../../krebs/target/fast/release/krebs`（相对 `evo/` 目录的 worktree 合仓布局）；
@@ -40,7 +42,28 @@ screeps-lab/
 
 ## 快速开始与测试
 
-### `evo-v4/`：零角色连续微操神经进化（当前主线 · 第 40 代里程碑）
+### `evo-rs/`：纯 Rust 免 V8 零角色神经进化（现役主线 · 第四轮公平速通里程碑）
+
+依赖：Rust 工具链（`cargo`）+ 本地 `krebs` 源码仓库（零 V8 依赖、零外部 crates.io 依赖）。`evo-rs` 将 1,404 维零角色连续微操网络与 `Sep-CMA-ES` 进化器原生迁移至 Rust 并直连 `krebs` 物理与寻路引擎，相比 Node.js V8 版提速 **`15~17x`**，支持零拷贝 COW 内存分支漏斗、双中心竞速 `Sep-CMA-ES` 与 5 桶生态位保种：
+
+```bash
+cd evo-rs
+./scripts/link-krebs.sh
+RUSTFLAGS="-C target-cpu=native" cargo test --release
+
+# 确定性复现第四轮公平速通 46,066 tick 冲破 5 级里程碑（种子 5）
+RUSTFLAGS="-C target-cpu=native" cargo run --release -- eval \
+  --world speedrun --seeds 5 --ticks 50000 --score-mode v5 --threads 1 \
+  --weights data/v5-speedrun-r4-50k-6seeds-g40-best-sprint.json
+```
+
+- **第四轮公平速通赛场（`--world speedrun`，星区腹地双矿主房 + 2 圈 11 间外矿、全图 18~21 颗矿）实证战果**：
+  - **公平大图 5 级完赛耗时压缩至 `46,066 tick`**：竞速冠军权重（`data/v5-speedrun-r4-50k-6seeds-g40-best-sprint.json`）在种子 5 上达成 `793 tick` 升 2 级、`7,141 tick` 升 3 级、`20,892 tick` 升 4 级、`46,066 tick` 升满 5 级（训练全精度内存态；5 位小数落盘 JSON 确定性复现为 `46,147 tick` 升满 5 级，前 4 级节点完全一致），反超早期 `1x1` 5 矿小图的 `46,836 tick` 纪录；
+  - **6 张训练地图全能与全员存活**：在训练图（种子 `5, 13, 2, 7, 10, 3`，`50,000 tick`）上，全能冠军（`data/v5-speedrun-r4-50k-6seeds-g40.json`）平均控制器进度突破 **`300,482`**，12 名生态位精英 **`12/12` 全图 100% 存活**；
+  - **冻结未见盲测图（种子 `11, 19`）终验**：竞速冠军两图全活零灭族——盲测 11 号图 **`36,100 tick` 升 4 级**并建满 **20 座扩展（`1,300` 能量容量）**，盲测 19 号图升上 **3 级（`49,534` 进度）**，盲测平均适应度 **`243,097.4`**（较上一轮翻倍 **`2.00x`**）。
+- 完整架构、`--world speedrun` 规则、双中心竞速 `Sep-CMA-ES` + 5 桶生态位保种、多房间 2D 回放导出与 3 套归档里程碑权重复现命令见 [`evo-rs/README.md`](evo-rs/README.md)。
+
+### `evo-v4/`：零角色连续微操神经进化（Node.js 原型 · 第 40 代里程碑）
 
 依赖：Node.js `>= 20`（零第三方运行时依赖）+ 可执行的 `krebs` 二进制。`evo-v4` 彻底移除工种角色标签与固定兵种模板，由 **1,404 维**连续前馈网络直接驱动每只 `creep` 的移动场、4 个正交手部动作槽、连续身体配比、第 `0 tick` 母巢自主迁址、扩展（`extension`）连续势能场选址、主动丢能补给与母巢残寿续命：
 

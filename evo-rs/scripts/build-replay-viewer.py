@@ -17,7 +17,31 @@ from pathlib import Path
 from typing import Any
 
 REPO_EVO_RS = Path(__file__).resolve().parent.parent
-MAIN_DATA_DIR = Path("/Users/zkl2333/workspace/game/screepsWorld/screeps-lab/evo-rs/data")
+WORKTREE_MAIN_DATA_DIR = REPO_EVO_RS.parent.parent.parent / "screeps-lab" / "evo-rs" / "data"
+
+
+def _data_dir_candidates() -> list[Path]:
+    dirs: list[Path] = []
+    env_dir = os.environ.get("EVO_RS_DATA_DIR", "").strip()
+    if env_dir:
+        dirs.append(Path(env_dir).expanduser())
+    for candidate in (REPO_EVO_RS / "data", WORKTREE_MAIN_DATA_DIR):
+        if candidate not in dirs:
+            dirs.append(candidate)
+    return dirs
+
+
+def _resolve_main_data_dir() -> Path:
+    env_dir = os.environ.get("EVO_RS_DATA_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    local_dir = REPO_EVO_RS / "data"
+    if local_dir.is_dir() or not WORKTREE_MAIN_DATA_DIR.is_dir():
+        return local_dir
+    return WORKTREE_MAIN_DATA_DIR
+
+
+MAIN_DATA_DIR = _resolve_main_data_dir()
 MAX_HTML_BYTES = 1_900_000
 
 MATCH_SPECS: list[dict[str, Any]] = [
@@ -77,8 +101,10 @@ def resolve_weights(filename: str, weights_dir: Path | None) -> Path:
     candidates: list[Path] = []
     if weights_dir is not None:
         candidates.append(weights_dir / filename)
-    candidates.append(REPO_EVO_RS / "data" / filename)
-    candidates.append(MAIN_DATA_DIR / filename)
+    for data_dir in _data_dir_candidates():
+        p = data_dir / filename
+        if p not in candidates:
+            candidates.append(p)
     for p in candidates:
         if p.is_file():
             return p
