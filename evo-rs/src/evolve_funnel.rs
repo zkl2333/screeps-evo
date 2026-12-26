@@ -1,5 +1,5 @@
 //! Parallel multi-seed simulation batching, mid-game mother-fork screening,
-//! and lossless 2-seed probe-map in-memory 3-rung funnel evaluation.
+//! and lossless 2/3-seed probe-map in-memory 3-rung funnel evaluation.
 
 use crate::evolve::EvolveConfig;
 use crate::genome::GenomeV4;
@@ -122,7 +122,13 @@ pub(crate) fn eval_funnel_in_memory(
     let n = items.len();
     if n == 0 { return (Vec::new(), 0); }
     let ns = cfg.seeds.len();
-    let probe_n = if ns >= 4 && n > keep2 { 2 } else { ns };
+    let probe_n = if ns >= 6 && n > keep2 {
+        3
+    } else if ns >= 4 && n > keep2 {
+        2
+    } else {
+        ns
+    };
     let probe_seeds = &cfg.seeds[..probe_n];
     let ran_ticks = AtomicU64::new(0);
 

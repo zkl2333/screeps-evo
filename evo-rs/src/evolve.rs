@@ -53,6 +53,53 @@ fn sprint_rank_key(c: &CandidateEval) -> SprintKey {
     (c.rcl5_count, Reverse(c.min_rcl5_tick.unwrap_or(u64::MAX)), c.max_seed_cum, c.second_seed_cum)
 }
 
+type MultiSprintKey = (bool, usize, Reverse<u64>, u64);
+
+fn multi_sprint_key(c: &CandidateEval) -> MultiSprintKey {
+    let multi = c.rcl5_count >= 2;
+    (multi, if multi { c.rcl5_count } else { 0 }, Reverse(c.second_rcl5_tick.unwrap_or(u64::MAX)), c.second_seed_cum)
+}
+
+/// Builds up to 3 heterogeneous speedrun anchors: top-2 distinct phenotypes from `sprint_ranked`
+/// plus the #1 remaining multi-map pioneer ranked by `multi_sprint_key`.
+pub(crate) fn select_sprint_anchors(
+    finals: &[CandidateEval],
+    sprint_ranked: &[&CandidateEval],
+) -> Vec<Vec<f64>> {
+    let mut seen_pheno = BTreeSet::new();
+    let mut anchors: Vec<Vec<f64>> = Vec::with_capacity(3);
+    for e in sprint_ranked {
+        if anchors.len() >= 2 { break; }
+        if seen_pheno.insert(e.phenotype_key()) {
+            anchors.push(e.weights.clone());
+        }
+    }
+    if anchors.len() < 3 {
+        let mut multi_ranked: Vec<&CandidateEval> = finals.iter().collect();
+        multi_ranked.sort_by(|a, b| {
+            multi_sprint_key(b)
+                .cmp(&multi_sprint_key(a))
+                .then_with(|| b.mean_fitness.total_cmp(&a.mean_fitness))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        for e in multi_ranked {
+            if seen_pheno.insert(e.phenotype_key()) {
+                anchors.push(e.weights.clone());
+                break;
+            }
+        }
+    }
+    if anchors.len() < 3 {
+        for e in sprint_ranked {
+            if anchors.len() >= 3 { break; }
+            if seen_pheno.insert(e.phenotype_key()) {
+                anchors.push(e.weights.clone());
+            }
+        }
+    }
+    anchors
+}
+
 pub fn eval_weights_parallel(
     weights: &[f64],
     origin: String,
@@ -293,7 +340,7 @@ pub fn run_evolve_summary(cfg: EvolveConfig) -> Result<EvolveSummary, String> {
                 sprint_order.push(e.weights.as_slice());
             }
         }
-        sprint_anchors = sprint_order.iter().take(3).map(|w| w.to_vec()).collect();
+        sprint_anchors = select_sprint_anchors(&finals, &sprint_ranked);
         elite_weights = new_elites.iter().map(|e| e.weights.clone()).collect();
 
         let best = fit_ranked[0].clone();

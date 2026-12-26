@@ -35,7 +35,7 @@ fn write_weights_json(path: &PathBuf, weights: &[f64]) {
 ///   receives tight fine hill-climb (`"cma"`) and fine 1-2 organ surgical (`"organ"`) offspring
 ///   even under high stagnation `boost = 1.6`, plus cross-bucket `"xover"` hybrids.
 /// - After 4 stagnant sprint generations, `step_sprint_cma` re-anchors `sprint_cma.mean` back
-///   to `sprint_best` and cycles `sigma` to fine (`0.09`) then medium (`0.18`) at 8 stagnant gens.
+///   to `sprint_best` and cycles `sigma` across 3 tiers (`0.055`, `0.11`, `0.18`).
 #[test]
 fn counterexample_i_dual_cma_sprint_hill_climb_and_periodic_annealing() {
     let mut elites: Vec<Vec<f64>> = (0..9).map(|_| vec![-3.0; TOTAL_WEIGHTS]).collect();
@@ -117,19 +117,27 @@ fn counterexample_i_dual_cma_sprint_hill_climb_and_periodic_annealing() {
         assert_eq!(stagnant, g);
         assert!(s_cma.sigma <= 0.28 + 1e-12, "sprint sigma must not stay locked at 0.32, got {}", s_cma.sigma);
     }
-    // 4th stagnant gen => re-anchor mean to sprint_best and switch to fine sigma 0.09.
+    // 4th stagnant gen => re-anchor mean to sprint_best and switch to ultra-fine sigma 0.055.
     step_sprint_cma(&mut s_cma, &order, &sprint_anchor, false, &mut stagnant);
     assert_eq!(stagnant, 4);
     assert_eq!(s_cma.mean, sprint_anchor, "4th stagnant gen must re-anchor sprint_cma.mean to sprint_best");
-    assert!((s_cma.sigma - 0.09).abs() < 1e-12, "4th stagnant gen must anneal sigma to 0.09, got {}", s_cma.sigma);
+    assert!((s_cma.sigma - 0.055).abs() < 1e-12, "4th stagnant gen must anneal sigma to 0.055, got {}", s_cma.sigma);
 
-    // 4 more stagnant gens (total 8) => re-anchor mean again and alternate to medium sigma 0.18.
+    // 4 more stagnant gens (total 8) => re-anchor mean again and switch to fine sigma 0.11.
     for _ in 0..4 {
         step_sprint_cma(&mut s_cma, &order, &sprint_anchor, false, &mut stagnant);
     }
     assert_eq!(stagnant, 8);
     assert_eq!(s_cma.mean, sprint_anchor);
-    assert!((s_cma.sigma - 0.18).abs() < 1e-12, "8th stagnant gen must alternate sigma to 0.18, got {}", s_cma.sigma);
+    assert!((s_cma.sigma - 0.11).abs() < 1e-12, "8th stagnant gen must switch sigma to 0.11, got {}", s_cma.sigma);
+
+    // 4 more stagnant gens (total 12) => re-anchor mean again and switch to medium sigma 0.18.
+    for _ in 0..4 {
+        step_sprint_cma(&mut s_cma, &order, &sprint_anchor, false, &mut stagnant);
+    }
+    assert_eq!(stagnant, 12);
+    assert_eq!(s_cma.mean, sprint_anchor);
+    assert!((s_cma.sigma - 0.18).abs() < 1e-12, "12th stagnant gen must switch sigma to 0.18, got {}", s_cma.sigma);
 
     // Sprint improvement resets stagnation counter to 0.
     step_sprint_cma(&mut s_cma, &order, &sprint_anchor, true, &mut stagnant);

@@ -104,6 +104,7 @@ pub struct CandidateEval {
     pub rcl5_count: usize,
     pub min_rcl4_tick: Option<u64>,
     pub min_rcl5_tick: Option<u64>,
+    pub second_rcl5_tick: Option<u64>,
     pub max_rcl: u32,
     pub max_energy_cap: i64,
     pub mean_energy_cap: f64,
@@ -123,9 +124,8 @@ impl CandidateEval {
         let mut sum_cum = 0.0;
         let mut max_seed_cum = 0u64;
         let mut cums_desc: Vec<u64> = Vec::with_capacity(seeds.len());
-        let mut rcl5_count = 0usize;
+        let mut rcl5_ticks: Vec<u64> = Vec::new();
         let mut min_rcl4_tick: Option<u64> = None;
-        let mut min_rcl5_tick: Option<u64> = None;
         let mut max_rcl = 0u32;
         let mut max_cap = 0i64;
         let mut sum_cap = 0.0;
@@ -145,8 +145,7 @@ impl CandidateEval {
                 min_rcl4_tick = Some(min_rcl4_tick.map_or(t4, |cur| cur.min(t4)));
             }
             if let Some(t5) = sr.metrics.rcl5_tick {
-                rcl5_count += 1;
-                min_rcl5_tick = Some(min_rcl5_tick.map_or(t5, |cur| cur.min(t5)));
+                rcl5_ticks.push(t5);
             }
             max_rcl = max_rcl.max(sr.metrics.rcl);
             max_cap = max_cap.max(sr.metrics.energy_cap);
@@ -161,6 +160,10 @@ impl CandidateEval {
         if !min_fit.is_finite() { min_fit = 0.0; }
         cums_desc.sort_unstable_by(|a, b| b.cmp(a));
         let second_seed_cum = cums_desc.get(1).copied().unwrap_or(max_seed_cum);
+        rcl5_ticks.sort_unstable();
+        let rcl5_count = rcl5_ticks.len();
+        let min_rcl5_tick = rcl5_ticks.first().copied();
+        let second_rcl5_tick = rcl5_ticks.get(1).copied();
         let is_alive = |s: &SeedEvalResult| s.metrics.rcl >= 1 || s.metrics.cum_progress > 0;
         let alive_count = seeds.iter().filter(|s| is_alive(s)).count();
         let survival_factor = if seeds.len() >= 2 && alive_count < seeds.len() {
@@ -178,6 +181,7 @@ impl CandidateEval {
             rcl5_count,
             min_rcl4_tick,
             min_rcl5_tick,
+            second_rcl5_tick,
             max_rcl,
             max_energy_cap: max_cap,
             mean_energy_cap: sum_cap / n,
@@ -323,10 +327,21 @@ pub fn select_ecological_elites(cands: &[CandidateEval], elite_count: usize) -> 
     });
     let mut order_sprint_multi = sprint_pool;
     order_sprint_multi.sort_by(|&a, &b| {
-        cands[b].rcl5_count.cmp(&cands[a].rcl5_count)
-            .then(cands[b].second_seed_cum.cmp(&cands[a].second_seed_cum))
-            .then(cmp_opt_tick(cands[a].min_rcl4_tick, cands[b].min_rcl4_tick))
-            .then(cands[b].mean_fitness.total_cmp(&cands[a].mean_fitness))
+        let (ca, cb) = (&cands[a], &cands[b]);
+        let (multi_a, multi_b) = (ca.rcl5_count >= 2, cb.rcl5_count >= 2);
+        multi_b.cmp(&multi_a)
+            .then_with(|| {
+                if multi_a && multi_b {
+                    cb.rcl5_count.cmp(&ca.rcl5_count)
+                        .then(cmp_opt_tick(ca.second_rcl5_tick, cb.second_rcl5_tick))
+                        .then(cmp_opt_tick(ca.min_rcl5_tick, cb.min_rcl5_tick))
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then(cb.second_seed_cum.cmp(&ca.second_seed_cum))
+            .then(cmp_opt_tick(ca.min_rcl4_tick, cb.min_rcl4_tick))
+            .then(cb.mean_fitness.total_cmp(&ca.mean_fitness))
             .then(a.cmp(&b))
     });
 

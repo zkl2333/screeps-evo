@@ -9,6 +9,11 @@ pub fn jnum(v: f64) -> Json {
     Json::Num(if v.is_finite() { v } else { 0.0 })
 }
 
+/// Full-precision JSON number for neural network weights (zero quantization drift on reload).
+pub fn jweight(v: f64) -> Json {
+    Json::Num(if v.is_finite() { v } else { 0.0 })
+}
+
 pub fn jopt_u64(v: Option<u64>) -> Json {
     v.map_or(Json::Null, |x| Json::Num(x as f64))
 }
@@ -62,6 +67,7 @@ pub fn cand_to_json(c: &CandidateEval, include_weights: bool) -> Json {
         ("rcl5Count".into(), Json::Num(c.rcl5_count as f64)),
         ("minRcl4Tick".into(), jopt_u64(c.min_rcl4_tick)),
         ("minRcl5Tick".into(), jopt_u64(c.min_rcl5_tick)),
+        ("secondRcl5Tick".into(), jopt_u64(c.second_rcl5_tick)),
         ("maxRcl".into(), Json::Num(c.max_rcl as f64)),
         ("maxEnergyCap".into(), Json::Num(c.max_energy_cap as f64)),
         ("meanEnergyCap".into(), jnum(c.mean_energy_cap)),
@@ -76,7 +82,7 @@ pub fn cand_to_json(c: &CandidateEval, include_weights: bool) -> Json {
     if include_weights {
         fields.push((
             "weights".into(),
-            Json::Arr(c.weights.iter().map(|&w| jnum((w * 100_000.0).round() / 100_000.0)).collect()),
+            Json::Arr(c.weights.iter().map(|&w| jweight(w)).collect()),
         ));
     }
     Json::Obj(fields)

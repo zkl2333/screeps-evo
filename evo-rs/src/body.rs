@@ -157,6 +157,38 @@ pub fn crossover_organs(a: &[f64], b: &[f64], rng: &mut Rng) -> Vec<f64> {
     child
 }
 
+/// Surgical 1- (70%) or 2-organ (30%) cross-lineage graft: keeps 7-8 `host` organ blocks
+/// bit-identical while replacing 1-2 differing organ blocks with `donor` weights.
+pub fn graft_organs(host: &[f64], donor: &[f64], rng: &mut Rng) -> Vec<f64> {
+    debug_assert!(host.len() >= TOTAL_WEIGHTS && donor.len() >= TOTAL_WEIGHTS);
+    let mut child = host.to_vec();
+    let n = ORGAN_BLOCKS.len();
+    let k = if rng.next_u01() < 0.70 { 1 } else { 2 };
+    let mut chosen = [usize::MAX; 2];
+    let mut picked = 0usize;
+    for step in 0..k {
+        let start_idx = if step == 0 {
+            rng.usize_range(n)
+        } else {
+            let j = rng.usize_range(n - 1);
+            if j >= chosen[0] { j + 1 } else { j }
+        };
+        for off in 0..n {
+            let bi = (start_idx + off) % n;
+            if picked > 0 && chosen[0] == bi { continue; }
+            let (s, l) = ORGAN_BLOCKS[bi];
+            if (s..s + l).any(|i| host[i].to_bits() != donor[i].to_bits()) {
+                child[s..s + l].copy_from_slice(&donor[s..s + l]);
+                chosen[picked] = bi;
+                picked += 1;
+                break;
+            }
+        }
+        if picked <= step { break; }
+    }
+    child
+}
+
 /// Pure symmetric per-weight Gaussian mutation clamped to `[-6.0, 6.0]`.
 pub fn mutate_gaussian(w: &[f64], rng: &mut Rng, rate: f64, sigma: f64) -> Vec<f64> {
     let mut out = w.to_vec();

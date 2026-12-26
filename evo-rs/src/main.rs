@@ -26,6 +26,8 @@ mod tests;
 #[cfg(test)]
 mod tests_dual_cma;
 #[cfg(test)]
+mod tests_multi_rcl5;
+#[cfg(test)]
 mod tests_polish;
 #[cfg(test)]
 mod tests_rcl5;

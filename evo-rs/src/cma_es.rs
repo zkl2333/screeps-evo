@@ -1,6 +1,6 @@
 //! O(N) `Sep-CMA-ES` diagonal natural gradient optimizer + mixed ecological offspring generator.
 
-use crate::body::{crossover_organs, mutate_gaussian, Rng};
+use crate::body::{crossover_organs, graft_organs, mutate_gaussian, Rng};
 use crate::genome::{ORGAN_BLOCKS, TOTAL_WEIGHTS};
 
 const C_MIN: f64 = 0.04;
@@ -116,13 +116,17 @@ impl SepCmaEs {
         self.sigma * sum / self.dim.max(1) as f64
     }
 
-    /// Re-anchors mean to `best_weights`, clears evolution paths, and cycles `sigma`
-    /// between fine (`0.09`) and medium (`0.18`) regimes to escape stalled high-noise drift.
+    /// Re-anchors mean to `best_weights`, clears evolution paths, and cycles `sigma` across
+    /// 3 compression tiers (`0.055` ultra-fine, `0.11` fine, `0.18` medium) to escape plateaus.
     pub fn reanchor_anneal(&mut self, best_weights: &[f64], cycle: usize) {
         self.mean.copy_from_slice(best_weights);
         self.p_sigma.fill(0.0);
         self.p_c.fill(0.0);
-        self.sigma = if cycle % 2 == 1 { 0.09 } else { 0.18 };
+        self.sigma = match cycle % 3 {
+            1 => 0.055,
+            2 => 0.11,
+            _ => 0.18,
+        };
     }
 }
 
@@ -162,7 +166,7 @@ fn mutate_organs_inner(cma: &SepCmaEs, base: &[f64], rng: &mut Rng, boost: f64, 
     };
     let (eff_sigma, std_lo, std_hi) = if fine {
         let scale = 0.45 + rng.next_u01() * 0.75;
-        ((cma.sigma * scale).clamp(0.05, 0.22), 0.02, 0.26)
+        ((cma.sigma * scale).clamp(0.03, 0.20), 0.015, 0.26)
     } else {
         let scale = (0.75 + rng.next_u01() * 1.25) * boost.max(0.5);
         ((cma.sigma * scale).clamp(0.12, 0.50), 0.05, 0.60)
@@ -185,7 +189,7 @@ pub fn mutate_organs(cma: &SepCmaEs, base: &[f64], rng: &mut Rng, boost: f64) ->
     mutate_organs_inner(cma, base, rng, boost, false)
 }
 
-/// Fine surgical 1- or 2-organ mutation for speedrun anchors (`eff_sigma` bounded to `0.05..=0.22`).
+/// Fine surgical 1- or 2-organ mutation for speedrun anchors (`eff_sigma` bounded to `0.03..=0.20`).
 pub fn mutate_organs_fine(cma: &SepCmaEs, base: &[f64], rng: &mut Rng) -> Vec<f64> {
     mutate_organs_inner(cma, base, rng, 1.0, true)
 }
@@ -217,7 +221,8 @@ pub fn generate_offspring_with_boost(
 /// - 30% fine hill-climb (half around `sprint_anchors` with `0.12..0.28` scale, half around `elites[0..top_n]`)
 /// - 25% standard CMA exploration (half sprint `0.75`, half general `0.85 * boost`)
 /// - 23% surgical 1-2 organ mutation (half fine sprint `0.05..0.22`, half general `mutate_organs`)
-/// - 22% lossless 9-organ crossover (at least half explicitly crossing `sprint_anchors` with other `elites`)
+/// - 22% cross-lineage recombination: half surgical 1-2 organ bidirectional `graft_organs`
+///   (50% zero-noise pure graft, 50% ultra-light seam noise), half 9-organ `crossover_organs`
 pub fn generate_offspring_dual(
     general_cma: &SepCmaEs,
     sprint_cma: &SepCmaEs,
@@ -268,6 +273,30 @@ pub fn generate_offspring_dual(
                 let anchor = &elites[rng.usize_range(elites.len())];
                 out.push(("organ".into(), mutate_organs(general_cma, anchor, rng, boost)));
             }
+        } else if rng.next_u01() < 0.50 {
+            let (host, donor) = if rng.next_u01() < 0.50 {
+                let h = &s_anchors[rng.usize_range(s_anchors.len())];
+                let mut di = rng.usize_range(elites.len());
+                if elites.len() > 1 && elites[di] == *h {
+                    di = (di + 1) % elites.len();
+                }
+                (h.as_slice(), elites[di].as_slice())
+            } else {
+                let h = &elites[rng.usize_range(top_n)];
+                let mut di = rng.usize_range(s_anchors.len());
+                if s_anchors.len() > 1 && s_anchors[di] == *h {
+                    di = (di + 1) % s_anchors.len();
+                }
+                (h.as_slice(), s_anchors[di].as_slice())
+            };
+            let grafted = graft_organs(host, donor, rng);
+            let child = if rng.next_u01() < 0.50 {
+                grafted
+            } else {
+                let mut_sig = (sprint_cma.sigma * 0.30).clamp(0.02, 0.06);
+                mutate_gaussian(&grafted, rng, 0.015, mut_sig)
+            };
+            out.push(("xover".into(), child));
         } else if rng.next_u01() < 0.55 {
             let pa = &s_anchors[rng.usize_range(s_anchors.len())];
             let mut bi = rng.usize_range(elites.len());
