@@ -42,26 +42,31 @@ screeps-lab/
 
 ## 快速开始与测试
 
-### `evo-rs/`：纯 Rust 免 V8 零角色神经进化（现役主线 · 第四轮公平速通里程碑）
+### `evo-rs/`：纯 Rust 免 V8 零角色神经进化（现役主线 · 第四～五轮公平速通里程碑）
 
-依赖：Rust 工具链（`cargo`）+ 本地 `krebs` 源码仓库（零 V8 依赖、零外部 crates.io 依赖）。`evo-rs` 将 1,404 维零角色连续微操网络与 `Sep-CMA-ES` 进化器原生迁移至 Rust 并直连 `krebs` 物理与寻路引擎，相比 Node.js V8 版提速 **`15~17x`**，支持零拷贝 COW 内存分支漏斗、双中心竞速 `Sep-CMA-ES` 与 5 桶生态位保种：
+依赖：Rust 工具链（`cargo`）+ 本地 `krebs` 源码仓库（零 V8 依赖、零外部 crates.io 依赖）。`evo-rs` 将 1,404 维零角色连续微操网络与 `Sep-CMA-ES` 进化器原生迁移至 Rust 并直连 `krebs` 物理与寻路引擎，相比 Node.js V8 版提速 **`15~17x`**，支持零拷贝 COW 内存分支漏斗、三核周期退火 `Sep-CMA-ES`、外科器官移植、`28,000 tick` 中盘基建冲刺保护与 5 桶生态位保种：
 
 ```bash
 cd evo-rs
 ./scripts/link-krebs.sh
 RUSTFLAGS="-C target-cpu=native" cargo test --release
 
-# 确定性复现第四轮公平速通 46,066 tick 冲破 5 级里程碑（种子 5）
+# 确定性复现公平速通 46,066 tick 冲破 5 级里程碑（种子 5）
 RUSTFLAGS="-C target-cpu=native" cargo run --release -- eval \
   --world speedrun --seeds 5 --ticks 50000 --score-mode v5 --threads 1 \
   --weights data/v5-speedrun-r4-50k-6seeds-g40-best-sprint.json
+
+# 确定性复现第五轮多图冲 5 级先锋 E10（种子 5/13/7 分别达 440,268 / 421,818 / 330,153）
+RUSTFLAGS="-C target-cpu=native" cargo run --release -- eval \
+  --world speedrun --seeds 5,13,7 --ticks 50000 --score-mode v5 \
+  --weights data/v5-speedrun-r5-50k-6seeds-g45-best-multi.json
 ```
 
-- **第四轮公平速通赛场（`--world speedrun`，星区腹地双矿主房 + 2 圈 11 间外矿、全图 18~21 颗矿）实证战果**：
-  - **公平大图 5 级完赛耗时压缩至 `46,066 tick`**：竞速冠军权重（`data/v5-speedrun-r4-50k-6seeds-g40-best-sprint.json`）在种子 5 上达成 `793 tick` 升 2 级、`7,141 tick` 升 3 级、`20,892 tick` 升 4 级、`46,066 tick` 升满 5 级（训练全精度内存态；5 位小数落盘 JSON 确定性复现为 `46,147 tick` 升满 5 级，前 4 级节点完全一致），反超早期 `1x1` 5 矿小图的 `46,836 tick` 纪录；
-  - **6 张训练地图全能与全员存活**：在训练图（种子 `5, 13, 2, 7, 10, 3`，`50,000 tick`）上，全能冠军（`data/v5-speedrun-r4-50k-6seeds-g40.json`）平均控制器进度突破 **`300,482`**，12 名生态位精英 **`12/12` 全图 100% 存活**；
-  - **冻结未见盲测图（种子 `11, 19`）终验**：竞速冠军两图全活零灭族——盲测 11 号图 **`36,100 tick` 升 4 级**并建满 **20 座扩展（`1,300` 能量容量）**，盲测 19 号图升上 **3 级（`49,534` 进度）**，盲测平均适应度 **`243,097.4`**（较上一轮翻倍 **`2.00x`**）。
-- 完整架构、`--world speedrun` 规则、双中心竞速 `Sep-CMA-ES` + 5 桶生态位保种、多房间 2D 回放导出与 3 套归档里程碑权重复现命令见 [`evo-rs/README.md`](evo-rs/README.md)。
+- **公平速通赛场（`--world speedrun`，星区腹地双矿主房 + 2 圈 11 间外矿、全图 18~21 颗矿）实证战果**：
+  - **公平大图单图 5 级完赛耗时压缩至 `46,066 tick`**：竞速冠军权重（`data/v5-speedrun-r4-50k-6seeds-g40-best-sprint.json`）在种子 5 上达成 `793 tick` 升 2 级、`7,141 tick` 升 3 级、`20,892 tick` 升 4 级、`46,066 tick` 升满 5 级（落盘 JSON 确定性复现 `46,147 tick` 升满 5 级），反超早期 `1x1` 5 矿小图的 `46,836 tick` 纪录；
+  - **多图冲 5 级先锋 `E10` 三图齐超 `33 万 ~ 44 万`**：第五轮全精度先锋权重（`data/v5-speedrun-r5-50k-6seeds-g45-best-multi.json`）单套参数在种子 5 达 **`440,268`（`75.2%`，`24,230 tick` 升 4 级）**、种子 13 达 **`421,818`（`72.1%`，`27,354 tick` 升 4 级）**、种子 7 达 **`330,153`（`56.4%`，`32,012 tick` 升 4 级）**；
+  - **6 张训练地图全能与盲测泛化同步提升**：第五轮全能冠军（`data/v5-speedrun-r5-50k-6seeds-g45.json`）6 图平均控制器进度突破 **`307,476`**（`6/6` 全图存活，较第四轮 `+6,994`），冻结盲测 11 号图提升至 **`217,579`**（`44,905 tick` 升 4 级，盲测综合得分较第四轮全能冠军 **`+21.0%`**）；竞速冠军在盲测 `11, 19` 双图全活零灭族（盲测 11 号图 `36,100 tick` 升 4 级并建满 20 座扩展，双图均分 `243,097.4`）。
+- 完整架构、`--world speedrun` 规则、三核退火 `Sep-CMA-ES` + 外科器官移植 + 5 桶生态位保种、多房间 2D 回放导出与 5 套归档里程碑权重复现命令见 [`evo-rs/README.md`](evo-rs/README.md)。
 
 ### `evo-v4/`：零角色连续微操神经进化（Node.js 原型 · 第 40 代里程碑）
 

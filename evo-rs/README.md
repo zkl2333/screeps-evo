@@ -14,32 +14,36 @@
 - **`--world speedrun` 公平速通赛场模式**：
   - 主房固定生成在星区腹地双矿房间，周围展开 **2 圈共 11 间外矿**（全图 18~21 颗能量矿）；
   - 遵循无入侵者公平速通规则，禁用 `genInvaders` 与 8 项无关全局 MMO 定时任务（保留 `roomsForceUpdate`），并冻结赛场边界外房间以消除无关算力损耗。
-- **双中心竞速 `Sep-CMA-ES` + 5 桶生态位保种**：
-  - 同时维护主全能中心与竞速特化中心（`sprint_cma`，每连续停滞 4 代自动回锚退火并在 `0.09` / `0.18` 间切换 `sigma`），配合 8 器官块交叉与对称高斯变异；
-  - 精英库按 **5 桶生态位**保留多样性并执行表型去重：总分榜（`top`）、高容量基建（`infra`，综合能量容量、仓库与容器建设）、外矿采掘与预定（`remote`）、单图极速冲级（`sprint`）以及最弱图保底（`floor`）。
+- **三核周期退火 `Sep-CMA-ES` + 外科器官移植 + 5 桶生态位保种**：
+  - 同时维护全能中心（`general_cma`）、单图极速中心（`sprint_cma`）与多图破壁先锋中心（`multi_cma`），每连续停滞 4 代自动回锚至细步长退火精调，配合 8 器官块交叉、跨流派 1~2 器官外科定向移植、`28,000 tick` 中盘基建冲刺晋级保护与 `f64` 双精度无损权重落盘；
+  - 精英库按 **5 桶生态位**保留多样性并执行表型去重与双图冲刺锁席：总分榜（`top`）、高容量基建（`infra`，综合能量容量、仓库与容器建设）、外矿采掘与预定（`remote`）、单图极速与多图破壁冲级（`sprint`）以及最弱图保底（`floor`）。
 - **三刀零损提速与 `50,000 tick` 冲线停表**：
   - **缓存精英直通**：3 级漏斗从第 2 代起，上代精英的确定性满时长评测结果直接进入决赛池，不再重复仿真，保证跨代最优适应度单调不降；
   - **5 级冲线与灭族早停**：达成 5 级控制器立即停表并保留 `(max_ticks - rcl5_tick) * 120.0` 速通加分；仅在永久掉回 `RCL 0` / 失控（`time > 2`）时提前止损，绝不在 `RCL >= 1` 期间误停以保护母巢自然回能；
   - **多精英断点热启动**：`--warm-start` 自动展开检查点中的 `champion` 与全部去重 `elites` 注入首代种群，同时兼容单基因组权重 JSON。
 
-## 第四轮公平速通里程碑实证战果
+## 第四～五轮公平速通里程碑实证战果
 
-训练配置：`--world speedrun`、6 张训练图（种子 `5, 13, 2, 7, 10, 3`）、`50,000 tick`、40 代双中心竞速进化（`totalErrors = 0`）：
+训练配置：`--world speedrun`、6 张训练图（种子 `5, 13, 7, 2, 10, 3`）、`50,000 tick`、40~45 代多中心竞速与器官移植进化（`totalErrors = 0`）：
 
 | 维度 | 实测结果 | 对应归档权重 |
 | --- | --- | --- |
-| 公平大图 5 级破关（种子 5） | **`46,066 tick` 升满 5 级**（`793 tick` 升 2 级、`7,141 tick` 升 3 级、`20,892 tick` 升 4 级、`46,066 tick` 升满 5 级；5 位小数落盘 JSON 确定性复现 `46,147 tick` 升满 5 级），反超早期 `1x1` 5 矿小图的 `46,836 tick` 纪录 | `data/v5-speedrun-r4-50k-6seeds-g40-best-sprint.json` |
-| 6 张训练图全能均分与存活 | 平均控制器进度突破 **`300,482`**，12 名生态位精英 **`12/12` 全图 100% 存活** | `data/v5-speedrun-r4-50k-6seeds-g40.json` |
-| 冻结未见盲测图终验（种子 `11, 19`） | 竞速冠军**两图全活零灭族**：盲测 11 号图 **`36,100 tick` 升 4 级**并建满 **20 座扩展（`1,300` 能量容量）**，盲测 19 号图升上 **3 级（`49,534` 进度）**；盲测平均适应度 **`243,097.4`**（较上一轮翻倍 **`2.00x`**） | `data/v5-speedrun-r4-50k-6seeds-g40-best-sprint.json` |
+| 公平大图单图 5 级破关（种子 5） | **`46,066 tick` 升满 5 级**（`793 tick` 升 2 级、`7,141 tick` 升 3 级、`20,892 tick` 升 4 级、`46,066 tick` 升满 5 级；落盘 JSON 确定性复现 `46,147 tick` 升满 5 级），反超早期 `1x1` 5 矿小图的 `46,836 tick` 纪录 | `data/v5-speedrun-r4-50k-6seeds-g40-best-sprint.json` |
+| 多图冲 5 级破壁先锋（第五轮 `E10`） | 单套全精度权重在 **3 张大图同时冲上 `33 万 ~ 44 万` 控制器进度**：种子 5 **`440,268`（`75.2%`）**（`24,230 tick` 升 4 级）、种子 13 **`421,818`（`72.1%`）**（`27,354 tick` 升 4 级）、种子 7 **`330,153`（`56.4%`）**（`32,012 tick` 升 4 级） | `data/v5-speedrun-r5-50k-6seeds-g45-best-multi.json` |
+| 6 张训练图全能均分与盲测提升（第五轮 `E00`） | 6 图平均控制器进度突破 **`307,476`**（`6/6` 全图零灭族，较第四轮 `+6,994`）；冻结盲测 11 号图控制器进度提升至 **`217,579`**（`44,905 tick` 升 4 级，盲测综合得分较第四轮全能冠军 **`+21.0%`**） | `data/v5-speedrun-r5-50k-6seeds-g45.json` |
+| 冻结未见盲测图竞速终验（种子 `11, 19`） | 竞速冠军**两图全活零灭族**：盲测 11 号图 **`36,100 tick` 升 4 级**并建满 **20 座扩展（`1,300` 能量容量）**，盲测 19 号图升上 **3 级（`49,534` 进度）**；盲测平均适应度 **`243,097.4`**（较第三轮翻倍 **`2.00x`**） | `data/v5-speedrun-r4-50k-6seeds-g40-best-sprint.json` |
+| 第四轮 40 代全能基线 | 6 图平均控制器进度 **`300,482`**，12 名生态位精英 **`12/12` 全图 100% 存活** | `data/v5-speedrun-r4-50k-6seeds-g40.json` |
 | 早期 `1x1` 5 矿小图基线（种子 7） | 纯进化首次冲破 5 级：**`46,836 tick` 升满 5 级** | `data/v5-pure-rcl5-50k-6seeds-g30-elite9-rcl5.json` |
 
 ### 已归档权威权重白名单（`data/*.json`）
 
-`evo-rs/.gitignore` 默认忽略实验过程中产生的临时权重、断点与回放文件（`data/*.json`、`data/*.html`），仅通过白名单保留以下 3 个可确定性复现的权威里程碑权重：
+`evo-rs/.gitignore` 默认忽略实验过程中产生的临时权重、断点与回放文件（`data/*.json`、`data/*.html`），仅通过白名单保留以下 5 个可确定性复现的权威里程碑权重：
 
-1. `data/v5-speedrun-r4-50k-6seeds-g40-best-sprint.json`：第四轮公平速通竞速冠军（种子 5 `46,066 tick` 升满 5 级，冻结盲测 `11, 19` 双图全活且平均适应度 `243,097.4`）。
-2. `data/v5-speedrun-r4-50k-6seeds-g40.json`：第四轮 40 代全能进化完整归档（含平均控制器进度 `300,482` 的全能冠军、12 名全存活生态位精英及演化历史）。
-3. `data/v5-pure-rcl5-50k-6seeds-g30-elite9-rcl5.json`：早期 `1x1` 小图 `46,836 tick` 破 5 级历史基线权重。
+1. `data/v5-speedrun-r5-50k-6seeds-g45.json`：第五轮 45 代进化全精度完整归档（含 6 图平均控制器进度 `307,476` 的全能冠军 `E00`、种子 5 破 5 级竞速精英 `E08`、3 图齐超 `33 万` 的多图先锋 `E10` 等 12 名生态位精英及演化历史）。
+2. `data/v5-speedrun-r5-50k-6seeds-g45-best-multi.json`：第五轮多图冲 5 级先锋 `E10` 独立全精度权重（种子 5 `440,268` / `75.2%`、种子 13 `421,818` / `72.1%`、种子 7 `330,153` / `56.4%`）。
+3. `data/v5-speedrun-r4-50k-6seeds-g40-best-sprint.json`：第四轮公平速通单图竞速冠军（种子 5 `46,066 tick` 升满 5 级，冻结盲测 `11, 19` 双图全活且平均适应度 `243,097.4`）。
+4. `data/v5-speedrun-r4-50k-6seeds-g40.json`：第四轮 40 代全能进化完整归档（平均控制器进度 `300,482`，12 名生态位精英全图存活）。
+5. `data/v5-pure-rcl5-50k-6seeds-g30-elite9-rcl5.json`：早期 `1x1` 小图 `46,836 tick` 破 5 级历史基线权重。
 
 ## 环境准备
 
@@ -56,25 +60,30 @@
 为了获得最佳原生 CPU 吞吐（结合 `[profile.release]` 的 fat LTO 与单 codegen unit），建议所有 Release 编译与运行均加上 `RUSTFLAGS="-C target-cpu=native"`：
 
 ```bash
-# 1. 运行全量单元测试与不变式校验（33 项测试：因式分解精度、COW 分支隔离、5 桶生态位、双中心 CMA、盲测防火墙、回放导出等）
+# 1. 运行全量单元测试与不变式校验（39 项测试：因式分解精度、COW 分支隔离、5 桶生态位、三核退火 CMA、中盘基建冲刺保护、外科器官移植、盲测防火墙、回放导出等）
 RUSTFLAGS="-C target-cpu=native" cargo test --release
 
-# 2. 一键复现第四轮公平速通冲破 5 级（种子 5：训练内存态 46,066 tick；5 位小数落盘 JSON 确定性复现 r5=Some(46147)，r2/r3/r4=793/7141/20892）
+# 2. 一键复现公平速通冲破 5 级（种子 5：训练内存态 46,066 tick；落盘 JSON 确定性复现 r5=Some(46147)，r2/r3/r4=793/7141/20892）
 RUSTFLAGS="-C target-cpu=native" cargo run --release -- eval \
   --world speedrun --seeds 5 --ticks 50000 --score-mode v5 --threads 1 \
   --weights data/v5-speedrun-r4-50k-6seeds-g40-best-sprint.json
 
-# 3. 复现冻结未见盲测图终验（种子 11, 19，必须显式传入 --allow-blind-seed）
+# 3. 复现第五轮多图冲 5 级先锋 E10（种子 5,13,7 控制器进度分别达 440,268 / 421,818 / 330,153）
+RUSTFLAGS="-C target-cpu=native" cargo run --release -- eval \
+  --world speedrun --seeds 5,13,7 --ticks 50000 --score-mode v5 \
+  --weights data/v5-speedrun-r5-50k-6seeds-g45-best-multi.json
+
+# 4. 复现第五轮 6 张训练图（5,13,7,2,10,3）全能冠军评测（平均控制器进度 307,476）
+RUSTFLAGS="-C target-cpu=native" cargo run --release -- eval \
+  --world speedrun --seeds 5,13,7,2,10,3 --ticks 50000 --score-mode v5 \
+  --weights data/v5-speedrun-r5-50k-6seeds-g45.json
+
+# 5. 复现冻结未见盲测图终验（种子 11, 19，必须显式传入 --allow-blind-seed）
 RUSTFLAGS="-C target-cpu=native" cargo run --release -- eval \
   --world speedrun --seeds 11,19 --ticks 50000 --score-mode v5 --allow-blind-seed \
-  --weights data/v5-speedrun-r4-50k-6seeds-g40-best-sprint.json
+  --weights data/v5-speedrun-r4-50k-6seeds-g40-best-sprint.json,data/v5-speedrun-r5-50k-6seeds-g45.json
 
-# 4. 复现第四轮 6 张训练图（5,13,2,7,10,3）全能冠军评测（平均控制器进度 300,482）
-RUSTFLAGS="-C target-cpu=native" cargo run --release -- eval \
-  --world speedrun --seeds 5,13,2,7,10,3 --ticks 50000 --score-mode v5 \
-  --weights data/v5-speedrun-r4-50k-6seeds-g40.json
-
-# 5. 复现早期 1x1 5 矿小图 46,836 tick 破 5 级历史基线（种子 7）
+# 6. 复现早期 1x1 5 矿小图 46,836 tick 破 5 级历史基线（种子 7）
 RUSTFLAGS="-C target-cpu=native" cargo run --release -- eval \
   --world 1x1 --seeds 7 --ticks 50000 --score-mode v5 --threads 1 \
   --weights data/v5-pure-rcl5-50k-6seeds-g30-elite9-rcl5.json
@@ -98,11 +107,11 @@ python3 scripts/build-replay-viewer.py --out data/evo-rs-rcl5-viewer.html
 ### 启动新一轮进化与性能基准
 
 ```bash
-# 在公平速通赛场运行 50,000 tick 3 级漏斗双中心进化（支持多精英热启动）
+# 在公平速通赛场运行 50,000 tick 3 级漏斗三核退火进化（支持多精英全精度热启动）
 RUSTFLAGS="-C target-cpu=native" cargo run --release -- evolve \
-  --world speedrun --seeds 5,13,2,7,10,3 \
-  --warm-start data/v5-speedrun-r4-50k-6seeds-g40.json \
-  --pop 56 --elites 12 --gens 40 --rungs 14000,28000,50000 \
+  --world speedrun --seeds 5,13,7,2,10,3 \
+  --warm-start data/v5-speedrun-r5-50k-6seeds-g45.json \
+  --pop 56 --elites 12 --gens 45 --rungs 14000,28000,50000 \
   --score-mode v5 --threads 10 \
   --out data/v5-speedrun-next.json --checkpoint-out data/v5-speedrun-next-ckpt.json
 
