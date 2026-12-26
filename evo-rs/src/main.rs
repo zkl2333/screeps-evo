@@ -35,6 +35,8 @@ mod tests_rcl5;
 mod tests_replay;
 #[cfg(test)]
 mod tests_speedup;
+#[cfg(test)]
+mod tests_tricma;
 
 use evolve::EvolveConfig;
 use genome::{default_warm_start_paths, default_weights_path, load_weights_from_json};

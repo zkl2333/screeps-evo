@@ -8,9 +8,114 @@ use crate::scoring::{
     compute_score, select_ecological_elites, CandidateEval, ScoreMode, SeedEvalResult,
 };
 use crate::world::setup_world;
+use std::cmp::Reverse;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use util::pool::Pool;
+
+/// Anti-parasite midgame seed potential blending controller progress, built infrastructure,
+/// progress-capped remote energy, and milestone lead ticks for Rung-1/Rung-2 screening.
+pub fn seed_mid_potential(sr: &SeedEvalResult, horizon: u64) -> f64 {
+    let m = &sr.metrics;
+    let eff_rem = if m.cum_progress == 0 && m.delivered_spawn_energy <= 0.0 {
+        0.0
+    } else {
+        let cap = (m.cum_progress as f64) * 2.5 + m.delivered_spawn_energy * 2.0;
+        m.remote_harvested_energy.min(cap).max(0.0)
+    };
+    let infra_invested = if m.rcl >= 2 {
+        (m.ext_built.min(30) as f64) * 4_200.0
+            + (m.cont_built.min(8) as f64) * 2_500.0
+            + (m.storage_built.min(1) as f64) * 15_000.0
+    } else {
+        0.0
+    };
+    let bonus = |tick: Option<u64>, mult: f64| match tick {
+        Some(t) => horizon.saturating_sub(t) as f64 * mult,
+        None => 0.0,
+    };
+    let milestone_lead = bonus(m.rcl5_tick, 400.0)
+        + bonus(m.rcl4_tick, 18.0)
+        + bonus(m.rcl3_tick, 2.5);
+    let rcl5_clear = if m.rcl >= 5 || m.rcl5_tick.is_some() { 800_000.0 } else { 0.0 };
+    m.cum_progress as f64 + infra_invested + eff_rem * 0.35 + milestone_lead + rcl5_clear
+}
+
+/// Dedicated Rung-1 / Rung-2 midgame survivor selector protecting early-RCL4 + high-infra
+/// single-map sprinters and dual-map pioneers while keeping ecological niche coverage.
+/// Returns the selected candidates' `CandidateEval::id` values.
+pub fn select_funnel_survivors(cands: &[CandidateEval], keep: usize, horizon: u64) -> Vec<usize> {
+    let target = keep.min(cands.len());
+    if target == 0 {
+        return Vec::new();
+    }
+    let pots: Vec<(f64, f64)> = cands
+        .iter()
+        .map(|c| {
+            let mut ps: Vec<f64> = c.seeds.iter().map(|sr| seed_mid_potential(sr, horizon)).collect();
+            ps.sort_by(|a, b| b.total_cmp(a));
+            let peak = ps.first().copied().unwrap_or(0.0);
+            let second = ps.get(1).copied().unwrap_or(peak);
+            (peak, second)
+        })
+        .collect();
+
+    let mut order_peak: Vec<usize> = (0..cands.len()).collect();
+    order_peak.sort_by(|&a, &b| {
+        let (ca, cb) = (&cands[a], &cands[b]);
+        (cb.rcl5_count > 0)
+            .cmp(&(ca.rcl5_count > 0))
+            .then_with(|| Reverse(cb.min_rcl5_tick.unwrap_or(u64::MAX)).cmp(&Reverse(ca.min_rcl5_tick.unwrap_or(u64::MAX))))
+            .then_with(|| pots[b].0.total_cmp(&pots[a].0))
+            .then_with(|| cb.mean_fitness.total_cmp(&ca.mean_fitness))
+            .then_with(|| a.cmp(&b))
+    });
+
+    let mut order_multi: Vec<usize> = (0..cands.len()).collect();
+    order_multi.sort_by(|&a, &b| {
+        let (ca, cb) = (&cands[a], &cands[b]);
+        (cb.rcl5_count >= 2)
+            .cmp(&(ca.rcl5_count >= 2))
+            .then_with(|| Reverse(cb.second_rcl5_tick.unwrap_or(u64::MAX)).cmp(&Reverse(ca.second_rcl5_tick.unwrap_or(u64::MAX))))
+            .then_with(|| (cb.rcl4_count >= 2).cmp(&(ca.rcl4_count >= 2)))
+            .then_with(|| pots[b].1.total_cmp(&pots[a].1))
+            .then_with(|| cb.mean_fitness.total_cmp(&ca.mean_fitness))
+            .then_with(|| a.cmp(&b))
+    });
+
+    let eco_order: Vec<usize> = select_ecological_elites(cands, target)
+        .into_iter()
+        .map(|p| p.index)
+        .collect();
+
+    let phenos: Vec<_> = cands.iter().map(CandidateEval::phenotype_key).collect();
+    let mut picked: Vec<usize> = Vec::with_capacity(target);
+    let mut seen = BTreeSet::new();
+    let mut seen_pheno = BTreeSet::new();
+
+    let mut take = |order: &[usize], quota: usize, dedup_pheno: bool| {
+        let mut added = 0usize;
+        for &idx in order {
+            if added >= quota || picked.len() >= target { break; }
+            if seen.contains(&idx) { continue; }
+            if dedup_pheno && seen_pheno.contains(&phenos[idx]) { continue; }
+            seen.insert(idx);
+            seen_pheno.insert(phenos[idx].clone());
+            picked.push(idx);
+            added += 1;
+        }
+    };
+
+    let q_peak = (target * 30 / 100).max(2).min(target);
+    let q_multi = (target * 27 / 100).max(2).min(target);
+    take(&order_peak, q_peak, true);
+    take(&order_multi, q_multi, true);
+    take(&eco_order, target, true);
+    take(&eco_order, target, false);
+    take(&order_peak, target, false);
+    picked.into_iter().map(|idx| cands[idx].id).collect()
+}
 
 pub(crate) fn run_batch_parallel<F>(jobs: usize, threads: usize, f: F)
 where
@@ -145,10 +250,7 @@ pub(crate) fn eval_funnel_in_memory(
     let mut runners: Vec<Option<SimRunner>> = slots.into_iter().map(|m| m.into_inner().unwrap()).collect();
     let all_idx: Vec<usize> = (0..n).collect();
     let s1 = summarize_runners(items, &mut runners, probe_seeds, &all_idx, r1, cfg.score_mode);
-    let surv1: Vec<usize> = select_ecological_elites(&s1, keep1.min(n))
-        .into_iter()
-        .map(|p| s1[p.index].id)
-        .collect();
+    let surv1 = select_funnel_survivors(&s1, keep1.min(n), r1);
 
     // Stage 2: resume in memory r1 -> r2 on probe seeds (zero replay)
     if r2 > r1 {
@@ -166,10 +268,7 @@ pub(crate) fn eval_funnel_in_memory(
         }
     }
     let s2 = summarize_runners(items, &mut runners, probe_seeds, &surv1, r2, cfg.score_mode);
-    let surv2: Vec<usize> = select_ecological_elites(&s2, keep2.min(surv1.len()))
-        .into_iter()
-        .map(|p| s2[p.index].id)
-        .collect();
+    let surv2 = select_funnel_survivors(&s2, keep2.min(surv1.len()), r2);
 
     // Stage 3: lossless full-seed completion to r3.
     // Dispatch longer 0->r3 runs (seeds[probe_n..ns]) first, then r2->r3 in-memory resumes (seeds[0..probe_n]).

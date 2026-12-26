@@ -101,8 +101,10 @@ pub struct CandidateEval {
     pub mean_cum_progress: f64,
     pub max_seed_cum: u64,
     pub second_seed_cum: u64,
+    pub rcl4_count: usize,
     pub rcl5_count: usize,
     pub min_rcl4_tick: Option<u64>,
+    pub second_rcl4_tick: Option<u64>,
     pub min_rcl5_tick: Option<u64>,
     pub second_rcl5_tick: Option<u64>,
     pub max_rcl: u32,
@@ -124,8 +126,9 @@ impl CandidateEval {
         let mut sum_cum = 0.0;
         let mut max_seed_cum = 0u64;
         let mut cums_desc: Vec<u64> = Vec::with_capacity(seeds.len());
+        let mut rcl4_ticks: Vec<u64> = Vec::new();
         let mut rcl5_ticks: Vec<u64> = Vec::new();
-        let mut min_rcl4_tick: Option<u64> = None;
+        let mut rcl4_count = 0usize;
         let mut max_rcl = 0u32;
         let mut max_cap = 0i64;
         let mut sum_cap = 0.0;
@@ -142,7 +145,10 @@ impl CandidateEval {
             max_seed_cum = max_seed_cum.max(sr.metrics.cum_progress);
             cums_desc.push(sr.metrics.cum_progress);
             if let Some(t4) = sr.metrics.rcl4_tick {
-                min_rcl4_tick = Some(min_rcl4_tick.map_or(t4, |cur| cur.min(t4)));
+                rcl4_ticks.push(t4);
+            }
+            if sr.metrics.rcl >= 4 || sr.metrics.rcl4_tick.is_some() {
+                rcl4_count += 1;
             }
             if let Some(t5) = sr.metrics.rcl5_tick {
                 rcl5_ticks.push(t5);
@@ -160,6 +166,9 @@ impl CandidateEval {
         if !min_fit.is_finite() { min_fit = 0.0; }
         cums_desc.sort_unstable_by(|a, b| b.cmp(a));
         let second_seed_cum = cums_desc.get(1).copied().unwrap_or(max_seed_cum);
+        rcl4_ticks.sort_unstable();
+        let min_rcl4_tick = rcl4_ticks.first().copied();
+        let second_rcl4_tick = rcl4_ticks.get(1).copied();
         rcl5_ticks.sort_unstable();
         let rcl5_count = rcl5_ticks.len();
         let min_rcl5_tick = rcl5_ticks.first().copied();
@@ -178,8 +187,10 @@ impl CandidateEval {
             mean_cum_progress: sum_cum / n,
             max_seed_cum,
             second_seed_cum,
+            rcl4_count,
             rcl5_count,
             min_rcl4_tick,
+            second_rcl4_tick,
             min_rcl5_tick,
             second_rcl5_tick,
             max_rcl,
@@ -322,6 +333,7 @@ pub fn select_ecological_elites(cands: &[CandidateEval], elite_count: usize) -> 
         cands[b].rcl5_count.cmp(&cands[a].rcl5_count)
             .then(cmp_opt_tick(cands[a].min_rcl5_tick, cands[b].min_rcl5_tick))
             .then(cands[b].max_seed_cum.cmp(&cands[a].max_seed_cum))
+            .then(cmp_opt_tick(cands[a].min_rcl4_tick, cands[b].min_rcl4_tick))
             .then(cands[b].mean_fitness.total_cmp(&cands[a].mean_fitness))
             .then(a.cmp(&b))
     });

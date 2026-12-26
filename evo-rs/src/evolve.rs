@@ -2,7 +2,7 @@
 //! optional mid-game mother-fork screening, and parallel multi-seed evaluation.
 
 use crate::body::Rng;
-use crate::cma_es::{generate_offspring_dual, step_sprint_cma, SepCmaEs};
+use crate::cma_es::{generate_offspring_tri, step_annealed_cma, SepCmaEs};
 use crate::evolve_funnel::{
     eval_full_horizon, eval_funnel_in_memory, eval_slice_then_full, run_batch_parallel,
 };
@@ -60,8 +60,40 @@ fn multi_sprint_key(c: &CandidateEval) -> MultiSprintKey {
     (multi, if multi { c.rcl5_count } else { 0 }, Reverse(c.second_rcl5_tick.unwrap_or(u64::MAX)), c.second_seed_cum)
 }
 
-/// Builds up to 3 heterogeneous speedrun anchors: top-2 distinct phenotypes from `sprint_ranked`
-/// plus the #1 remaining multi-map pioneer ranked by `multi_sprint_key`.
+fn new_funnel_keeps(elites: usize, count: usize) -> (usize, usize) {
+    let floor1 = elites.max((elites + 4).min(count * 65 / 100));
+    let floor2 = elites.max((elites + 3).min(count * 45 / 100));
+    let k1 = floor1.max((count as f64 * 0.55).ceil() as usize).min(count);
+    let k2 = floor2.max((count as f64 * 0.34).ceil() as usize).min(k1);
+    (k1, k2)
+}
+
+fn top_distinct_slices<'a>(ranked: &[&'a CandidateEval], limit: usize) -> Vec<&'a [f64]> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(limit);
+    for e in ranked {
+        if out.len() >= limit { break; }
+        if seen.insert(e.phenotype_key()) {
+            out.push(e.weights.as_slice());
+        }
+    }
+    out
+}
+
+fn top_distinct_weights(ranked: &[&CandidateEval], limit: usize) -> Vec<Vec<f64>> {
+    top_distinct_slices(ranked, limit).into_iter().map(|s| s.to_vec()).collect()
+}
+
+fn reanchor_mean_if_changed(cma: &mut SepCmaEs, weights: &[f64]) {
+    if weights != cma.mean.as_slice() {
+        cma.mean.copy_from_slice(weights);
+        cma.p_sigma.fill(0.0);
+        cma.p_c.fill(0.0);
+    }
+}
+
+/// Legacy test helper: builds up to 3 heterogeneous speedrun anchors (top-2 sprint + #1 multi).
+#[cfg(test)]
 pub(crate) fn select_sprint_anchors(
     finals: &[CandidateEval],
     sprint_ranked: &[&CandidateEval],
@@ -211,8 +243,10 @@ pub fn run_evolve_summary(cfg: EvolveConfig) -> Result<EvolveSummary, String> {
     let mut rng = Rng::new(cfg.rng_seed);
     let mut cma = SepCmaEs::new(&warm[0].1, cfg.sigma);
     let mut sprint_cma = SepCmaEs::new(&warm[0].1, cfg.sigma);
+    let mut multi_cma = SepCmaEs::new(&warm[0].1, cfg.sigma);
     let mut elite_weights: Vec<Vec<f64>> = warm.iter().map(|(_, w)| w.clone()).collect();
-    let mut sprint_anchors: Vec<Vec<f64>> = warm.iter().take(3).map(|(_, w)| w.clone()).collect();
+    let mut sprint_anchors: Vec<Vec<f64>> = warm.iter().take(2).map(|(_, w)| w.clone()).collect();
+    let mut multi_anchors: Vec<Vec<f64>> = warm.iter().take(2).map(|(_, w)| w.clone()).collect();
     let keep1 = (cfg.elites * 2).max((cfg.pop as f64 * 0.45).ceil() as usize).min(cfg.pop);
     let keep2 = (cfg.elites + 2).max((cfg.elites as f64 * 1.6).ceil() as usize).min(keep1);
 
@@ -221,20 +255,17 @@ pub fn run_evolve_summary(cfg: EvolveConfig) -> Result<EvolveSummary, String> {
     let mut gen_ticks_hist = Vec::with_capacity(cfg.gens);
     let mut champion: Option<CandidateEval> = None;
     let mut best_sprint_key: Option<SprintKey> = None;
+    let mut best_multi_key: Option<MultiSprintKey> = None;
     let mut last_elites: Vec<CandidateEval> = Vec::new();
     let mut stagnant_gens = 0usize;
     let mut sprint_stagnant_gens = 0usize;
+    let mut multi_stagnant_gens = 0usize;
     let mut grand_ticks = 0u64;
     let mut grand_errors = 0u64;
     let t_all = Instant::now();
 
     for gen in 1..=cfg.gens {
         let t_gen = Instant::now();
-        let explore_boost = if stagnant_gens >= 3 {
-            (1.0 + 0.15 * (stagnant_gens - 2) as f64).min(1.6)
-        } else {
-            1.0
-        };
         let (finals, gen_ticks, gen_errs) = if cfg.slice_ticks.is_none() && gen == 1 {
             // Gen-1 warm-start parent direct full-horizon passthrough (no r1/r2 early elimination).
             let direct_n = warm.len().min(cfg.elites + 6);
@@ -248,15 +279,13 @@ pub fn run_evolve_summary(cfg: EvolveConfig) -> Result<EvolveSummary, String> {
                 .map(|(p, w)| (format!("warm:{p}"), w.clone()))
                 .collect();
             let need = cfg.pop.saturating_sub(direct_n + funnel_items.len());
-            funnel_items.extend(generate_offspring_dual(
-                &cma, &sprint_cma, &elite_weights, &sprint_anchors, need, &mut rng, explore_boost,
+            funnel_items.extend(generate_offspring_tri(
+                &cma, &sprint_cma, &multi_cma, &elite_weights, &sprint_anchors, &multi_anchors, need, &mut rng,
             ));
             let (new_finals, new_ticks) = if funnel_items.is_empty() {
                 (Vec::new(), 0)
             } else {
-                let fc = funnel_items.len();
-                let keep1_new = cfg.elites.max((fc as f64 * 0.45).ceil() as usize).min(fc);
-                let keep2_new = cfg.elites.max((fc as f64 * 0.22).ceil() as usize).min(keep1_new);
+                let (keep1_new, keep2_new) = new_funnel_keeps(cfg.elites, funnel_items.len());
                 eval_funnel_in_memory(&funnel_items, &cfg, keep1_new, keep2_new)
             };
             let mut merged = merge_cached_and_new_finals(&warm_finals, new_finals);
@@ -268,11 +297,10 @@ pub fn run_evolve_summary(cfg: EvolveConfig) -> Result<EvolveSummary, String> {
         } else if cfg.slice_ticks.is_none() && gen >= 2 && !last_elites.is_empty() {
             // Deterministic cached elite passthrough: evaluate only fresh offspring through the 3-rung funnel.
             let new_count = cfg.pop.saturating_sub(last_elites.len());
-            let new_items = generate_offspring_dual(
-                &cma, &sprint_cma, &elite_weights, &sprint_anchors, new_count, &mut rng, explore_boost,
+            let new_items = generate_offspring_tri(
+                &cma, &sprint_cma, &multi_cma, &elite_weights, &sprint_anchors, &multi_anchors, new_count, &mut rng,
             );
-            let keep1_new = cfg.elites.max((new_count as f64 * 0.45).ceil() as usize).min(new_count);
-            let keep2_new = cfg.elites.max((new_count as f64 * 0.22).ceil() as usize).min(keep1_new);
+            let (keep1_new, keep2_new) = new_funnel_keeps(cfg.elites, new_count);
             let (new_finals, ticks) = eval_funnel_in_memory(&new_items, &cfg, keep1_new, keep2_new);
             let errs: u64 = new_finals.iter().map(|c| c.total_errors).sum();
             let merged = merge_cached_and_new_finals(&last_elites, new_finals);
@@ -287,8 +315,8 @@ pub fn run_evolve_summary(cfg: EvolveConfig) -> Result<EvolveSummary, String> {
                 }
             }
             let need = cfg.pop.saturating_sub(items.len());
-            items.extend(generate_offspring_dual(
-                &cma, &sprint_cma, &elite_weights, &sprint_anchors, need, &mut rng, explore_boost,
+            items.extend(generate_offspring_tri(
+                &cma, &sprint_cma, &multi_cma, &elite_weights, &sprint_anchors, &multi_anchors, need, &mut rng,
             ));
             let (finals, ticks) = match cfg.slice_ticks {
                 Some(st) => eval_slice_then_full(&items, &elite_weights[0], &cfg, st, keep2),
@@ -305,7 +333,7 @@ pub fn run_evolve_summary(cfg: EvolveConfig) -> Result<EvolveSummary, String> {
             *bucket_counts.entry(p.bucket).or_insert(0) += 1;
             new_elites.push(finals[p.index].clone());
         }
-        // Rank finals by generalist mean_fitness and by pure speedrun sprint_rank_key.
+        // Rank finals by generalist mean_fitness, single-map sprint_rank_key, and multi-map pioneer key.
         let mut fit_ranked: Vec<&CandidateEval> = finals.iter().collect();
         fit_ranked.sort_by(|a, b| b.mean_fitness.total_cmp(&a.mean_fitness).then(a.id.cmp(&b.id)));
         let mut sprint_ranked: Vec<&CandidateEval> = finals.iter().collect();
@@ -315,15 +343,23 @@ pub fn run_evolve_summary(cfg: EvolveConfig) -> Result<EvolveSummary, String> {
                 .then_with(|| b.mean_fitness.total_cmp(&a.mean_fitness))
                 .then_with(|| a.id.cmp(&b.id))
         });
+        let mut multi_ranked: Vec<&CandidateEval> = finals.iter().collect();
+        multi_ranked.sort_by(|a, b| {
+            multi_sprint_key(b)
+                .cmp(&multi_sprint_key(a))
+                .then_with(|| b.mean_fitness.total_cmp(&a.mean_fitness))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         let sprint_best = sprint_ranked[0];
+        let multi_best = multi_ranked[0];
 
         let mu_fit = (cfg.elites / 2).max(2).min(fit_ranked.len());
         let mut seen_cma_pheno = BTreeSet::new();
         let mut cma_order: Vec<&[f64]> = Vec::with_capacity(mu_fit);
-        seen_cma_pheno.insert(fit_ranked[0].phenotype_key());
-        cma_order.push(fit_ranked[0].weights.as_slice());
-        if cma_order.len() < mu_fit && seen_cma_pheno.insert(sprint_best.phenotype_key()) {
-            cma_order.push(sprint_best.weights.as_slice());
+        for lead in [fit_ranked[0], sprint_best, multi_best] {
+            if cma_order.len() < mu_fit && seen_cma_pheno.insert(lead.phenotype_key()) {
+                cma_order.push(lead.weights.as_slice());
+            }
         }
         for e in &fit_ranked {
             if cma_order.len() >= mu_fit { break; }
@@ -331,60 +367,40 @@ pub fn run_evolve_summary(cfg: EvolveConfig) -> Result<EvolveSummary, String> {
                 cma_order.push(e.weights.as_slice());
             }
         }
-
-        let mut seen_sprint_pheno = BTreeSet::new();
-        let mut sprint_order: Vec<&[f64]> = Vec::with_capacity(4);
-        for e in &sprint_ranked {
-            if sprint_order.len() >= 4 { break; }
-            if seen_sprint_pheno.insert(e.phenotype_key()) {
-                sprint_order.push(e.weights.as_slice());
-            }
-        }
-        sprint_anchors = select_sprint_anchors(&finals, &sprint_ranked);
+        let sprint_order = top_distinct_slices(&sprint_ranked, 4);
+        let multi_order = top_distinct_slices(&multi_ranked, 4);
+        sprint_anchors = top_distinct_weights(&sprint_ranked, 2);
+        multi_anchors = top_distinct_weights(&multi_ranked, 2);
         elite_weights = new_elites.iter().map(|e| e.weights.clone()).collect();
 
         let best = fit_ranked[0].clone();
         let champ_improved = champion.as_ref().is_none_or(|c| best.mean_fitness > c.mean_fitness + 1e-6);
-        if champ_improved {
-            champion = Some(best.clone());
-        }
+        if champ_improved { champion = Some(best.clone()); }
         let cur_sprint_key = sprint_rank_key(sprint_best);
         let sprint_improved = best_sprint_key.is_none_or(|k| cur_sprint_key > k);
-        if sprint_improved {
-            best_sprint_key = Some(cur_sprint_key);
+        if sprint_improved { best_sprint_key = Some(cur_sprint_key); }
+        let cur_multi_key = multi_sprint_key(multi_best);
+        let multi_improved = best_multi_key.is_none_or(|k| cur_multi_key > k);
+        if multi_improved { best_multi_key = Some(cur_multi_key); }
+
+        if gen == 1 {
+            reanchor_mean_if_changed(&mut sprint_cma, &sprint_best.weights);
+            reanchor_mean_if_changed(&mut multi_cma, &multi_best.weights);
         }
-        if gen == 1 && warm.len() >= 2 && sprint_best.weights != sprint_cma.mean {
-            sprint_cma.mean.copy_from_slice(&sprint_best.weights);
-            sprint_cma.p_sigma.fill(0.0);
-            sprint_cma.p_c.fill(0.0);
-        }
-        step_sprint_cma(
-            &mut sprint_cma,
-            &sprint_order,
-            &sprint_best.weights,
-            sprint_improved,
-            &mut sprint_stagnant_gens,
-        );
-        if champ_improved || sprint_improved {
-            stagnant_gens = 0;
-            cma.update(&cma_order);
-        } else {
-            stagnant_gens += 1;
-            if stagnant_gens < 3 {
-                cma.update(&cma_order);
-            } else {
-                cma.sigma = (cma.sigma * 1.12).clamp(cfg.sigma.min(0.32), 0.32);
-            }
-        }
+        let general_best = &champion.as_ref().unwrap().weights;
+        step_annealed_cma(&mut cma, &cma_order, general_best, champ_improved, &mut stagnant_gens, [0.06, 0.12, 0.20], 0.26);
+        step_annealed_cma(&mut sprint_cma, &sprint_order, &sprint_best.weights, sprint_improved, &mut sprint_stagnant_gens, [0.045, 0.095, 0.16], 0.24);
+        step_annealed_cma(&mut multi_cma, &multi_order, &multi_best.weights, multi_improved, &mut multi_stagnant_gens, [0.055, 0.11, 0.18], 0.26);
+
         grand_ticks += gen_ticks;
         grand_errors += gen_errs;
         gen_best_fitness.push(best.mean_fitness);
         gen_ticks_hist.push(gen_ticks);
         let dt = t_gen.elapsed().as_secs_f64();
         println!(
-            "[gen {gen}/{}] elapsed={dt:.2}s agg_tps={:.1} best_fit={:.1} best_rcl={} best_cum={:.0} max_cap={} res={} remE={:.0} errs={gen_errs} sigma={:.4} s_sigma={:.4} mean_std={:.4} buckets=[top={},infra={},remote={},sprint={},floor={}]",
+            "[gen {gen}/{}] elapsed={dt:.2}s agg_tps={:.1} best_fit={:.1} best_rcl={} best_cum={:.0} max_cap={} res={} remE={:.0} errs={gen_errs} sigma={:.4} s_sigma={:.4} m_sigma={:.4} mean_std={:.4} buckets=[top={},infra={},remote={},sprint={},floor={}]",
             cfg.gens, gen_ticks as f64 / dt.max(1e-6), best.mean_fitness, best.max_rcl, best.mean_cum_progress,
-            best.max_energy_cap, best.total_reserve_actions, best.total_remote_energy, cma.sigma, sprint_cma.sigma, cma.mean_std(),
+            best.max_energy_cap, best.total_reserve_actions, best.total_remote_energy, cma.sigma, sprint_cma.sigma, multi_cma.sigma, cma.mean_std(),
             bucket_counts.get("top").copied().unwrap_or(0) + bucket_counts.get("top_fill").copied().unwrap_or(0),
             bucket_counts.get("infra").copied().unwrap_or(0),
             bucket_counts.get("remote").copied().unwrap_or(0),
@@ -398,6 +414,7 @@ pub fn run_evolve_summary(cfg: EvolveConfig) -> Result<EvolveSummary, String> {
             ("aggTps".into(), jnum(gen_ticks as f64 / dt.max(1e-6))),
             ("sigma".into(), jnum(cma.sigma)),
             ("sprintSigma".into(), jnum(sprint_cma.sigma)),
+            ("multiSigma".into(), jnum(multi_cma.sigma)),
             ("best".into(), cand_to_json(&best, false)),
         ]));
         last_elites = new_elites;
@@ -405,6 +422,8 @@ pub fn run_evolve_summary(cfg: EvolveConfig) -> Result<EvolveSummary, String> {
             let ckpt = Json::Obj(vec![
                 ("gen".into(), Json::Num(gen as f64)),
                 ("sigma".into(), jnum(cma.sigma)),
+                ("sprintSigma".into(), jnum(sprint_cma.sigma)),
+                ("multiSigma".into(), jnum(multi_cma.sigma)),
                 ("champion".into(), cand_to_json(champion.as_ref().unwrap(), true)),
                 ("elites".into(), Json::Arr(last_elites.iter().map(|e| cand_to_json(e, true)).collect())),
             ]);

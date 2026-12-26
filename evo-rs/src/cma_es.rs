@@ -117,20 +117,55 @@ impl SepCmaEs {
     }
 
     /// Re-anchors mean to `best_weights`, clears evolution paths, and cycles `sigma` across
-    /// 3 compression tiers (`0.055` ultra-fine, `0.11` fine, `0.18` medium) to escape plateaus.
-    pub fn reanchor_anneal(&mut self, best_weights: &[f64], cycle: usize) {
+    /// 3 caller-supplied compression tiers (`cycle % 3`: `1 -> tiers[0]`, `2 -> tiers[1]`, `0 -> tiers[2]`).
+    pub fn reanchor_anneal_tiers(&mut self, best_weights: &[f64], cycle: usize, tiers: [f64; 3]) {
         self.mean.copy_from_slice(best_weights);
         self.p_sigma.fill(0.0);
         self.p_c.fill(0.0);
         self.sigma = match cycle % 3 {
-            1 => 0.055,
-            2 => 0.11,
-            _ => 0.18,
+            1 => tiers[0],
+            2 => tiers[1],
+            _ => tiers[2],
         };
+    }
+
+    /// Re-anchors mean to `best_weights`, clears evolution paths, and cycles `sigma` across
+    /// the default 3 compression tiers (`0.055`, `0.11`, `0.18`).
+    #[allow(dead_code)]
+    pub fn reanchor_anneal(&mut self, best_weights: &[f64], cycle: usize) {
+        self.reanchor_anneal_tiers(best_weights, cycle, [0.055, 0.11, 0.18]);
     }
 }
 
-/// Advances the speedrun-focused `sprint_cma` with periodic stagnation annealing every 4 gens.
+/// Unified stagnation-annealed CMA progression: updates along `order` normally (clamping
+/// `sigma` within `0.035..=clamp_hi`), resetting `stagnant_gens` on improvement and triggering
+/// 3-tier periodic re-anchor annealing every 4 stagnant generations.
+pub fn step_annealed_cma(
+    cma: &mut SepCmaEs,
+    order: &[&[f64]],
+    best_weights: &[f64],
+    improved: bool,
+    stagnant_gens: &mut usize,
+    tiers: [f64; 3],
+    clamp_hi: f64,
+) {
+    if improved {
+        *stagnant_gens = 0;
+        cma.update(order);
+        cma.sigma = cma.sigma.clamp(0.035, clamp_hi);
+    } else {
+        *stagnant_gens += 1;
+        if *stagnant_gens % 4 == 0 {
+            cma.reanchor_anneal_tiers(best_weights, *stagnant_gens / 4, tiers);
+        } else {
+            cma.update(order);
+            cma.sigma = cma.sigma.clamp(0.035, clamp_hi);
+        }
+    }
+}
+
+/// Thin wrapper over `step_annealed_cma` retaining legacy `sprint_cma` defaults (`[0.055, 0.11, 0.18]`, `0.28`).
+#[allow(dead_code)]
 pub fn step_sprint_cma(
     sprint_cma: &mut SepCmaEs,
     sprint_order: &[&[f64]],
@@ -138,19 +173,15 @@ pub fn step_sprint_cma(
     sprint_improved: bool,
     sprint_stagnant_gens: &mut usize,
 ) {
-    if sprint_improved {
-        *sprint_stagnant_gens = 0;
-        sprint_cma.update(sprint_order);
-        sprint_cma.sigma = sprint_cma.sigma.clamp(0.04, 0.28);
-    } else {
-        *sprint_stagnant_gens += 1;
-        if *sprint_stagnant_gens % 4 == 0 {
-            sprint_cma.reanchor_anneal(sprint_best_weights, *sprint_stagnant_gens / 4);
-        } else {
-            sprint_cma.update(sprint_order);
-            sprint_cma.sigma = sprint_cma.sigma.clamp(0.04, 0.28);
-        }
-    }
+    step_annealed_cma(
+        sprint_cma,
+        sprint_order,
+        sprint_best_weights,
+        sprint_improved,
+        sprint_stagnant_gens,
+        [0.055, 0.11, 0.18],
+        0.28,
+    );
 }
 
 fn mutate_organs_inner(cma: &SepCmaEs, base: &[f64], rng: &mut Rng, boost: f64, fine: bool) -> Vec<f64> {
@@ -216,13 +247,16 @@ pub fn generate_offspring_with_boost(
     generate_offspring_dual(cma, cma, elites, &[], count, rng, boost)
 }
 
-/// Dual-center offspring generator pairing a generalist multi-map `SepCmaEs` with a dedicated
-/// speedrun `sprint_cma` and `sprint_anchors`:
-/// - 30% fine hill-climb (half around `sprint_anchors` with `0.12..0.28` scale, half around `elites[0..top_n]`)
-/// - 25% standard CMA exploration (half sprint `0.75`, half general `0.85 * boost`)
-/// - 23% surgical 1-2 organ mutation (half fine sprint `0.05..0.22`, half general `mutate_organs`)
-/// - 22% cross-lineage recombination: half surgical 1-2 organ bidirectional `graft_organs`
-///   (50% zero-noise pure graft, 50% ultra-light seam noise), half 9-organ `crossover_organs`
+fn pick_distinct<'a>(pool: &'a [Vec<f64>], avoid: &[f64], rng: &mut Rng) -> &'a [f64] {
+    let mut idx = rng.usize_range(pool.len());
+    if pool.len() > 1 && pool[idx].as_slice() == avoid {
+        idx = (idx + 1) % pool.len();
+    }
+    pool[idx].as_slice()
+}
+
+/// Legacy dual-center entry point forwarding directly to `generate_offspring_tri`.
+#[allow(dead_code)]
 pub fn generate_offspring_dual(
     general_cma: &SepCmaEs,
     sprint_cma: &SepCmaEs,
@@ -230,93 +264,127 @@ pub fn generate_offspring_dual(
     sprint_anchors: &[Vec<f64>],
     count: usize,
     rng: &mut Rng,
-    boost: f64,
+    _boost: f64,
+) -> Vec<(String, Vec<f64>)> {
+    generate_offspring_tri(
+        general_cma,
+        sprint_cma,
+        general_cma,
+        elites,
+        sprint_anchors,
+        sprint_anchors,
+        count,
+        rng,
+    )
+}
+
+/// Tri-center offspring generator pairing generalist (`general_cma`), single-map speedrun
+/// (`sprint_cma` / `sprint_anchors`), and multi-map pioneer (`multi_cma` / `multi_anchors`):
+/// - 36% fine hill-climb (12% sprint `0.10..0.26`, 12% multi `0.12..0.30`, 12% general `0.22`)
+/// - 24% standard CMA gradient sampling (8% sprint `0.70`, 8% multi `0.75`, 8% general `0.80`)
+/// - 20% surgical 1-2 organ mutation (40% fine sprint, 40% fine multi, 20% general)
+/// - 20% cross-lineage recombination: 60% bidirectional 1-2 organ `graft_organs` (half sprint<->multi,
+///   half (sprint|multi)<->general; 50% pure zero-noise, 50% 0.015 seam noise) + 40% 9-organ `crossover_organs`.
+pub fn generate_offspring_tri(
+    general_cma: &SepCmaEs,
+    sprint_cma: &SepCmaEs,
+    multi_cma: &SepCmaEs,
+    elites: &[Vec<f64>],
+    sprint_anchors: &[Vec<f64>],
+    multi_anchors: &[Vec<f64>],
+    count: usize,
+    rng: &mut Rng,
 ) -> Vec<(String, Vec<f64>)> {
     if elites.is_empty() || count == 0 {
         return Vec::new();
     }
-    let boost = boost.max(1.0);
     let top_n = (elites.len() / 2).max(1);
     let s_anchors = if sprint_anchors.is_empty() { elites } else { sprint_anchors };
+    let m_anchors = if multi_anchors.is_empty() { elites } else { multi_anchors };
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let u = rng.next_u01();
-        if u < 0.30 {
-            if rng.next_u01() < 0.50 {
-                let anchor = &s_anchors[rng.usize_range(s_anchors.len())];
-                let scale = 0.12 + rng.next_u01() * 0.16;
-                out.push(("cma".into(), sprint_cma.sample_around(anchor, rng, scale)));
-            } else {
-                let anchor = &elites[rng.usize_range(top_n)];
-                out.push(("cma".into(), general_cma.sample_around(anchor, rng, 0.28)));
-            }
-        } else if u < 0.55 {
-            let w = if rng.next_u01() < 0.50 {
-                if i % 2 == 0 {
-                    sprint_cma.sample(rng, 0.75)
-                } else {
-                    let anchor = &s_anchors[rng.usize_range(s_anchors.len())];
-                    sprint_cma.sample_around(anchor, rng, 0.75)
+        if u < 0.36 {
+            let w = match rng.usize_range(3) {
+                0 => {
+                    let a = &s_anchors[rng.usize_range(s_anchors.len())];
+                    let scale = 0.10 + rng.next_u01() * 0.16;
+                    sprint_cma.sample_around(a, rng, scale)
                 }
-            } else if i % 2 == 0 {
-                general_cma.sample(rng, 0.85 * boost)
-            } else {
-                let anchor = &elites[rng.usize_range(elites.len())];
-                general_cma.sample_around(anchor, rng, 0.85 * boost)
+                1 => {
+                    let a = &m_anchors[rng.usize_range(m_anchors.len())];
+                    let scale = 0.12 + rng.next_u01() * 0.18;
+                    multi_cma.sample_around(a, rng, scale)
+                }
+                _ => {
+                    let a = &elites[rng.usize_range(top_n)];
+                    general_cma.sample_around(a, rng, 0.22)
+                }
             };
             out.push(("cma".into(), w));
-        } else if u < 0.78 {
-            if rng.next_u01() < 0.50 {
-                let anchor = &s_anchors[rng.usize_range(s_anchors.len())];
-                out.push(("organ".into(), mutate_organs_fine(sprint_cma, anchor, rng)));
-            } else {
-                let anchor = &elites[rng.usize_range(elites.len())];
-                out.push(("organ".into(), mutate_organs(general_cma, anchor, rng, boost)));
-            }
-        } else if rng.next_u01() < 0.50 {
-            let (host, donor) = if rng.next_u01() < 0.50 {
-                let h = &s_anchors[rng.usize_range(s_anchors.len())];
-                let mut di = rng.usize_range(elites.len());
-                if elites.len() > 1 && elites[di] == *h {
-                    di = (di + 1) % elites.len();
-                }
-                (h.as_slice(), elites[di].as_slice())
-            } else {
-                let h = &elites[rng.usize_range(top_n)];
-                let mut di = rng.usize_range(s_anchors.len());
-                if s_anchors.len() > 1 && s_anchors[di] == *h {
-                    di = (di + 1) % s_anchors.len();
-                }
-                (h.as_slice(), s_anchors[di].as_slice())
+        } else if u < 0.60 {
+            let (cma, pool, scale) = match rng.usize_range(3) {
+                0 => (sprint_cma, s_anchors, 0.70),
+                1 => (multi_cma, m_anchors, 0.75),
+                _ => (general_cma, elites, 0.80),
             };
+            let w = if i % 2 == 0 {
+                cma.sample(rng, scale)
+            } else {
+                cma.sample_around(&pool[rng.usize_range(pool.len())], rng, scale)
+            };
+            out.push(("cma".into(), w));
+        } else if u < 0.80 {
+            let r = rng.next_u01();
+            let w = if r < 0.40 {
+                mutate_organs_fine(sprint_cma, &s_anchors[rng.usize_range(s_anchors.len())], rng)
+            } else if r < 0.80 {
+                mutate_organs_fine(multi_cma, &m_anchors[rng.usize_range(m_anchors.len())], rng)
+            } else {
+                mutate_organs(general_cma, &elites[rng.usize_range(elites.len())], rng, 1.0)
+            };
+            out.push(("organ".into(), w));
+        } else if rng.next_u01() < 0.60 {
+            let (a, b) = if rng.next_u01() < 0.50 {
+                let sa = s_anchors[rng.usize_range(s_anchors.len())].as_slice();
+                let ma = m_anchors[rng.usize_range(m_anchors.len())].as_slice();
+                if sa != ma { (sa, ma) } else { (sa, pick_distinct(&elites[..top_n], sa, rng)) }
+            } else {
+                let spec = if rng.next_u01() < 0.50 {
+                    s_anchors[rng.usize_range(s_anchors.len())].as_slice()
+                } else {
+                    m_anchors[rng.usize_range(m_anchors.len())].as_slice()
+                };
+                (spec, pick_distinct(&elites[..top_n], spec, rng))
+            };
+            let (host, donor) = if rng.next_u01() < 0.50 { (a, b) } else { (b, a) };
             let grafted = graft_organs(host, donor, rng);
             let child = if rng.next_u01() < 0.50 {
                 grafted
             } else {
-                let mut_sig = (sprint_cma.sigma * 0.30).clamp(0.02, 0.06);
+                let mut_sig = (sprint_cma.sigma.min(multi_cma.sigma) * 0.30).clamp(0.02, 0.06);
                 mutate_gaussian(&grafted, rng, 0.015, mut_sig)
             };
             out.push(("xover".into(), child));
-        } else if rng.next_u01() < 0.55 {
-            let pa = &s_anchors[rng.usize_range(s_anchors.len())];
-            let mut bi = rng.usize_range(elites.len());
-            if elites.len() > 1 && elites[bi] == *pa {
-                bi = (bi + 1) % elites.len();
-            }
-            let crossed = crossover_organs(pa, &elites[bi], rng);
-            let mut_rate = 0.02 + rng.next_u01() * 0.03;
-            let mut_sig = (sprint_cma.sigma * 0.30).clamp(0.02, 0.14);
-            out.push(("xover".into(), mutate_gaussian(&crossed, rng, mut_rate, mut_sig)));
         } else {
-            let ai = rng.usize_range(elites.len());
-            let bi = if elites.len() > 1 {
-                let mut j = rng.usize_range(elites.len());
-                if j == ai { j = (ai + 1) % elites.len(); }
-                j
-            } else { ai };
-            let crossed = crossover_organs(&elites[ai], &elites[bi], rng);
-            let mut_rate = 0.03 + rng.next_u01() * 0.04;
-            let mut_sig = (general_cma.sigma * 0.35 * boost).clamp(0.03, 0.18);
+            let (pa, pb) = match rng.usize_range(3) {
+                0 => {
+                    let sa = s_anchors[rng.usize_range(s_anchors.len())].as_slice();
+                    let ma = m_anchors[rng.usize_range(m_anchors.len())].as_slice();
+                    if sa != ma { (sa, ma) } else { (sa, pick_distinct(elites, sa, rng)) }
+                }
+                1 => {
+                    let sa = s_anchors[rng.usize_range(s_anchors.len())].as_slice();
+                    (sa, pick_distinct(elites, sa, rng))
+                }
+                _ => {
+                    let ma = m_anchors[rng.usize_range(m_anchors.len())].as_slice();
+                    (ma, pick_distinct(elites, ma, rng))
+                }
+            };
+            let crossed = crossover_organs(pa, pb, rng);
+            let mut_rate = 0.02 + rng.next_u01() * 0.03;
+            let mut_sig = (general_cma.sigma * 0.30).clamp(0.02, 0.14);
             out.push(("xover".into(), mutate_gaussian(&crossed, rng, mut_rate, mut_sig)));
         }
     }
